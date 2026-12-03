@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from array import array
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -47,26 +47,26 @@ def _encode_one(tokenizer: Any, text: str) -> list[int]:
         enc = tokenizer.encode(text, add_special_tokens=False)
         return list(enc.ids if hasattr(enc, "ids") else enc)
     out = tokenizer(text, add_special_tokens=False, truncation=False)
-    return list(out["input_ids"] if isinstance(out, dict) else out)
+    return list(out["input_ids"] if isinstance(out, Mapping) else out)
 
 
 def _encode_batch(tokenizer: Any, texts: list[str]) -> list[list[int]]:
-    if not texts:
-        return []
+    if not texts: return []
     if hasattr(tokenizer, "encode_batch"):
         encs = tokenizer.encode_batch(texts, add_special_tokens=False) if hasattr(tokenizer, "encode") else tokenizer.encode_batch(texts)
         return [list(e.ids) if hasattr(e, "ids") else list(e) for e in encs]
+    raw_tok = getattr(tokenizer, "_tokenizer", None)
+    if raw_tok is not None and hasattr(raw_tok, "encode_batch"):
+        return [list(e.ids) for e in raw_tok.encode_batch(texts, add_special_tokens=False)]
     out = tokenizer(texts, add_special_tokens=False, truncation=False, return_attention_mask=False)
-    return [list(row) for row in (out["input_ids"] if isinstance(out, dict) else out)]
-
+    return [list(row) for row in (out["input_ids"] if isinstance(out, Mapping) else out)]
 
 def reference_three_pass_tokenize_pack(
     texts: Sequence[Any], tokenizer: Any, max_length: int, *,
     append_eos: bool = True, pack_sequences: bool = True, pack_batch_rows: int = 1000,
 ) -> tuple[Any, ArrowTokStats]:
     """Halo v1.3.0 baseline: unbatched map + dead mask + 2nd Arrow filter + list BFD."""
-    if pa is None or np is None:
-        raise RuntimeError("pyarrow and numpy are required")
+    if pa is None or np is None: raise RuntimeError("pyarrow and numpy are required")
     eos_id, truncate, tok_calls = _eos_id(tokenizer), not pack_sequences, 0
     add_eos = append_eos and eos_id is not None
     cap = (max_length - 1 if add_eos else max_length) if truncate else -1

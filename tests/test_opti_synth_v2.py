@@ -131,6 +131,19 @@ class TestOptiSynthV2(unittest.TestCase):
         with self.assertRaises(ValueError):
             tokenize_and_pack_arrow(["tok1 tok2 tok3"], bad_tok, max_length=64, contract=GEMMA4_CONTRACT)
 
+        # Regression test: UserDict (HuggingFace BatchEncoding) Mapping adapter parity
+        from collections import UserDict
+        class _MappingTok:
+            eos_token_id = 1
+            def __call__(self, inp, **kw):
+                if isinstance(inp, str):
+                    return UserDict({"input_ids": py_tok.encode_one(inp)})
+                return UserDict({"input_ids": [py_tok.encode_one(s) for s in inp]})
+        m_ref, _ = reference_three_pass_tokenize_pack(texts[:120], _MappingTok(), max_length=256, pack_sequences=True)
+        m_opt, _ = tokenize_and_pack_arrow(texts[:120], _MappingTok(), max_length=256, batch_size=32, pack_sequences=True, contract=GEMMA4_CONTRACT)
+        self.assertEqual(halo_digest_rows(m_opt.column("input_ids"), m_opt.column("seq_lengths")),
+                         halo_digest_rows(m_ref.column("input_ids"), m_ref.column("seq_lengths")))
+
     def test_02_p2a_two_tier_frozen_bank_lifo_kirchhoff_and_delta0(self) -> None:
         # Simulate Inkling-2-Mini 24L: L0..5 (m=1), L6..17 (m=3 loop), L18..23 (m=1), 2 banks/layer
         n_layers = 24
@@ -247,6 +260,26 @@ class TestOptiSynthV2(unittest.TestCase):
         # R5 negative control: swapping hidden & message breaks MsgGate parity
         y_bad = fused_msg_gate_combine(m0, h0, fg0, mg0)
         self.assertGreater(float((y_bad - ym_ref).abs().max().item()), 1.0)
+
+        # Unweighted Inkling-2 AttnRes (norm_weight=None, K_prev=0, out_dtype=fp32) + day2_hooks gating
+        b_empty = torch.empty((1, 16, 0, 64), dtype=torch.bfloat16)
+        p_bf = torch.randn((1, 16, 64), generator=gen, dtype=torch.bfloat16)
+        q_1 = torch.randn((1, 64), generator=gen, dtype=torch.float32)
+        dy_1 = torch.randn((1, 16, 1, 64), generator=gen, dtype=torch.float32)
+        pr0, qr0 = p_bf.clone().requires_grad_(True), q_1.clone().requires_grad_(True)
+        yr0 = attnres_eager(b_empty, pr0, qr0, None, eps=1e-6, out_dtype=torch.float32)
+        yr0.backward(dy_1)
+        po0, qo0 = p_bf.clone().requires_grad_(True), q_1.clone().requires_grad_(True)
+        yo0 = tiled_attnres(b_empty, po0, qo0, None, eps=1e-6, tile_tokens=5, out_dtype=torch.float32)
+        yo0.backward(dy_1)
+        self.assertEqual(yo0.dtype, torch.float32)
+        self.assertLess(float((yo0 - yr0).abs().max().item()), 1e-5)
+        self.assertLess(float((po0.grad.float() - pr0.grad.float()).abs().max().item()), 1e-2)
+        from wc_opti.day2_hooks import maybe_patch_frozen_bank_v2, maybe_patch_inkling2_attnres
+        os.environ["HALO_OPT_FROZEN_V2"] = "0"
+        os.environ["HALO_OPT_TILED_ATTNRES"] = "0"
+        self.assertFalse(maybe_patch_frozen_bank_v2(type("DummyMod", (), {})()))
+        self.assertFalse(maybe_patch_inkling2_attnres(type("DummyInk", (), {})()))
 
     def test_04_p3_grpo_tree_plan_2_4x_cut_and_exact_logit_parity(self) -> None:
         # 1. Verify exact 2.40x compression at G=8, P=1024, L=512 (12,288 -> 5,120)

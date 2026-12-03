@@ -43,19 +43,9 @@ def build_grpo_tree_plan(groups: Sequence[tuple[Sequence[int], Sequence[Sequence
     """Pack [(prompt, [c_1..c_G]), ...] into depth-1 NodeTable trees (2.4x cut @ G=8)."""
     if not groups:
         raise ValueError("groups must be non-empty")
-    starts_l: list[int] = []
-    lengths_l: list[int] = []
-    parents_l: list[int] = []
-    ids_l: list[int] = []
-    pos_l: list[int] = []
-    depth_l: list[int] = []
-    sub_end_l: list[int] = []
-    pred_l: list[int] = []
-    leaf_cnt_l: list[int] = []
-    leaf_spans: list[tuple[int, int]] = []
-    gather_l: list[int] = []
-    targets_l: list[int] = []
-    group_sizes: list[int] = []
+    starts_l, lengths_l, parents_l, ids_l, pos_l = [], [], [], [], []
+    depth_l, sub_end_l, pred_l, leaf_cnt_l = [], [], [], []
+    leaf_spans, gather_l, targets_l, group_sizes = [], [], [], []
     flat_tokens, cursor = 0, 0
 
     for g_idx, (prompt, completions) in enumerate(groups):
@@ -67,34 +57,21 @@ def build_grpo_tree_plan(groups: Sequence[tuple[Sequence[int], Sequence[Sequence
         group_end = root_end + sum(comp_lens)
         group_sizes.append(len(completions))
         flat_tokens += len(completions) * p_len + sum(comp_lens)
-        starts_l.append(root_start)
-        lengths_l.append(p_len)
-        parents_l.append(-1)
-        ids_l.extend(int(t) for t in prompt)
-        pos_l.extend(range(p_len))
-        depth_l.extend([0] * p_len)
-        sub_end_l.extend([group_end] * p_len)
-        pred_l.extend([-1, *range(root_start, root_end - 1)])
-        leaf_cnt_l.extend([len(completions)] * p_len)
+        starts_l.append(root_start); lengths_l.append(p_len); parents_l.append(-1)
+        ids_l.extend(int(t) for t in prompt); pos_l.extend(range(p_len))
+        depth_l.extend([0] * p_len); sub_end_l.extend([group_end] * p_len)
+        pred_l.extend([-1, *range(root_start, root_end - 1)]); leaf_cnt_l.extend([len(completions)] * p_len)
         cursor = root_end
 
         for comp in completions:
             c_len = len(comp)
             c_start, c_end = cursor, cursor + c_len
-            starts_l.append(c_start)
-            lengths_l.append(c_len)
-            parents_l.append(root_node)
-            ids_l.extend(int(t) for t in comp)
-            pos_l.extend(range(p_len, p_len + c_len))
-            depth_l.extend([1] * c_len)
-            sub_end_l.extend([c_end] * c_len)
+            starts_l.append(c_start); lengths_l.append(c_len); parents_l.append(root_node)
+            ids_l.extend(int(t) for t in comp); pos_l.extend(range(p_len, p_len + c_len))
+            depth_l.extend([1] * c_len); sub_end_l.extend([c_end] * c_len)
             c_preds = [root_end - 1, *range(c_start, c_end - 1)]
-            pred_l.extend(c_preds)
-            gather_l.extend(c_preds)
-            targets_l.extend(int(t) for t in comp)
-            leaf_cnt_l.extend([1] * c_len)
-            leaf_spans.append((c_start, c_end))
-            cursor = c_end
+            pred_l.extend(c_preds); gather_l.extend(c_preds); targets_l.extend(int(t) for t in comp)
+            leaf_cnt_l.extend([1] * c_len); leaf_spans.append((c_start, c_end)); cursor = c_end
 
     return GrpoTreePlan(
         np.asarray(starts_l, dtype=np.int64), np.asarray(lengths_l, dtype=np.int64), np.asarray(parents_l, dtype=np.int64),
@@ -118,11 +95,27 @@ def build_causal_tree_mask(plan: GrpoTreePlan) -> torch.Tensor:
 
 def tree_causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, plan: GrpoTreePlan) -> torch.Tensor:
     """Split depth-1 star-tree SDPA on [H, N_tree, D]: 0 sibling FLOPs, exact mask parity."""
+    starts, lengths, parents = plan.starts.tolist(), plan.lengths.tolist(), plan.parents.tolist()
+    if q.is_cuda:
+        out = torch.empty_like(q)
+        for st, ln, par in zip(starts, lengths, parents):
+            en = st + ln
+            if par == -1:
+                out[:, st:en] = F.scaled_dot_product_attention(
+                    q[:, st:en].unsqueeze(0), k[:, st:en].unsqueeze(0), v[:, st:en].unsqueeze(0), is_causal=True
+                ).squeeze(0)
+            else:
+                pst, pln = starts[par], lengths[par]
+                pen = pst + pln
+                k_cat = torch.cat((k[:, pst:pen], k[:, st:en]), dim=1).unsqueeze(0)
+                v_cat = torch.cat((v[:, pst:pen], v[:, st:en]), dim=1).unsqueeze(0)
+                cmask = torch.cat((torch.ones((ln, pln), dtype=torch.bool, device=q.device), torch.tril(torch.ones((ln, ln), dtype=torch.bool, device=q.device))), dim=1)
+                out[:, st:en] = F.scaled_dot_product_attention(q[:, st:en].unsqueeze(0), k_cat, v_cat, attn_mask=cmask).squeeze(0)
+        return out
     qf, kf, vf = q.float(), k.float(), v.float()
     out = torch.empty_like(qf)
     scale = 1.0 / math.sqrt(qf.shape[-1])
-    starts, lengths, parents = plan.starts.tolist(), plan.lengths.tolist(), plan.parents.tolist()
-    for node, (st, ln, par) in enumerate(zip(starts, lengths, parents)):
+    for st, ln, par in zip(starts, lengths, parents):
         en = st + ln
         if par == -1:
             cmask = torch.tril(torch.ones((ln, ln), dtype=torch.bool, device=q.device))
@@ -131,8 +124,7 @@ def tree_causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pla
         else:
             pst, pln = starts[par], lengths[par]
             pen = pst + pln
-            k_cat = torch.cat((kf[:, pst:pen], kf[:, st:en]), dim=1)
-            v_cat = torch.cat((vf[:, pst:pen], vf[:, st:en]), dim=1)
+            k_cat, v_cat = torch.cat((kf[:, pst:pen], kf[:, st:en]), dim=1), torch.cat((vf[:, pst:pen], vf[:, st:en]), dim=1)
             cmask = torch.cat((torch.ones((ln, pln), dtype=torch.bool, device=q.device), torch.tril(torch.ones((ln, ln), dtype=torch.bool, device=q.device))), dim=1)
             sc = torch.matmul(qf[:, st:en], k_cat.transpose(-2, -1)) * scale
             out[:, st:en] = torch.matmul(F.softmax(sc.masked_fill(~cmask.unsqueeze(0), float("-inf")), dim=-1), v_cat)
@@ -144,6 +136,6 @@ def score_completion_logprobs_tree(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run lm_head ONLY on leaf completion predictor positions (skipping prompt tokens)."""
     leaf_h = hidden.index_select(0, plan.logit_gather_idx.to(hidden.device))
-    logits = F.linear(leaf_h.float(), lm_head_weight.float())
+    logits = F.linear(leaf_h, lm_head_weight).float()
     tok_lp = F.log_softmax(logits, dim=-1).gather(1, plan.target_ids.to(hidden.device).unsqueeze(1)).squeeze(1)
     return tok_lp, logits

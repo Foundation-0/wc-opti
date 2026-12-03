@@ -38,12 +38,31 @@ HALO ranks each `opt-*` submission **per GPU tier** (`H100`, `H200`, `B200`, `B3
 
 | Path | Purpose |
 |---|---|
+| [`docs/BASELINE_AUDIT.md`](docs/BASELINE_AUDIT.md) | Pinned `whitecircle/halo@competition` (`2e91de0e3aab1387d608845ecc3ec119c7924775`, `v1.3.0`) audit, official `rows.yaml` `cpu16` baselines, and verified kernel/memory bottlenecks |
+| [`src/wc_opti/`](src/wc_opti/) | Toggleable `<150 LoC` Apache-2.0 optimization overlay: `glu_combine.py` (`#267` 1-GEMM + `Inkling2SoftcappedSwiGLU`), `frozen_bank_cache.py`, `silitok_pack.py`, `pack_parity.py`, `nvml_harness.py` |
+| [`infra/`](infra/) | Cloud GPU waterfall launchers: [`modal_opti_bench.py`](infra/modal_opti_bench.py) (`H100`/`H200`/`B200`/`B300`, persistent `/vol` cache, frugal `timeout=600` guard) & [`nebius_run.sh`](infra/nebius_run.sh) |
+| [`lean/`](lean/) | Pure-`Init` Lean `4.36.0` equivalence certificates ([`OptiEquiv.lean`](lean/OptiEquiv.lean), [`VerifyAxioms.lean`](lean/VerifyAxioms.lean); `14/14` thms `<= [propext, Quot.sound]`, `0` Mathlib, `0` `Classical.choice`) |
+| [`results/`](results/) | Verified Day-1 CPU packing, parity & cache numbers ([`DAY1_CPU_PACK_AND_PARITY.md`](results/DAY1_CPU_PACK_AND_PARITY.md), [`day1_baseline_metrics.json`](results/day1_baseline_metrics.json)) |
+| [`tests/test_opti_v1.py`](tests/test_opti_v1.py) | Deterministic `3x -I -B` unit, numerical parity, R5 negative-control, LoC budget (`<150 LoC`), and cloud `--dry-run` suite |
 | [`docs/BRAINSTORM_OPTI.md`](docs/BRAINSTORM_OPTI.md) | Concrete optimization directions (`GluCombine.softcapped_silu`, `halo#267` 1-GEMM `[gate\|up]`, `FrozenBank` cache, `silitok`-inspired `*-cpu16` tokenization/packing, `opt-gemma`, `opt-inkling`, `torch.compile`, and the verification "Whoa Factor") |
 | [`docs/PRIOR_WORK_AND_REFERENCES.md`](docs/PRIOR_WORK_AND_REFERENCES.md) | Verified public links to `whitecircle/halo` (`v1.3.0`), Moissanite Labs SiliStack (`silitok`, `siliquant`, `weft`, `silikernels`, `holosphere`, `transverse-interp`), `Foundation-0` Lean repos (`ground0`, `continuum`, `math0`, `aletheia`), and public `ahrazzle` Hugging Face artifacts |
 | [`docs/HARNESS_AND_BENCHMARK_PROTOCOL.md`](docs/HARNESS_AND_BENCHMARK_PROTOCOL.md) | Official `<30m` rerun compliance, `compare.py` parity gates, `<=50`-branch GitHub App hygiene, NVML energy protocol, and Pure-`Init` Lean × Collaborator Lean interface |
 | [`docs/DAY1_TO_DAY8_ROADMAP.md`](docs/DAY1_TO_DAY8_ROADMAP.md) | Day 1–8 sprint schedule (`Dec 2 -> Dec 10, 22:59 UTC`) and non-sensitive compute/credit allocation plan |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Peer-to-peer GitHub workflow, branch naming, zero-leak checklist, and PR expectations |
 | [`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/) | Templates for [`opt_proposal.md`](.github/ISSUE_TEMPLATE/opt_proposal.md) and [`ablation_report.md`](.github/ISSUE_TEMPLATE/ablation_report.md) |
+
+### Day-1 Local Verification Quickstart (CPU-Only + Lean 4.36.0)
+
+```bash
+# Deterministic 3-mode test suite (runs on bare stdlib Python 3.12+ or with NumPy/PyArrow/PyTorch-CPU)
+CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 -I -B tests/test_opti_v1.py
+
+# Pure-Init Lean 4.36.0 equivalence build & axiom audit (zero Mathlib)
+(cd lean && lake build && lake env lean VerifyAxioms.lean)
+
+# Cloud GPU waterfall dry-run (prints validated Modal / HALO v1.3.0 plan, zero GPU burn)
+PYTHONDONTWRITEBYTECODE=1 python3 -I -B infra/modal_opti_bench.py --dry-run --gpu H200
+```
 
 ---
 

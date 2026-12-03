@@ -1,0 +1,91 @@
+{
+  "cpu_packing": {
+    "batch_rows": 1000,
+    "digest_bit_exact": true,
+    "digest_sha256": "d4d0761650913fdfce5a1b1a75de0b9c38e49a084613a07001cdbefd51d74816",
+    "n_docs": 20000,
+    "opt_median_s": 0.1371,
+    "opt_mtok_per_s": 124.258,
+    "opt_rows_per_s": 145895.0,
+    "opt_wall_s": [
+      0.101,
+      0.1371,
+      0.1668
+    ],
+    "pack_algo_speedup_x": 5.95,
+    "pack_e2e_speedup_x": 14.56,
+    "packed_rows": 4172,
+    "ref_e2e_median_s": 1.9964,
+    "ref_e2e_mtok_per_s": 8.532,
+    "ref_e2e_rows_per_s": 10018.2,
+    "ref_e2e_wall_s": [
+      1.6218,
+      1.9964,
+      2.5763
+    ],
+    "ref_list_median_s": 0.8157,
+    "ref_list_wall_s": [
+      0.7817,
+      0.8157,
+      1.3587
+    ],
+    "repeats": 3,
+    "seq_length": 4096,
+    "silitok_val_py_median_s": 0.5745,
+    "silitok_val_speedup_x": 70.91,
+    "silitok_val_vec_median_s": 0.0081,
+    "total_tokens": 17033889
+  },
+  "frozen_bank_cache": {
+    "cache_stats": {
+      "evictions": 0,
+      "hit_rate": 0.6667,
+      "hits": 32,
+      "misses": 16
+    },
+    "cached_median_s": 0.0021,
+    "layers": 16,
+    "max_abs_diff": 0.0,
+    "passes_per_step": 3,
+    "speedup_x": 3.34,
+    "uncached_median_s": 0.007
+  },
+  "glu_parity": {
+    "geglu_tanh_fp32": {
+      "cosine_fwd": 1.0,
+      "max_abs_dfwd": 0.0,
+      "max_abs_dgrad": 0.0
+    },
+    "gptoss_1gemm_fp32": {
+      "cosine_fwd": 1.0,
+      "max_abs_dfwd": 0.0,
+      "max_abs_dgrad_b": 0.0,
+      "max_abs_dgrad_w": 0.0,
+      "max_abs_dgrad_x": 1.430511474609375e-06
+    },
+    "softcapped_silu_bf16": {
+      "cosine_fwd": 1.0,
+      "cosine_grad": 1.0,
+      "max_abs_dfwd": 0.0,
+      "max_abs_dgrad_gate": 2.9802322387695312e-08,
+      "max_abs_dgrad_up": 0.0
+    },
+    "softcapped_silu_fp32": {
+      "cosine_fwd": 1.0,
+      "cosine_grad": 1.0,
+      "max_abs_dfwd": 0.0,
+      "max_abs_dgrad_gate": 4.76837158203125e-07,
+      "max_abs_dgrad_up": 4.76837158203125e-07
+    }
+  },
+  "host": {
+    "cpu_count": 16,
+    "numpy": "2.5.5",
+    "os": "Linux x86_64",
+    "pyarrow": "26.0.1",
+    "python": "3.12.16",
+    "torch": "2.15.0+cpu"
+  },
+  "schema": "wc-opti-day1-cpu-metrics/v1",
+  "seed": 42
+}

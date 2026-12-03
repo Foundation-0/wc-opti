@@ -1,0 +1,9 @@
+name = "wc-opti-lean"
+version = "0.1.0"
+defaultTargets = ["OptiEquiv", "VerifyAxioms"]
+
+[[lean_lib]]
+name = "OptiEquiv"
+
+[[lean_lib]]
+name = "VerifyAxioms"

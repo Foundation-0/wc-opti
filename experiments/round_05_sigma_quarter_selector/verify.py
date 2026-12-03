@@ -33,6 +33,20 @@ README_PATH = HERE.parent.parent / "README.md"
 
 PREREG_SHA256 = "11ca81691611acaa30969982c27b6897b28960924d1f631cbf149492c83289ad"
 HALO_PINNED_COMMIT = "2e91de0e3aab1387d608845ecc3ec119c7924775"
+EXPECTED_CONTAINER_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
+EXPECTED_HF_IDS: dict[str, str] = {
+    "qwen3_14b": "Qwen/Qwen3-14B",
+    "gemma4_26b_a4b": "google/gemma-4-26B-A4B-it",
+    "gemma4_31b": "google/gemma-4-31B-it",
+}
+EXPECTED_HARDWARE: dict[str, Any] = {
+    "gpu_name": "NVIDIA H200",
+    "compute_capability": "9.0",
+    "total_vram_gib": 139.81,
+    "torch_version": "2.11.0+cu130",
+    "cuda_version": "13.0",
+    "triton_version": "3.6.0",
+}
 EXPECTED_CAL_PROMPTS_SHA256 = "5b87552468e3874353612a3019e8e0a5d7daa12aadceb3253fe2c27c2d22b9dd"
 EXPECTED_EVAL_PROMPTS_SHA256 = "7d5dc03d355677a821c1339bb1bf7362a42812a6e90da0c52f2f92da90535793"
 H200_HOURLY_USD = 4.54
@@ -192,8 +206,10 @@ def _check_nvml_record(rec: dict[str, Any], label: str) -> None:
     require(_is_int(rec["sample_count"]) and rec["sample_count"] >= 35, "NVML_SAMPLES", f"{label}")
     require(_is_int(rec["poll_ok"]) and rec["poll_ok"] >= 35, "NVML_POLL_OK", f"{label}")
     require(_is_int(rec["poll_fail"]) and rec["poll_fail"] == 0, "NVML_POLL_FAIL", f"{label}")
+    require(rec["poll_ok"] == rec["sample_count"], "NVML_POLL_SUM", f"{label}")
     require(_is_int(rec["thr_ok"]) and rec["thr_ok"] >= 35, "NVML_THR_OK", f"{label}")
     require(_is_int(rec["thr_fail"]) and rec["thr_fail"] == 0, "NVML_THR_FAIL", f"{label}")
+    require(rec["thr_ok"] == rec["sample_count"], "NVML_THR_SUM", f"{label}")
     require(
         _is_int(rec["throttle_mask_or"])
         and rec["throttle_mask_or"] >= 0
@@ -219,6 +235,18 @@ def _check_nvml_record(rec: dict[str, Any], label: str) -> None:
     require(math.isclose(rec["joules_per_step"], exp_jps, rel_tol=0.0, abs_tol=max(0.005 * exp_jps, 1e-4)), "NVML_JPS_PARITY", f"{label}")
 
 
+def _count_wtl(sel_vals: list[float], ref_vals: list[float]) -> tuple[int, int, int]:
+    wins = ties = losses = 0
+    for sv, rv in zip(sel_vals, ref_vals):
+        if sv < rv:
+            wins += 1
+        elif sv == rv:
+            ties += 1
+        else:
+            losses += 1
+    return wins, ties, losses
+
+
 def verify_and_derive_results(
     raw: dict[str, Any],
     *,
@@ -227,9 +255,12 @@ def verify_and_derive_results(
 ) -> dict[str, Any]:
     """Fail-closed re-derivation of every Round 05 summary, selector, Thue-Morse metric, and gate."""
     require(raw["schema_version"] == "wc_opti_round05.v1", "BAD_SCHEMA", f"{raw.get('schema_version')!r}")
+    require(type(raw["run_id"]) is str and bool(raw["run_id"].strip()), "BAD_RUN_ID", f"{raw.get('run_id')!r}")
     require(raw["preregistration_sha256"] == PREREG_SHA256, "PREREG_RAW_MISMATCH", "raw prereg sha mismatch")
     require(prereg_sha256 == PREREG_SHA256, "PREREG_DISK_MISMATCH", "PREREGISTRATION.md sha mismatch")
     require(raw["halo_pinned_commit"] == HALO_PINNED_COMMIT, "BAD_HALO_COMMIT", "halo commit mismatch")
+    require(raw["container_image"] == EXPECTED_CONTAINER_IMAGE, "BAD_CONTAINER_IMAGE", f"{raw.get('container_image')!r}")
+    require(strict_json_eq(raw["hardware"], EXPECTED_HARDWARE), "BAD_HARDWARE", f"{raw.get('hardware')!r}")
     require(bool(_HEX64_RE.match(raw_sha256)), "BAD_RAW_SHA", "invalid raw sha256")
 
     # Meta & budget checks.
@@ -274,8 +305,12 @@ def verify_and_derive_results(
     for m_idx, mk in enumerate(MODEL_ORDER):
         ma = arm_a_models[mk]
         mb = arm_b_models[mk]
+        require(ma["hf_id"] == EXPECTED_HF_IDS[mk], "BAD_HF_ID", f"{mk}")
         require(ma["layers"] == MODEL_LAYERS[mk], "BAD_LAYERS", f"{mk}")
         require(_is_int(ma["projection_count"]) and ma["projection_count"] == 21, "BAD_PROJ_CNT", f"{mk}")
+        require(_is_int(ma["n_cal_prompts"]) and ma["n_cal_prompts"] == 16, "BAD_MODEL_CAL_CNT", f"{mk}")
+        require(_is_int(ma["n_eval_prompts"]) and ma["n_eval_prompts"] == 8, "BAD_MODEL_EVAL_CNT", f"{mk}")
+        require(_is_num(ma["wall_s"]) and ma["wall_s"] > 0.0, "BAD_MODEL_WALL", f"{mk}")
         require(_is_int(ma["post_teardown_alloc_bytes"]) and ma["post_teardown_alloc_bytes"] < MAX_TEARDOWN_BYTES,
                 "MODEL_TEARDOWN", f"{mk}")
         projs = ma["projections"]
@@ -284,6 +319,18 @@ def verify_and_derive_results(
 
         for pk in expected_pkeys:
             rec = projs[pk]
+            sh_p = rec["shape"]
+            require(
+                type(sh_p) is list
+                and len(sh_p) == 2
+                and _is_int(sh_p[0])
+                and _is_int(sh_p[1])
+                and sh_p[0] > 0
+                and sh_p[1] > 0
+                and sh_p[1] % 64 == 0,
+                "BAD_PROJ_SHAPE",
+                f"{mk}/{pk}",
+            )
             require(_is_int(rec["n_cal_tokens"]) and rec["n_cal_tokens"] == 2048, "BAD_CAL_TOK", f"{mk}/{pk}")
             require(_is_int(rec["n_eval_tokens"]) and rec["n_eval_tokens"] == 1024, "BAD_EVAL_TOK", f"{mk}/{pk}")
             require(set(rec["operators"].keys()) == set(ARM_A_OPERATORS), "BAD_OPS", f"{mk}/{pk}")
@@ -331,8 +378,8 @@ def verify_and_derive_results(
             sel_sqs: list[float] = []
             ora_l2s: list[float] = []
             ora_sqs: list[float] = []
-            wins_id = 0
-            wins_s14u = 0
+            id_l2s: list[float] = []
+            s14u_l2s: list[float] = []
             wins_dsu = 0
             agree = 0
             op_counts: dict[str, int] = {op: 0 for op in SELECTOR_POOL}
@@ -361,10 +408,8 @@ def verify_and_derive_results(
                 sel_sqs.append(ssq)
                 ora_l2s.append(ol2)
                 ora_sqs.append(osq)
-                if sl2 < il2:
-                    wins_id += 1
-                if sl2 < s14l2:
-                    wins_s14u += 1
+                id_l2s.append(il2)
+                s14u_l2s.append(s14l2)
                 if sl2 < dsul2:
                     wins_dsu += 1
                 pp = bq["per_projection"][pk]
@@ -386,6 +431,9 @@ def verify_and_derive_results(
                     f"{mk}/{q}/{pk}",
                 )
 
+            wins_id, ties_id, losses_id = _count_wtl(sel_l2s, id_l2s)
+            wins_s14u, ties_s14u, losses_s14u = _count_wtl(sel_l2s, s14u_l2s)
+
             # Re-derive exact 100-permutation shuffled null.
             sel_list = [cal_map[pk] for pk in expected_pkeys]
             n_dist = len(set(sel_list))
@@ -394,12 +442,18 @@ def verify_and_derive_results(
             rng = random.Random(cell_seed)
             perm_l2s: list[float] = []
             perm_sqs: list[float] = []
-            for _ in range(SHUFFLE_NULL_N_PERMS):
+            prim_perm_map: dict[str, str] = {}
+            prim_perm_l2 = 0.0
+            for p_i in range(SHUFFLE_NULL_N_PERMS):
                 po = list(sel_list)
                 rng.shuffle(po)
                 if n_dist >= 2 and po == sel_list:
                     po = po[1:] + po[:1]
-                perm_l2s.append(statistics.mean(projs[pk]["operators"][po[i]][q]["eval_rel_out_l2"] for i, pk in enumerate(expected_pkeys)))
+                pl2_mean = statistics.mean(projs[pk]["operators"][po[i]][q]["eval_rel_out_l2"] for i, pk in enumerate(expected_pkeys))
+                if p_i == 0:
+                    prim_perm_map = {pk: po[i] for i, pk in enumerate(expected_pkeys)}
+                    prim_perm_l2 = _nz(pl2_mean, 6)
+                perm_l2s.append(pl2_mean)
                 perm_sqs.append(statistics.mean(projs[pk]["operators"][po[i]][q]["eval_out_sqnr_db"] for i, pk in enumerate(expected_pkeys)))
 
             m_sel_l2 = _nz(statistics.mean(sel_l2s), 6)
@@ -413,10 +467,27 @@ def verify_and_derive_results(
 
             require(math.isclose(bq["cal_selected_mean_eval_rel_out_l2"], m_sel_l2, rel_tol=0.0, abs_tol=1e-6), "ARM_B_SEL_L2", f"{mk}/{q}")
             require(math.isclose(bq["cal_selected_mean_eval_out_sqnr_db"], m_sel_sq, rel_tol=0.0, abs_tol=1e-6), "ARM_B_SEL_SQ", f"{mk}/{q}")
+            require(bq["shuffled_null"]["primary_perm_map"] == prim_perm_map, "ARM_B_PRIM_PERM_MAP", f"{mk}/{q}")
+            require(
+                math.isclose(bq["shuffled_null"]["primary_perm_mean_eval_rel_out_l2"], prim_perm_l2, rel_tol=0.0, abs_tol=1e-6),
+                "ARM_B_PRIM_PERM_L2",
+                f"{mk}/{q}",
+            )
             require(math.isclose(bq["shuffled_null"]["mean_eval_rel_out_l2"], m_shuf_l2, rel_tol=0.0, abs_tol=1e-6), "ARM_B_SHUF_L2", f"{mk}/{q}")
             require(math.isclose(bq["oracle_upper_bound"]["mean_eval_rel_out_l2"], m_ora_l2, rel_tol=0.0, abs_tol=1e-6), "ARM_B_ORA_L2", f"{mk}/{q}")
             require(bq["oracle_upper_bound"]["scope_label"] == "CEILING_LEAKAGE_DIAGNOSTIC_ONLY", "ARM_B_ORA_LBL", f"{mk}/{q}")
-            require(bq["wins_vs_id"] == wins_id and bq["wins_vs_s14_u64"] == wins_s14u, "ARM_B_WINS", f"{mk}/{q}")
+            require(
+                bq["wins_vs_id"] == wins_id
+                and bq["ties_vs_id"] == ties_id
+                and bq["losses_vs_id"] == losses_id
+                and bq["wins_vs_s14_u64"] == wins_s14u
+                and bq["ties_vs_s14_u64"] == ties_s14u
+                and bq["losses_vs_s14_u64"] == losses_s14u
+                and bq["wins_vs_d_star_u64"] == wins_dsu,
+                "ARM_B_WINS",
+                f"{mk}/{q}",
+            )
+            require(bq["selected_op_counts"] == op_counts, "ARM_B_OP_COUNTS", f"{mk}/{q}")
             require(bq["oracle_upper_bound"]["exact_agreement_count"] == agree, "ARM_B_AGREE", f"{mk}/{q}")
             require(bq["n_distinct_selected_ops"] == n_dist, "ARM_B_NDIST", f"{mk}/{q}")
 
@@ -1133,7 +1204,14 @@ def verify_report_parity(md_text: str, res: dict[str, Any]) -> None:
     sec3_text = md_text.split("## 3.")[1].split("### Table 5")[0]
     sec4_text = md_text.split("## 4.")[1]
 
+    hw = res["hardware"]
     for slice_txt, needle, code in (
+        (hdr_text, hw["gpu_name"], "PROSE_HW_GPU"),
+        (hdr_text, f"sm_{hw['compute_capability'].replace('.', '')}", "PROSE_HW_CC"),
+        (hdr_text, f"{hw['total_vram_gib']:.2f} GiB", "PROSE_HW_VRAM"),
+        (hdr_text, f"PyTorch {hw['torch_version']}", "PROSE_HW_TORCH"),
+        (hdr_text, f"CUDA {hw['cuda_version']}", "PROSE_HW_CUDA"),
+        (hdr_text, f"Triton {hw['triton_version']}", "PROSE_HW_TRITON"),
         (hdr_text, f"${m['estimated_usd']:.4f}", "PROSE_USD"),
         (hdr_text, f"{m['gpu_wall_s']:.2f}", "PROSE_WALL"),
         (hdr_text, f"{m['final_gpu_alloc_mib']:.2f} MiB", "PROSE_TEARDOWN"),
@@ -1208,10 +1286,18 @@ def verify_index_parity(index_text: str, res: dict[str, Any]) -> None:
     chain_lines = [ln for ln in index_text.splitlines() if "Progression Chain:" in ln]
     require(len(chain_lines) == 1, "INDEX_CHAIN_MISSING", "Missing Progression Chain line")
     chain = chain_lines[0]
+    qualified_chain_dstar = (
+        f"{dm['dstar_wins']}/27 wins "
+        f"({dm['all_dstar_hi_pct']}..{dm['all_dstar_lo_pct']} all-27; "
+        f"D^*+U_64 {dm['dsu_hi_pct']}..{dm['dsu_lo_pct']})"
+    )
+    require(
+        qualified_chain_dstar in chain,
+        "INDEX_UNQUALIFIED_RANGE",
+        "Progression Chain must pair 27/27 wins with (-7.8%..-44.2% all-27; D^*+U_64 -12.4%..-44.2%)",
+    )
     chain_needles = (
         "Round 05",
-        f"{dm['dstar_wins']}/27",
-        f"{dm['dsu_hi_pct']}..{dm['dsu_lo_pct']}",
         f"{dm['wins_id_total']}/189",
         f"{l2g['delta_sqnr_vs_s14_u64']:+.2f} dB",
         f"{gm['f32_dstar_u64']:.2f}x",
@@ -1235,6 +1321,7 @@ def verify_index_parity(index_text: str, res: dict[str, Any]) -> None:
         f"{m['gpu_wall_s']:.2f} s",
         f"{m['final_gpu_alloc_mib']:.2f} MiB",
         f"{dm['dstar_wins']}/27",
+        "D^*+U_64",
         f"{dm['dsu_hi_pct']}..{dm['dsu_lo_pct']}",
         f"{dm['all_dstar_hi_pct']}..{dm['all_dstar_lo_pct']}",
         f"{dm['s12_over']}/9",
@@ -1276,9 +1363,17 @@ def verify_readme_parity(readme_text: str, res: dict[str, Any]) -> None:
     r5_lines = [ln for ln in readme_text.splitlines() if "Round 05" in ln]
     require(len(r5_lines) == 1, "README_R5_LINE", f"Expected 1 Round 05 line in README, got {len(r5_lines)}")
     ln = r5_lines[0]
+    qualified_readme_dstar = (
+        f"{dm['dstar_wins']}/27 "
+        f"({dm['all_dstar_hi_pct']}..{dm['all_dstar_lo_pct']} all-27; "
+        f"D^*+U_64 {dm['dsu_hi_pct']}..{dm['dsu_lo_pct']})"
+    )
+    require(
+        qualified_readme_dstar in ln,
+        "README_UNQUALIFIED_RANGE",
+        "README Round 05 must pair 27/27 with (-7.8%..-44.2% all-27; D^*+U_64 -12.4%..-44.2%)",
+    )
     readme_needles = (
-        f"{dm['dstar_wins']}/27",
-        f"{dm['dsu_hi_pct']}..{dm['dsu_lo_pct']}",
         f"{dm['wins_id_total']}/189",
         f"{l2g['delta_sqnr_vs_s14_u64']:+.2f} dB",
         f"{gm['f32_dstar_u64']:.2f}x",
@@ -1426,7 +1521,7 @@ def run_r5_negative_controls(
     b_us["meta"]["estimated_usd"] = 0.01
     caught.append(_expect_fail(lambda: verify_and_derive_results(b_us, prereg_sha256=prereg_sha, raw_sha256=raw_sha), "USD_PARITY"))
 
-    # R5-29..34: REPORT.md disclaimer, table, evidence, header, stale range & prose tampers.
+    # R5-29..35: REPORT.md disclaimer, table, evidence, header, tag, stale range & prose tampers.
     caught.append(_expect_fail(lambda: verify_report_parity(md_text.replace(DISCLAIMER, "redacted"), res), "REPORT_DISCLAIMER"))
     caught.append(_expect_fail(lambda: verify_report_parity(md_text.replace("| **`PROMOTE`** |", "| **`FALSIFIED`** |", 1), res), "REPORT_T0_VERDICT"))
     caught.append(_expect_fail(lambda: verify_report_parity(md_text.replace("27/27 all rotation/quantizer", "99/27 all rotation/quantizer"), res), "REPORT_T0_EVIDENCE"))
@@ -1435,12 +1530,53 @@ def run_r5_negative_controls(
     caught.append(_expect_fail(lambda: verify_report_parity(md_text.replace("-12.4%", "-20.7% to -44.2%", 1), res), "PROSE_STALE_RANGE"))
     caught.append(_expect_fail(lambda: verify_report_parity(md_text.replace(f"${res['meta']['estimated_usd']:.4f}", "$9.9999", 1), res), "PROSE_USD"))
 
-    # R5-35..36: Cross-doc INDEX.md & README.md parity tampers (P1-3).
+    # R5-36..44: Additional provenance, Arm B raw diagnostics, and NVML parity/sum controls (P2-1/2/3/10).
+    b_hf = copy.deepcopy(raw)
+    b_hf["arm_a"]["models"]["qwen3_14b"]["hf_id"] = "fake/model"
+    caught.append(_expect_fail(lambda: verify_and_derive_results(b_hf, prereg_sha256=prereg_sha, raw_sha256=raw_sha), "BAD_HF_ID"))
+
+    b_shp = copy.deepcopy(raw)
+    b_shp["arm_a"]["models"]["qwen3_14b"]["projections"]["L2_gate_proj"]["shape"] = [5120, 65]
+    caught.append(_expect_fail(lambda: verify_and_derive_results(b_shp, prereg_sha256=prereg_sha, raw_sha256=raw_sha), "BAD_PROJ_SHAPE"))
+
+    b_opc = copy.deepcopy(raw)
+    b_opc["arm_b"]["models"]["qwen3_14b"]["nvfp4_g16"]["selected_op_counts"]["id"] = 99
+    caught.append(_expect_fail(lambda: verify_and_derive_results(b_opc, prereg_sha256=prereg_sha, raw_sha256=raw_sha), "ARM_B_OP_COUNTS"))
+
+    b_ppl = copy.deepcopy(raw)
+    b_ppl["arm_b"]["models"]["qwen3_14b"]["nvfp4_g16"]["shuffled_null"]["primary_perm_mean_eval_rel_out_l2"] += 0.1
+    caught.append(_expect_fail(lambda: verify_and_derive_results(b_ppl, prereg_sha256=prereg_sha, raw_sha256=raw_sha), "ARM_B_PRIM_PERM_L2"))
+
+    b_nps = copy.deepcopy(raw)
+    b_nps["arm_c"]["shapes"]["8192x14336"]["pairs"]["bf16_dstar_u64"]["nvml_fused"]["poll_ok"] -= 1
+    caught.append(_expect_fail(lambda: verify_and_derive_results(b_nps, prereg_sha256=prereg_sha, raw_sha256=raw_sha), "NVML_POLL_SUM"))
+
+    b_nts = copy.deepcopy(raw)
+    b_nts["arm_c"]["shapes"]["8192x14336"]["pairs"]["bf16_dstar_u64"]["nvml_fused"]["thr_ok"] -= 1
+    caught.append(_expect_fail(lambda: verify_and_derive_results(b_nts, prereg_sha256=prereg_sha, raw_sha256=raw_sha), "NVML_THR_SUM"))
+
+    b_nph = copy.deepcopy(raw)
+    b_nph["arm_c"]["shapes"]["8192x14336"]["pairs"]["bf16_dstar_u64"]["nvml_fused"]["energy_joules"] *= 2.0
+    caught.append(_expect_fail(lambda: verify_and_derive_results(b_nph, prereg_sha256=prereg_sha, raw_sha256=raw_sha), "NVML_PHYSICS"))
+
+    b_ntk = copy.deepcopy(raw)
+    nf_tk = b_ntk["arm_c"]["shapes"]["8192x14336"]["pairs"]["bf16_dstar_u64"]["nvml_fused"]
+    nf_tk["total_tokens"] = nf_tk["steps"] * 1024
+    nf_tk["tok_per_j"] = round(nf_tk["total_tokens"] / nf_tk["energy_joules"], 3)
+    caught.append(_expect_fail(lambda: verify_and_derive_results(b_ntk, prereg_sha256=prereg_sha, raw_sha256=raw_sha), "NVML_TOTAL_TOKENS_PARITY"))
+
+    b_ngb = copy.deepcopy(raw)
+    b_ngb["arm_c"]["shapes"]["8192x14336"]["pairs"]["bf16_dstar_u64"]["nvml_fused"]["gb_per_j"] += 50.0
+    caught.append(_expect_fail(lambda: verify_and_derive_results(b_ngb, prereg_sha256=prereg_sha, raw_sha256=raw_sha), "NVML_GBJ_PARITY"))
+
+    # R5-45..50: Cross-doc INDEX.md & README.md parity + R2 P1-1 unqualified range tampers.
     if index_text is not None:
         caught.append(_expect_fail(lambda: verify_index_parity(index_text.replace("-12.4%..-44.2%", "-20.7%..-44.2%", 1), res), "INDEX_STALE_RANGE"))
+        caught.append(_expect_fail(lambda: verify_index_parity(index_text.replace("(-7.8%..-44.2% all-27; D^*+U_64 -12.4%..-44.2%)", "-12.4%..-44.2%", 1), res), "INDEX_UNQUALIFIED_RANGE"))
         caught.append(_expect_fail(lambda: verify_index_parity(index_text.replace("43.62 dB", "10.00 dB", 1), res), "INDEX_R5_SUMMARY"))
     if readme_text is not None:
         caught.append(_expect_fail(lambda: verify_readme_parity(readme_text.replace("-12.4%..-44.2%", "-20.7%..-44.2%", 1), res), "README_STALE_RANGE"))
+        caught.append(_expect_fail(lambda: verify_readme_parity(readme_text.replace("(-7.8%..-44.2% all-27; D^*+U_64 -12.4%..-44.2%)", "-12.4%..-44.2%", 1), res), "README_UNQUALIFIED_RANGE"))
         caught.append(_expect_fail(lambda: verify_readme_parity(readme_text.replace("GSR-64", "OLD_OP", 1), res), "README_R5_PARITY"))
 
     return caught

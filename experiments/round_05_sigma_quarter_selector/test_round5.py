@@ -56,7 +56,8 @@ def _sample_index_md(res: dict[str, Any]) -> str:
     l2g = dm["l2g"]
     nv_sum = dm["nv_sum"]
     return (
-        f"**Progression Chain:** `Round 05 ({dm['dstar_wins']}/27 {dm['dsu_hi_pct']}..{dm['dsu_lo_pct']} "
+        f"**Progression Chain:** `Round 05 ({dm['dstar_wins']}/27 wins "
+        f"({dm['all_dstar_hi_pct']}..{dm['all_dstar_lo_pct']} all-27; D^*+U_64 {dm['dsu_hi_pct']}..{dm['dsu_lo_pct']}) "
         f"{dm['wins_id_total']}/189 {l2g['delta_sqnr_vs_s14_u64']:+.2f} dB "
         f"GSR-64 Block-H16 {gm['f32_dstar_u64']:.2f}x {dm['u64_ieee_sci']} ${m['estimated_usd']:.4f})`\n\n"
         "| Round | Target & Hardware | Headline E2E / Kernel Result | Spend | Artifacts |\n"
@@ -64,7 +65,7 @@ def _sample_index_md(res: dict[str, Any]) -> str:
         f"| **Round 05** (Fused Triton vs `GSR-64`/`Block-H16`) | `[PRE-AUDIT / TEAM-OPEN]` | "
         f"`{dm['promoted']}/{dm['total_gates']}` `PROMOTE` / `{dm['falsified']}/{dm['total_gates']}` `FALSIFIED` "
         f"({m['gpu_wall_s']:.2f} s, {m['final_gpu_alloc_mib']:.2f} MiB): "
-        f"{dm['dstar_wins']}/27 {dm['dsu_hi_pct']}..{dm['dsu_lo_pct']} ({dm['all_dstar_hi_pct']}..{dm['all_dstar_lo_pct']}), "
+        f"{dm['dstar_wins']}/27 (D^*+U_64 {dm['dsu_hi_pct']}..{dm['dsu_lo_pct']}; {dm['all_dstar_hi_pct']}..{dm['all_dstar_lo_pct']} all-27), "
         f"{dm['s12_over']}/9, {dm['wins_id_total']}/189, {dm['wins_s14_total']}/189, {dm['ora_agree_pct']}, "
         f"{dm['max_ora_gap']}, {dm['non_deg_cells']}/8, {l2g['cal_selected_eval_out_sqnr_db']:.2f} dB, "
         f"{l2g['delta_sqnr_vs_s14_u64']:+.2f} dB, {dm['u64_ieee_sci']}, {dm['had163_bf16io_err']}, "
@@ -82,7 +83,8 @@ def _sample_readme_md(res: dict[str, Any]) -> str:
     gm = res["arm_c"]["geomean_speedup_x"]
     l2g = dm["l2g"]
     return (
-        f"| [`experiments/`](experiments/INDEX.md) | Round 05 ({dm['dstar_wins']}/27 {dm['dsu_hi_pct']}..{dm['dsu_lo_pct']}, "
+        f"| [`experiments/`](experiments/INDEX.md) | Round 05 ({dm['dstar_wins']}/27 "
+        f"({dm['all_dstar_hi_pct']}..{dm['all_dstar_lo_pct']} all-27; D^*+U_64 {dm['dsu_hi_pct']}..{dm['dsu_lo_pct']}), "
         f"{dm['wins_id_total']}/189, {l2g['delta_sqnr_vs_s14_u64']:+.2f} dB, GSR-64/Block-H16 "
         f"{gm['f32_dstar_u64']:.2f}x {v.THUE_MORSE_SCHEDULE}, {dm['promoted']}/{dm['total_gates']} PROMOTE, "
         f"${m['estimated_usd']:.4f}) |\n"
@@ -216,6 +218,19 @@ class TestRound05Verifier(unittest.TestCase):
         self._expect_fail(lambda: self._verify(d), "BAD_HALO_COMMIT")
         self._expect_fail(lambda: self._verify(self.raw, rsha="not-hex"), "BAD_RAW_SHA")
 
+        d = copy.deepcopy(self.raw)
+        d["run_id"] = "   "
+        self._expect_fail(lambda: self._verify(d), "BAD_RUN_ID")
+        d = copy.deepcopy(self.raw)
+        d["run_id"] = 123
+        self._expect_fail(lambda: self._verify(d), "BAD_RUN_ID")
+        d = copy.deepcopy(self.raw)
+        d["container_image"] = "wrong/image:1.0"
+        self._expect_fail(lambda: self._verify(d), "BAD_CONTAINER_IMAGE")
+        d = copy.deepcopy(self.raw)
+        d["hardware"]["gpu_name"] = "NVIDIA A100"
+        self._expect_fail(lambda: self._verify(d), "BAD_HARDWARE")
+
         for field, bad_val, code in (
             ("local_gpu_used", True, "LOCAL_GPU_USED"),
             ("scale_volume_read_only", False, "VOL_NOT_RO"),
@@ -312,6 +327,14 @@ class TestRound05Verifier(unittest.TestCase):
         rec_jps["joules_per_step"] = base["joules_per_step"] * 1.5
         self._expect_fail(lambda: v._check_nvml_record(rec_jps, "jps"), "NVML_JPS_PARITY")
 
+        rec_psum = copy.deepcopy(base)
+        rec_psum["poll_ok"] -= 1
+        self._expect_fail(lambda: v._check_nvml_record(rec_psum, "psum"), "NVML_POLL_SUM")
+
+        rec_tsum = copy.deepcopy(base)
+        rec_tsum["thr_ok"] -= 1
+        self._expect_fail(lambda: v._check_nvml_record(rec_tsum, "tsum"), "NVML_THR_SUM")
+
     def test_05_arm_a_and_b_invariants(self) -> None:
         d = copy.deepcopy(self.raw)
         del d["arm_a"]["models"]["qwen3_14b"]
@@ -330,12 +353,28 @@ class TestRound05Verifier(unittest.TestCase):
         self._expect_fail(lambda: self._verify(d), "BAD_SHUF_N")
 
         d = copy.deepcopy(self.raw)
+        d["arm_a"]["models"]["qwen3_14b"]["hf_id"] = "wrong/model"
+        self._expect_fail(lambda: self._verify(d), "BAD_HF_ID")
+
+        d = copy.deepcopy(self.raw)
         d["arm_a"]["models"]["qwen3_14b"]["layers"] = [1, 2, 3]
         self._expect_fail(lambda: self._verify(d), "BAD_LAYERS")
 
         d = copy.deepcopy(self.raw)
         d["arm_a"]["models"]["qwen3_14b"]["projection_count"] = 20
         self._expect_fail(lambda: self._verify(d), "BAD_PROJ_CNT")
+
+        for mf, bad_v, mcode in (
+            ("n_cal_prompts", 15, "BAD_MODEL_CAL_CNT"),
+            ("n_cal_prompts", True, "BAD_MODEL_CAL_CNT"),
+            ("n_eval_prompts", 7, "BAD_MODEL_EVAL_CNT"),
+            ("n_eval_prompts", True, "BAD_MODEL_EVAL_CNT"),
+            ("wall_s", 0.0, "BAD_MODEL_WALL"),
+            ("wall_s", True, "BAD_MODEL_WALL"),
+        ):
+            d = copy.deepcopy(self.raw)
+            d["arm_a"]["models"]["qwen3_14b"][mf] = bad_v
+            self._expect_fail(lambda dd=d: self._verify(dd), mcode)
 
         d = copy.deepcopy(self.raw)
         d["arm_a"]["models"]["qwen3_14b"]["post_teardown_alloc_bytes"] = v.MAX_TEARDOWN_BYTES
@@ -344,6 +383,11 @@ class TestRound05Verifier(unittest.TestCase):
         d = copy.deepcopy(self.raw)
         del d["arm_a"]["models"]["qwen3_14b"]["projections"]["L2_gate_proj"]
         self._expect_fail(lambda: self._verify(d), "BAD_PROJ_KEYS")
+
+        for bad_shape in ([5120], [True, 5120], [5120, True], [0, 5120], [5120, 0], [5120, 65], "5120x5120"):
+            d = copy.deepcopy(self.raw)
+            d["arm_a"]["models"]["qwen3_14b"]["projections"]["L2_gate_proj"]["shape"] = bad_shape
+            self._expect_fail(lambda dd=d: self._verify(dd), "BAD_PROJ_SHAPE")
 
         d = copy.deepcopy(self.raw)
         d["arm_a"]["models"]["qwen3_14b"]["projections"]["L2_gate_proj"]["n_cal_tokens"] = 100
@@ -387,12 +431,20 @@ class TestRound05Verifier(unittest.TestCase):
             (lambda b: b["per_projection"]["L2_gate_proj"].__setitem__("delta_l2_vs_id", 0.5), "ARM_B_PP_DELTA"),
             (lambda b: b["per_projection"]["L2_gate_proj"].__setitem__("delta_sqnr_vs_s14_u64", 99.0), "ARM_B_PP_DELTA"),
             (lambda b: b["shuffled_null"].__setitem__("seed", 1), "ARM_B_SHUF_SEED"),
+            (lambda b: b["shuffled_null"]["primary_perm_map"].__setitem__("L2_gate_proj", "id"), "ARM_B_PRIM_PERM_MAP"),
+            (lambda b: b["shuffled_null"].__setitem__("primary_perm_mean_eval_rel_out_l2", 0.5), "ARM_B_PRIM_PERM_L2"),
             (lambda b: b.__setitem__("cal_selected_mean_eval_rel_out_l2", 0.5), "ARM_B_SEL_L2"),
             (lambda b: b.__setitem__("cal_selected_mean_eval_out_sqnr_db", 1.0), "ARM_B_SEL_SQ"),
             (lambda b: b["shuffled_null"].__setitem__("mean_eval_rel_out_l2", 0.5), "ARM_B_SHUF_L2"),
             (lambda b: b["oracle_upper_bound"].__setitem__("mean_eval_rel_out_l2", 0.5), "ARM_B_ORA_L2"),
             (lambda b: b["oracle_upper_bound"].__setitem__("scope_label", "BAD"), "ARM_B_ORA_LBL"),
             (lambda b: b.__setitem__("wins_vs_id", 0), "ARM_B_WINS"),
+            (lambda b: b.__setitem__("ties_vs_id", 1), "ARM_B_WINS"),
+            (lambda b: b.__setitem__("losses_vs_id", 1), "ARM_B_WINS"),
+            (lambda b: b.__setitem__("ties_vs_s14_u64", 99), "ARM_B_WINS"),
+            (lambda b: b.__setitem__("losses_vs_s14_u64", 99), "ARM_B_WINS"),
+            (lambda b: b.__setitem__("wins_vs_d_star_u64", 99), "ARM_B_WINS"),
+            (lambda b: b["selected_op_counts"].__setitem__("id", 99), "ARM_B_OP_COUNTS"),
             (lambda b: b["oracle_upper_bound"].__setitem__("exact_agreement_count", 0), "ARM_B_AGREE"),
             (lambda b: b.__setitem__("n_distinct_selected_ops", 99), "ARM_B_NDIST"),
         ):
@@ -553,6 +605,12 @@ class TestRound05Verifier(unittest.TestCase):
 
         # Section-scoped prose headline, range, P1-4, and P2-1..4 checks.
         self._expect_fail(lambda: v.verify_report_parity(self.md.replace("## 0.", "## X."), self.res), "REPORT_SECTIONS")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("NVIDIA H200", "NVIDIA A100", 1), self.res), "PROSE_HW_GPU")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("sm_90", "sm_80", 1), self.res), "PROSE_HW_CC")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("139.81 GiB", "80.00 GiB", 1), self.res), "PROSE_HW_VRAM")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("PyTorch 2.11.0+cu130", "PyTorch 2.0", 1), self.res), "PROSE_HW_TORCH")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("CUDA 13.0", "CUDA 12.0", 1), self.res), "PROSE_HW_CUDA")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("Triton 3.6.0", "Triton 3.0", 1), self.res), "PROSE_HW_TRITON")
         self._expect_fail(lambda: v.verify_report_parity(self.md.replace("-12.4%", "-20.7% to -44.2%", 1), self.res), "PROSE_STALE_RANGE")
         self._expect_fail(lambda: v.verify_report_parity(self.md.replace("$0.2326", "$9.9999", 1), self.res), "PROSE_USD")
         self._expect_fail(lambda: v.verify_report_parity(self.md.replace("184.48", "999.99", 1), self.res), "PROSE_WALL")
@@ -575,6 +633,15 @@ class TestRound05Verifier(unittest.TestCase):
         self.assertEqual(pman["cal_prompts_sha256"], v.EXPECTED_CAL_PROMPTS_SHA256)
         self.assertEqual(pman["eval_prompts_sha256"], v.EXPECTED_EVAL_PROMPTS_SHA256)
         self.assertEqual(len(set(pman["cal_prompt_item_sha256s"]) & set(pman["eval_prompt_item_sha256s"])), 0)
+        ops = m5.build_rotation_ops_np()
+        self.assertEqual(ops["u64"].shape, (64, 64))
+        self.assertEqual(ops["had163"].shape, (16, 16))
+        mon = m5.SteadyNvmlMonitor(device_index=0, poll_hz=200.0, mock_power_w=320.0)
+        mon.start()
+        time.sleep(0.05)
+        nrep = mon.stop(steps=10, total_tokens=10240, total_gb=1.0)
+        self.assertEqual(nrep["backend"], "mock")
+        self.assertFalse(nrep["telemetry_complete"])
         runner_src = (HERE / "modal_round5_h200.py").read_text(encoding="utf-8")
         self.assertIn("out_f32_unfused", runner_src)
         self.assertIn("out=out_bf16_unfused.view(-1, 64)", runner_src)
@@ -587,18 +654,41 @@ class TestRound05Verifier(unittest.TestCase):
         v.verify_readme_parity(rdm_txt, self.res)
 
         caught = v.run_r5_negative_controls(self.raw, self.res, self.md, index_text=idx_txt, readme_text=rdm_txt)
-        self.assertGreaterEqual(len(caught), 39)
+        expected_cnt = 44 + (3 if idx_txt is not None else 0) + (3 if rdm_txt is not None else 0)
+        self.assertGreaterEqual(len(caught), expected_cnt)
 
         self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("-12.4%..-44.2%", "-20.7%..-44.2%", 1), self.res), "INDEX_STALE_RANGE")
+        self._expect_fail(
+            lambda: v.verify_index_parity(
+                idx_txt.replace("(-7.8%..-44.2% all-27; D^*+U_64 -12.4%..-44.2%)", "-12.4%..-44.2%", 1),
+                self.res,
+            ),
+            "INDEX_UNQUALIFIED_RANGE",
+        )
         self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("Progression Chain:", "Chain:"), self.res), "INDEX_CHAIN_MISSING")
         self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("189/189", "0/189", 1), self.res), "INDEX_CHAIN_PARITY")
         self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("**Round 05**", "**Round 99**"), self.res), "INDEX_R5_ROW")
         self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("Fused Triton vs `GSR-64`/`Block-H16`", "Fused Triton", 1), self.res), "INDEX_R5_LABEL")
         self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("[PRE-AUDIT / TEAM-OPEN]", "[RAW]"), self.res), "INDEX_R5_TAG")
         self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("43.62 dB", "10.00 dB", 1), self.res), "INDEX_R5_SUMMARY")
+        self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("D^*+U_64", "D^*", 2).replace("D^*", "OP", 1), self.res), "INDEX_UNQUALIFIED_RANGE")
+        self._expect_fail(
+            lambda: v.verify_index_parity(
+                idx_txt.replace("`D^*+U_64`", "`OP`", 1) if "`D^*+U_64`" in idx_txt else idx_txt.replace("27/27 (D^*+U_64", "27/27 (OP", 1),
+                self.res,
+            ),
+            "INDEX_R5_SUMMARY",
+        )
         self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("`$0.2326`", "`$9.9999`", 1), self.res), "INDEX_R5_SPEND")
 
         self._expect_fail(lambda: v.verify_readme_parity(rdm_txt.replace("-12.4%..-44.2%", "-20.7%..-44.2%", 1), self.res), "README_STALE_RANGE")
+        self._expect_fail(
+            lambda: v.verify_readme_parity(
+                rdm_txt.replace("(-7.8%..-44.2% all-27; D^*+U_64 -12.4%..-44.2%)", "-12.4%..-44.2%", 1),
+                self.res,
+            ),
+            "README_UNQUALIFIED_RANGE",
+        )
         self._expect_fail(lambda: v.verify_readme_parity(rdm_txt.replace("Round 05", "Round 99"), self.res), "README_R5_LINE")
         self._expect_fail(lambda: v.verify_readme_parity(rdm_txt.replace("GSR-64", "OLD_OP", 1), self.res), "README_R5_PARITY")
 

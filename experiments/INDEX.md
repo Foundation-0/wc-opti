@@ -2,7 +2,7 @@
 
 Structured, self-verifying experiment ledger following strict preregistration, telemetry, parity, and honest-accounting standards against pinned **`whitecircle/halo@competition`** (`v1.3.0`, `2e91de0e3aab1387d608845ecc3ec119c7924775`).
 
-**Progression Chain:** `Round 01 (+11.53% / -17.01 GiB) -> Round 02 (+30.04% / -25.00 GiB) -> Round 03 (2.4836x NVFP4 / 1.2637x BF16, -32.074 to -79.695 GiB, 16/16 cpu16 bit-exact direct sweep) -> Round 04 (14B–31B U_64 / BW_16^int Q_16 automorphism / W_white Σ^{1/4} / mxfp8 8/8+6/6+steady NVML, $0.2345) -> Round 05 (14B/26B-A4B/31B D^*=Σ^{1/4}|W|^{-1/2} 27/27 wins -12.4%..-44.2%, cal-frozen selector 189/189 vs Id & L2_gate +5.77 dB, FP32-exact Triton D^*⊗U_64/Had.16.3 vs GSR-64/Block-H16 3.17x / 0.0-1.91e-6 err w/ Thue-Morse ABBABAAB, $0.2326)`
+**Progression Chain:** `Round 01 (+11.53% / -17.01 GiB) -> Round 02 (+30.04% / -25.00 GiB) -> Round 03 (2.4836x NVFP4 / 1.2637x BF16, -32.074 to -79.695 GiB, 16/16 cpu16 bit-exact direct sweep) -> Round 04 (14B–31B U_64 / BW_16^int Q_16 automorphism / W_white Σ^{1/4} / mxfp8 8/8+6/6+steady NVML, $0.2345) -> Round 05 (14B/26B-A4B/31B D^*=Σ^{1/4}|W|^{-1/2} 27/27 wins (-7.8%..-44.2% all-27; D^*+U_64 -12.4%..-44.2%), cal-frozen selector 189/189 vs Id & L2_gate +5.77 dB, FP32-exact Triton D^*⊗U_64/Had.16.3 vs GSR-64/Block-H16 3.17x / 0.0-1.91e-6 err w/ Thue-Morse ABBABAAB, $0.2326)`
 
 | Round | Target & Hardware | Headline E2E / Kernel Result | Spend | Artifacts |
 |---|---|---|---:|---|

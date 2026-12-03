@@ -1,2 +1,56 @@
-# wc-optim
-white circle halo hackathon optimization track
+# `Foundation-0/wc-opti` — White Circle HALO Optimization Hub (Play A)
+
+Team coordination, engineering design, and formal-verification workspace for the **White Circle HALO Optimization Track (`opt-*`)** (`whitecircle/halo@competition`, `v1.3.0`), targeting high-leverage, modular, mathematically verified speedups before the **December 10, 2026 at 22:59 UTC** cutoff.
+
+> [!IMPORTANT]
+> **Security, Visibility & Scope Boundaries**
+> - This repository (`Foundation-0/wc-opti`) is a **private team collaboration hub**. Never commit API keys, credit redemption codes, promo codes, claim URLs, invite links, model weights (`>10 MB`), or local machine paths.
+> - **Hardware Gate:** Official HALO evaluations run exclusively on `x86_64` Linux with NVIDIA driver `R580+`, `PyTorch 2.11.0+cu130`, `whitehalo==1.3.0`, and **Hopper (`H100`, `H200`) or Blackwell (`B200`, `B300`, `RTX 6000 PRO`)** GPUs. Local Ampere/Ada/Apple systems are strictly for CPU unit logic, tokenizer/packing tests, and formal proofs — never cite non-supported hardware timings as HALO numbers.
+
+---
+
+## 1. Why This Team Setup Can Win `opt-*`
+
+HALO ranks each `opt-*` submission **per GPU tier** (`H100`, `H200`, `B200`, `B300`, `RTX 6000 PRO`) on a `100`-point rubric:
+
+| Rubric Component | Weight | What Actually Scores | Our Strategy |
+|---|---:|---|---|
+| **E2E Geomean Speedup** | **35%** | Geometric mean across all required shape grid points (`1k..32k` at `b=1, b=max`, plus `64k/128k` where defined) and `*-cpu16` preprocessing; noise-floor gains score `0`, regressions hurt geomean | Target verified `v1.3.0` bottlenecks (`#267`, `FrozenBank` `9s/19s` dequant gap, `Inkling-2` softcapped SwiGLU, `cpu16` Arrow tokenization/packing) and prune any shape regression |
+| **Uniqueness / Priority** | **20%** | **`halo-competition` GitHub App** snapshots up to **`50` branches** in `<user>/halo-private` every **~30 minutes** to timestamp code hashes & priority | Land clean, working, modular optimizations early (`Days 1–4`) rather than hoarding monoliths until Dec 10; keep `<50` active branches cleanly curated |
+| **Single-Step Time** | **15%** | Pure warm training step wall time | Eliminate repeated Triton dequantization materializations, dual grouped-GEMM launches, and unfused eager softcap ops; chase `torch.compile(fullgraph=True)` |
+| **LoC & Modularity** | **15%** | Upstream-quality abstractions, small diff footprint, zero hacks | Keep every kernel/loader improvement `<150 LoC`, toggleable, and cleanly isolated outside `scripts/benchmarks/reference/` |
+| **Technical Writeup** | **15%** | Bottleneck diagnosis, roofline/trace evidence, honest ablations & failure modes | Deliver a **toggleable speedup waterfall**, exact numerical parity (`max|Δloss|`, `max|Δgrad|`), `20 Hz` NVML `J/step` telemetry, static kernel checks, and **Pure-`Init` Lean 4.36.0 equivalence certificates** |
+
+---
+
+## 2. Active Starter Discussion Issues (Jump In Here!)
+
+1. **Issue #1 — Track, Hardware & Branch Governance:**
+   [`[Track & Hardware] Target Models (opt-gemma / opt-inkling / others), GPU Tier Allocation & 50-Branch GitHub App Strategy`](https://github.com/Foundation-0/wc-opti/issues/1)
+2. **Issue #2 — Optimization Waterfall & Kernel/CPU Attacks:**
+   [`[Brainstorm] Optimization Waterfall — GluCombine 1-GEMM (#267), FrozenBank Cache (9s/19s), silitok (*-cpu16) + Team Ideas`](https://github.com/Foundation-0/wc-opti/issues/2)
+3. **Issue #3 — Cross-Harness Lean & Numerical Parity Verification:**
+   [`[Verification & Lean] Cross-Harness Equivalence Proofs & Numerical Parity Gates (Aletheia Pure-Init Lean 4.36.0 × Team Lean Harnesses)`](https://github.com/Foundation-0/wc-opti/issues/3)
+
+---
+
+## 3. Repository Layout
+
+| Path | Purpose |
+|---|---|
+| [`docs/BRAINSTORM_OPTI.md`](docs/BRAINSTORM_OPTI.md) | Concrete optimization directions (`GluCombine.softcapped_silu`, `halo#267` 1-GEMM `[gate\|up]`, `FrozenBank` cache, `silitok`-inspired `*-cpu16` tokenization/packing, `opt-gemma`, `opt-inkling`, `torch.compile`, and the verification "Whoa Factor") |
+| [`docs/PRIOR_WORK_AND_REFERENCES.md`](docs/PRIOR_WORK_AND_REFERENCES.md) | Verified public links to `whitecircle/halo` (`v1.3.0`), Moissanite Labs SiliStack (`silitok`, `siliquant`, `weft`, `silikernels`, `holosphere`, `transverse-interp`), `Foundation-0` Lean repos (`ground0`, `continuum`, `math0`, `aletheia`), and public `ahrazzle` Hugging Face artifacts |
+| [`docs/HARNESS_AND_BENCHMARK_PROTOCOL.md`](docs/HARNESS_AND_BENCHMARK_PROTOCOL.md) | Official `<30m` rerun compliance, `compare.py` parity gates, `<=50`-branch GitHub App hygiene, NVML energy protocol, and Pure-`Init` Lean × Collaborator Lean interface |
+| [`docs/DAY1_TO_DAY8_ROADMAP.md`](docs/DAY1_TO_DAY8_ROADMAP.md) | Day 1–8 sprint schedule (`Dec 2 -> Dec 10, 22:59 UTC`) and non-sensitive compute/credit allocation plan |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Peer-to-peer GitHub workflow, branch naming, zero-leak checklist, and PR expectations |
+| [`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/) | Templates for [`opt_proposal.md`](.github/ISSUE_TEMPLATE/opt_proposal.md) and [`ablation_report.md`](.github/ISSUE_TEMPLATE/ablation_report.md) |
+
+---
+
+## 4. Branch & Submission Discipline (`<user>/halo-private` vs `wc-opti`)
+
+- **Use `Foundation-0/wc-opti` (`this repo`)** for architecture notes, kernel prototypes, CPU microbenchmarks, Lean 4 proof packages, ablation tables, and issue discussions.
+- **Use `<user>/halo-private` (created via `whitecircle/halo` `competition/setup.sh`)** as the official submission repo watched by the `halo-competition` GitHub App:
+  - Keep active branches strictly below **`50`** at all times (recommended steady state `<= 12` feature branches + `work`).
+  - Push clean, small, tested commits early to lock **Uniqueness (`20%`)** timestamps before merging into `work`.
+  - Never modify `scripts/benchmarks/reference/`, never add `pyproject.toml` runtime installs to `--run.command`, keep every file `<= 10 MB`, and keep total repo git-history growth `< 100 MB`.

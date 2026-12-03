@@ -1,0 +1,467 @@
+{
+  "kill_gates": {
+    "KG_A_EXACT_Q": true,
+    "KG_B_BENCHMARK": true,
+    "KG_B_EXACT_Q": true,
+    "KG_LEAN_LIVE": true,
+    "KG_R5_CONTROLS": true
+  },
+  "lean_verification": {
+    "forbidden_axioms_found": 0,
+    "lake_build_rc": 0,
+    "leanchecker_fresh": true,
+    "leanchecker_spec_rc": 0,
+    "leanchecker_verify_axioms_rc": 0,
+    "max_axiom_set": [
+      "Quot.sound",
+      "propext"
+    ],
+    "mode": "live_lean_4_36_0",
+    "theorem_sections": {
+      "core": 31,
+      "part_a": 30,
+      "part_b": 21,
+      "total": 82
+    },
+    "theorems_audited": 82,
+    "zero_axiom_theorems": 11
+  },
+  "novelty_class": "N1",
+  "overall_pass": true,
+  "part_a_beckmann_hodge_farkas": {
+    "all_b_dot_grad_tau_eq_neg1": true,
+    "all_cycle_cost_drop_positive": true,
+    "all_dirichlet_pythagoras_exact": true,
+    "all_hodge_orthogonal": true,
+    "all_zero_duality_gap": true,
+    "cyclic_instance_count": 4,
+    "instance_count": 5,
+    "instances": {
+      "bridge_two_cycles": {
+        "active_edges": 9,
+        "b_dot_grad_tau_eq_neg1": true,
+        "dual_value_q": "55/6",
+        "duality_gap_q": "0",
+        "edges": 9,
+        "hodge_cycle_subtraction": {
+          "cost_drop_q": "7/3",
+          "curl_cost_q": "23/2",
+          "dirichlet_grad_q": "21",
+          "dirichlet_pythagoras_exact": true,
+          "dirichlet_rot_q": "14/3",
+          "dirichlet_total_q": "77/3",
+          "hodge_pairing_q": "0",
+          "opt_cost_q": "55/6"
+        },
+        "primal_cost_q": "55/6",
+        "total_mass_q": "2",
+        "vertices": 8
+      },
+      "cycle_6": {
+        "active_edges": 6,
+        "b_dot_grad_tau_eq_neg1": true,
+        "dual_value_q": "15/4",
+        "duality_gap_q": "0",
+        "edges": 6,
+        "hodge_cycle_subtraction": {
+          "cost_drop_q": "5/2",
+          "curl_cost_q": "25/4",
+          "dirichlet_grad_q": "13",
+          "dirichlet_pythagoras_exact": true,
+          "dirichlet_rot_q": "29/10",
+          "dirichlet_total_q": "159/10",
+          "hodge_pairing_q": "0",
+          "opt_cost_q": "15/4"
+        },
+        "primal_cost_q": "15/4",
+        "total_mass_q": "3/2",
+        "vertices": 6
+      },
+      "grid_3x3": {
+        "active_edges": 12,
+        "b_dot_grad_tau_eq_neg1": true,
+        "dual_value_q": "32/5",
+        "duality_gap_q": "0",
+        "edges": 12,
+        "hodge_cycle_subtraction": {
+          "cost_drop_q": "1",
+          "curl_cost_q": "37/5",
+          "dirichlet_grad_q": "12",
+          "dirichlet_pythagoras_exact": true,
+          "dirichlet_rot_q": "9/4",
+          "dirichlet_total_q": "57/4",
+          "hodge_pairing_q": "0",
+          "opt_cost_q": "32/5"
+        },
+        "primal_cost_q": "32/5",
+        "total_mass_q": "2",
+        "vertices": 9
+      },
+      "path_6": {
+        "active_edges": 5,
+        "b_dot_grad_tau_eq_neg1": true,
+        "dual_value_q": "25/6",
+        "duality_gap_q": "0",
+        "edges": 5,
+        "hodge_cycle_subtraction": null,
+        "primal_cost_q": "25/6",
+        "total_mass_q": "7/6",
+        "vertices": 6
+      },
+      "prism_6": {
+        "active_edges": 7,
+        "b_dot_grad_tau_eq_neg1": true,
+        "dual_value_q": "23/6",
+        "duality_gap_q": "0",
+        "edges": 9,
+        "hodge_cycle_subtraction": {
+          "cost_drop_q": "1",
+          "curl_cost_q": "29/6",
+          "dirichlet_grad_q": "21/2",
+          "dirichlet_pythagoras_exact": true,
+          "dirichlet_rot_q": "50/27",
+          "dirichlet_total_q": "667/54",
+          "hodge_pairing_q": "0",
+          "opt_cost_q": "23/6"
+        },
+        "primal_cost_q": "23/6",
+        "total_mass_q": "2",
+        "vertices": 6
+      }
+    },
+    "kg_a_exact_q_pass": true
+  },
+  "part_b_exact_q_bbp_trajectory": {
+    "all_gap_identity_exact": true,
+    "all_supercritical_overlaps_in_0_1": true,
+    "gamma_q": "1/4",
+    "lambda_plus_q": "9/4",
+    "peak_lambda_bbp_q": "481429/92400",
+    "peak_step": 9,
+    "peak_theta_q": "300/77",
+    "reabsorption_step": 82,
+    "s_q": "1/2",
+    "steps": 150,
+    "subcritical_steps": 69,
+    "supercritical_steps": 81
+  },
+  "part_b_lora_benchmark": {
+    "gate_eval": {
+      "kg_b_benchmark_pass": true,
+      "null_arms_zero_false_triggers": 5,
+      "overfit_arms_passed": 2
+    },
+    "null_arms": [
+      {
+        "arm": "null_pure_mp_seed1",
+        "armed": false,
+        "best_val_err": 0.919843,
+        "best_val_step": 127,
+        "m": 32,
+        "max_supercritical_count": 0,
+        "n": 64,
+        "peak_bulk_edge_ratio": 0.0,
+        "peak_signal_fraction": 0.0,
+        "peak_step": null,
+        "peak_to_step149_ratio": null,
+        "peak_val_err": null,
+        "seed": 40101,
+        "step149_val_err": 1.015032,
+        "steps": 150,
+        "stop_step": null,
+        "stopped": false,
+        "train_loss_step1": 0.973837,
+        "train_loss_step149": 0.060223,
+        "train_loss_strictly_decreasing": true
+      },
+      {
+        "arm": "null_pure_mp_seed2",
+        "armed": false,
+        "best_val_err": 0.924766,
+        "best_val_step": 107,
+        "m": 32,
+        "max_supercritical_count": 1,
+        "n": 64,
+        "peak_bulk_edge_ratio": 0.0,
+        "peak_signal_fraction": 0.0,
+        "peak_step": null,
+        "peak_to_step149_ratio": null,
+        "peak_val_err": null,
+        "seed": 40102,
+        "step149_val_err": 0.993494,
+        "steps": 150,
+        "stop_step": null,
+        "stopped": false,
+        "train_loss_step1": 0.973837,
+        "train_loss_step149": 0.060223,
+        "train_loss_strictly_decreasing": true
+      },
+      {
+        "arm": "null_pure_mp_seed3",
+        "armed": false,
+        "best_val_err": 0.924843,
+        "best_val_step": 57,
+        "m": 32,
+        "max_supercritical_count": 0,
+        "n": 64,
+        "peak_bulk_edge_ratio": 0.0,
+        "peak_signal_fraction": 0.0,
+        "peak_step": null,
+        "peak_to_step149_ratio": null,
+        "peak_val_err": null,
+        "seed": 40103,
+        "step149_val_err": 1.059348,
+        "steps": 150,
+        "stop_step": null,
+        "stopped": false,
+        "train_loss_step1": 0.973837,
+        "train_loss_step149": 0.060223,
+        "train_loss_strictly_decreasing": true
+      },
+      {
+        "arm": "null_shuffled_spectrum",
+        "armed": false,
+        "best_val_err": 0.99815,
+        "best_val_step": 1,
+        "m": 32,
+        "max_supercritical_count": 1,
+        "n": 64,
+        "peak_bulk_edge_ratio": 0.0,
+        "peak_signal_fraction": 0.0,
+        "peak_step": null,
+        "peak_to_step149_ratio": null,
+        "peak_val_err": null,
+        "seed": 40201,
+        "step149_val_err": 13.561586,
+        "steps": 150,
+        "stop_step": null,
+        "stopped": false,
+        "train_loss_step1": 0.973837,
+        "train_loss_step149": 0.060223,
+        "train_loss_strictly_decreasing": true
+      },
+      {
+        "arm": "null_rank0_memorization",
+        "armed": false,
+        "best_val_err": 0.125428,
+        "best_val_step": 1,
+        "m": 32,
+        "max_supercritical_count": 0,
+        "n": 64,
+        "peak_bulk_edge_ratio": 0.0,
+        "peak_signal_fraction": 0.0,
+        "peak_step": null,
+        "peak_to_step149_ratio": null,
+        "peak_val_err": null,
+        "seed": 40301,
+        "step149_val_err": 11.940786,
+        "steps": 150,
+        "stop_step": null,
+        "stopped": false,
+        "train_loss_step1": 0.973837,
+        "train_loss_step149": 0.060223,
+        "train_loss_strictly_decreasing": true
+      }
+    ],
+    "overfit_arms": [
+      {
+        "arm": "lora_overfit_gaussian",
+        "armed": true,
+        "best_val_err": 0.253374,
+        "best_val_step": 30,
+        "m": 32,
+        "max_supercritical_count": 3,
+        "n": 64,
+        "peak_bulk_edge_ratio": 12.290988,
+        "peak_signal_fraction": 0.676069,
+        "peak_step": 35,
+        "peak_to_step149_ratio": 0.021949,
+        "peak_val_err": 0.25801,
+        "seed": 40001,
+        "step149_val_err": 11.755098,
+        "steps": 150,
+        "stop_step": 40,
+        "stopped": true,
+        "train_loss_step1": 0.973837,
+        "train_loss_step149": 0.060223,
+        "train_loss_strictly_decreasing": true
+      },
+      {
+        "arm": "lora_overfit_heavy_tail",
+        "armed": true,
+        "best_val_err": 0.252385,
+        "best_val_step": 29,
+        "m": 32,
+        "max_supercritical_count": 3,
+        "n": 64,
+        "peak_bulk_edge_ratio": 13.611116,
+        "peak_signal_fraction": 0.677096,
+        "peak_step": 35,
+        "peak_to_step149_ratio": 0.02155,
+        "peak_val_err": 0.258717,
+        "seed": 40002,
+        "step149_val_err": 12.005688,
+        "steps": 150,
+        "stop_step": 40,
+        "stopped": true,
+        "train_loss_step1": 0.973837,
+        "train_loss_step149": 0.060223,
+        "train_loss_strictly_decreasing": true
+      }
+    ]
+  },
+  "preregistration_sha256": "e7883c8cf8ef60a9d8cb1435dd5126a6bc326aa24169c1e836fce1da9fb6a249",
+  "r5_negative_controls": {
+    "all_passed": true,
+    "controls": [
+      {
+        "actual_code": "BECKMANN_MASS_IMBALANCE",
+        "expected_code": "BECKMANN_MASS_IMBALANCE",
+        "id": "R5-01",
+        "passed": true
+      },
+      {
+        "actual_code": "BECKMANN_DIV_MISMATCH",
+        "expected_code": "BECKMANN_DIV_MISMATCH",
+        "id": "R5-02",
+        "passed": true
+      },
+      {
+        "actual_code": "BECKMANN_LIPSCHITZ_VIOLATION",
+        "expected_code": "BECKMANN_LIPSCHITZ_VIOLATION",
+        "id": "R5-03",
+        "passed": true
+      },
+      {
+        "actual_code": "BECKMANN_SLACKNESS_VIOLATION",
+        "expected_code": "BECKMANN_SLACKNESS_VIOLATION",
+        "id": "R5-04",
+        "passed": true
+      },
+      {
+        "actual_code": "BECKMANN_DUALITY_GAP_NONZERO",
+        "expected_code": "BECKMANN_DUALITY_GAP_NONZERO",
+        "id": "R5-05",
+        "passed": true
+      },
+      {
+        "actual_code": "HODGE_NOT_A_CYCLE",
+        "expected_code": "HODGE_NOT_A_CYCLE",
+        "id": "R5-06",
+        "passed": true
+      },
+      {
+        "actual_code": "BECKMANN_CYCLE_NO_IMPROVEMENT",
+        "expected_code": "BECKMANN_CYCLE_NO_IMPROVEMENT",
+        "id": "R5-07",
+        "passed": true
+      },
+      {
+        "actual_code": "BBP_NONPOSITIVE_PARAM",
+        "expected_code": "BBP_NONPOSITIVE_PARAM",
+        "id": "R5-08",
+        "passed": true
+      },
+      {
+        "actual_code": "BBP_NOT_SUPERCRITICAL",
+        "expected_code": "BBP_NOT_SUPERCRITICAL",
+        "id": "R5-09",
+        "passed": true
+      },
+      {
+        "actual_code": "BBP_INVALID_SHAPE",
+        "expected_code": "BBP_INVALID_SHAPE",
+        "id": "R5-10",
+        "passed": true
+      },
+      {
+        "actual_code": "BBP_INVALID_SPECTRUM",
+        "expected_code": "BBP_INVALID_SPECTRUM",
+        "id": "R5-11",
+        "passed": true
+      },
+      {
+        "actual_code": "BBP_UNSORTED_SPECTRUM",
+        "expected_code": "BBP_UNSORTED_SPECTRUM",
+        "id": "R5-12",
+        "passed": true
+      },
+      {
+        "actual_code": "STRICT_INT_BOOL_REJECTED",
+        "expected_code": "STRICT_INT_BOOL_REJECTED",
+        "id": "R5-13",
+        "passed": true
+      },
+      {
+        "actual_code": "BBP_INVALID_GATE_CONFIG",
+        "expected_code": "BBP_INVALID_GATE_CONFIG",
+        "id": "R5-14",
+        "passed": true
+      },
+      {
+        "actual_code": "JSON_DUPLICATE_KEY",
+        "expected_code": "JSON_DUPLICATE_KEY",
+        "id": "R5-15",
+        "passed": true
+      },
+      {
+        "actual_code": "JSON_NONFINITE_FLOAT",
+        "expected_code": "JSON_NONFINITE_FLOAT",
+        "id": "R5-16",
+        "passed": true
+      },
+      {
+        "actual_code": "PREREG_SHA_MISMATCH",
+        "expected_code": "PREREG_SHA_MISMATCH",
+        "id": "R5-17",
+        "passed": true
+      },
+      {
+        "actual_code": "LEAN_FORBIDDEN_AXIOM",
+        "expected_code": "LEAN_FORBIDDEN_AXIOM",
+        "id": "R5-18",
+        "passed": true
+      },
+      {
+        "actual_code": "HODGE_NONORTHOGONAL",
+        "expected_code": "HODGE_NONORTHOGONAL",
+        "id": "R5-19",
+        "passed": true
+      },
+      {
+        "actual_code": "KG_A_DIRICHLET_PYTHAGORAS_FAILED",
+        "expected_code": "KG_A_DIRICHLET_PYTHAGORAS_FAILED",
+        "id": "R5-20",
+        "passed": true
+      },
+      {
+        "actual_code": "KG_B_EXACT_Q_GAP_FAILED",
+        "expected_code": "KG_B_EXACT_Q_GAP_FAILED",
+        "id": "R5-21",
+        "passed": true
+      },
+      {
+        "actual_code": "KG_B_EXACT_Q_OVERLAP_FAILED",
+        "expected_code": "KG_B_EXACT_Q_OVERLAP_FAILED",
+        "id": "R5-22",
+        "passed": true
+      },
+      {
+        "actual_code": "JSON_NONFINITE_FLOAT",
+        "expected_code": "JSON_NONFINITE_FLOAT",
+        "id": "R5-23",
+        "passed": true
+      },
+      {
+        "actual_code": "HODGE_NONPOSITIVE_CONDUCTANCE",
+        "expected_code": "HODGE_NONPOSITIVE_CONDUCTANCE",
+        "id": "R5-24",
+        "passed": true
+      }
+    ],
+    "controls_passed": 24,
+    "controls_total": 24
+  },
+  "schema": "exp_p400_beckmann_bbp_exact.v1",
+  "study_id": "EXP-P400-BECKMANN-BBP-EXACT"
+}

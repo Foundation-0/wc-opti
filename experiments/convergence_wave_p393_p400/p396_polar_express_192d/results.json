@@ -1,0 +1,302 @@
+{
+  "experiment_id": "EXP-P396-CISPO-MUON-EXACT",
+  "overall_pass": true,
+  "part_a_exact_q": {
+    "cispo_envelope_exact": true,
+    "cispo_sign_preserved": true,
+    "cispo_survived_all_nonzero": true,
+    "cmax_min_verified_reward": "1/2",
+    "geom_contraction_exact_T8": true,
+    "grid_cases_checked": 28,
+    "grpo_dead_zone_cases": 8,
+    "h2_floor_at_eps_0p1": "9/50",
+    "h2_floor_preserved": true,
+    "max_cispo_downside_at_r5_Aneg2": "12/5",
+    "max_grpo_downside_at_r5_Aneg2": "10",
+    "r_lex_margin_preserved": true
+  },
+  "part_a_toy_rl_benchmark": {
+    "cispo": {
+      "cispo_rescued_steps": 50,
+      "dead_zone_steps_encountered": 50,
+      "final_entropy_nats": 1.502554,
+      "final_partial_boilerplate_prob": 0.048551,
+      "final_pivot_accuracy": 0.951388,
+      "g6_first_halt_step": null,
+      "g6_halt_triggered": false,
+      "mode": "cispo",
+      "steps": 50
+    },
+    "grpo": {
+      "cispo_rescued_steps": 0,
+      "dead_zone_steps_encountered": 50,
+      "final_entropy_nats": 0.018029,
+      "final_partial_boilerplate_prob": 0.998,
+      "final_pivot_accuracy": 0.001636,
+      "g6_first_halt_step": 7,
+      "g6_halt_triggered": true,
+      "mode": "grpo",
+      "steps": 50
+    },
+    "kg2_pass": true,
+    "null1_shuffled_cispo": {
+      "cispo_rescued_steps": 50,
+      "dead_zone_steps_encountered": 50,
+      "final_entropy_nats": 0.410091,
+      "final_partial_boilerplate_prob": 0.916341,
+      "final_pivot_accuracy": 0.008775,
+      "g6_first_halt_step": null,
+      "g6_halt_triggered": false,
+      "mode": "null_shuffled_cispo",
+      "steps": 50
+    },
+    "null2_unsafe_cmax_1p2": {
+      "c_max": "6/5",
+      "failed_reward": "0",
+      "ordering_violated": true,
+      "penalized_rewards": [
+        "1",
+        "-1/5",
+        "1/5",
+        "0"
+      ],
+      "penalized_verified_reward": "-1/5"
+    }
+  },
+  "part_b_muon_spectral_band": {
+    "bernstein_steps_certified": 10,
+    "bernstein_total_pieces": 49,
+    "certified_max_spectral_deviation": "31/10000",
+    "certified_universal_band": [
+      "9969/10000",
+      "10018/10000"
+    ],
+    "clean_room_schedule_note": "10-step 4-decimal Polar-Express minimax schedule (cushion=0.024, safety=1.01) derived clean-room for [10^-5, 1.0]",
+    "cubic_10step_at_1e5": 0.00057665,
+    "kg3_pass": true,
+    "matrix_diag_64x64": {
+      "available": true,
+      "bf16": {
+        "max_dev_from_1": 0.007812,
+        "sv_max": 1.0,
+        "sv_min": 0.992188
+      },
+      "fp32": {
+        "max_dev_from_1": 0.0001,
+        "sv_max": 0.999905,
+        "sv_min": 0.9999
+      },
+      "fp64": {
+        "max_dev_from_1": 0.0001,
+        "sv_max": 0.999905,
+        "sv_min": 0.9999
+      }
+    },
+    "matrix_diag_tol_ok": true,
+    "pe10_fp64_64pt_band": [
+      0.9999,
+      0.999905
+    ],
+    "std_muon_10step_band": [
+      0.681932,
+      1.168573
+    ],
+    "std_muon_5step_at_1e5": 0.00484875,
+    "std_muon_exact_at_1": "701/1000",
+    "std_muon_exact_at_half": "76087/64000",
+    "std_muon_expels_entire_target_band_below_0p72": true
+  },
+  "part_c_192d_block64": {
+    "block_count_64": 3,
+    "dim_v": 192,
+    "h128_unrotated_remainder": 64,
+    "h256_dead_channels": 64,
+    "h256_overhead_fraction": "1/3",
+    "h_c2_4_scope_disclosure": "PREREGISTRATION.md:48 (kept verbatim/immutable at plan-commit SHA) stated unconditional |dot|<=8/32; Had.16.3 rows 0..8 equal H_16 rows 0..8 so modes c%16<9 attain 16 (16D) and 64 (64D/192D, e.g. r=c=0). Exact 2x tightening (<=8 / <=32) holds strictly and sharply on Class-III modes 9 <= c%16.",
+    "h_c2_4_status": "STRUCTURAL_TIGHTENING_9_LE_C_MOD_16",
+    "had163_walsh_mode_ge9_max_coherence": 8,
+    "had163_walsh_mode_lt9_max_coherence": 16,
+    "kg4_pass": true,
+    "m192_orthog_left_err": 0,
+    "m192_orthog_right_err": 0,
+    "m192_parseval_sqnorm_ratio": "64",
+    "m192_roundtrip_ut_exact": true,
+    "m64_and_m192_walsh_mode_ge9_max_coherence": 32,
+    "m64_and_m192_walsh_mode_lt9_max_coherence": 64,
+    "m64_orthog_left_err": 0,
+    "m64_orthog_right_err": 0,
+    "padding_channels": 0,
+    "u192_bf16_orthog_left_max_err": 0.0,
+    "u192_bf16_orthog_right_max_err": 0.0,
+    "walsh_coherence_tightening_factor": 2
+  },
+  "part_d_cispo_dropin": {
+    "part_d_pass": true,
+    "step_telemetry": {
+      "cispo_grad_weights": [
+        1.8,
+        1.44,
+        1.2,
+        -0.5
+      ],
+      "cispo_rescued_tokens": 3,
+      "cispo_surrogate_loss": 0.3525,
+      "cispo_weights": [
+        1.2,
+        1.2,
+        1.2,
+        1.0
+      ],
+      "g6_action": "CONTINUE",
+      "g6_code": "OK",
+      "g6_entropy_ok": true,
+      "grpo_dead_zone_tokens": 3,
+      "grpo_grad_weights": [
+        0.0,
+        0.0,
+        0.0,
+        -0.5
+      ],
+      "nonzero_adv_tokens": 4,
+      "protected_token_entropy": 0.35
+    },
+    "torch_dropin_check": {
+      "all_token_grads_nonzero": true,
+      "available": true,
+      "grpo_dead_zone_rescued_frac": 0.75
+    },
+    "turn_quantile_penalties": {
+      "excess_fractions": [
+        0.0,
+        1.0,
+        0.27941176,
+        0.35294118
+      ],
+      "joint_costs": [
+        0.29166667,
+        1.0,
+        0.48958333,
+        0.54166667
+      ],
+      "max_unverified_reward": 0.2,
+      "min_verified_reward": 0.5,
+      "penalized_rewards": [
+        1.0,
+        0.5,
+        0.2,
+        0.0
+      ],
+      "verified_dominates_all": true
+    }
+  },
+  "preregistration_sha256": "7e3c883b0cfc2804cebb4bbea705129f7de716496fdfbe838a4d0b66e562b94d",
+  "r5_negative_controls": {
+    "all_caught": true,
+    "caught_controls": 20,
+    "controls": [
+      {
+        "caught": true,
+        "code": "R5_01_CISPO_A_ZERO",
+        "message": "R5_01_CISPO_A_ZERO: eps_low must be > 0, got 0"
+      },
+      {
+        "caught": true,
+        "code": "R5_02_CISPO_A_ONE",
+        "message": "R5_02_CISPO_A_ONE: eps_low must be < 1, got 1"
+      },
+      {
+        "caught": true,
+        "code": "R5_03_CISPO_B_NEG",
+        "message": "R5_03_CISPO_B_NEG: eps_high must be >= 0, got -1/10"
+      },
+      {
+        "caught": true,
+        "code": "R5_04_CISPO_NONPOS_RATIO",
+        "message": "R5_04_CISPO_NONPOS_RATIO: ratio must be > 0, got 0"
+      },
+      {
+        "caught": true,
+        "code": "R5_05_CMAX_GE_ONE",
+        "message": "R5_05_CMAX_GE_ONE: c_max must lie in [0, 1), got 1"
+      },
+      {
+        "caught": true,
+        "code": "R5_06_CMAX_BREAKS_RLEX",
+        "message": "R5_06_CMAX_BREAKS_RLEX: c_max must be < 4/5 under R_lex, got 4/5"
+      },
+      {
+        "caught": true,
+        "code": "R5_07_TURN_EXCESS_OUT_OF_RANGE",
+        "message": "R5_07_TURN_EXCESS_OUT_OF_RANGE: excess_frac must lie in [0, 1], got 6/5"
+      },
+      {
+        "caught": true,
+        "code": "R5_08_G6_ENTROPY_COLLAPSE",
+        "message": "R5_08_G6_ENTROPY_COLLAPSE: detected protected entropy below 0.05"
+      },
+      {
+        "caught": true,
+        "code": "R5_09_NONFINITE_LOGP",
+        "message": "R5_09_NONFINITE_LOGP: logp_new[0] must be finite, got nan"
+      },
+      {
+        "caught": true,
+        "code": "R5_10_BOOL_AS_INT_STEPS",
+        "message": "R5_10_BOOL_AS_INT_STEPS: steps must be exact int, got bool"
+      },
+      {
+        "caught": true,
+        "code": "R5_11_NS_BERNSTEIN_FAKE_BAND",
+        "message": "R5_11_NS_BERNSTEIN_FAKE_BAND: Bernstein certificate failed on [9541/10000, 4961/5000] for target [19999/20000, 20001/20000]"
+      },
+      {
+        "caught": true,
+        "code": "R5_12_NS_STD_MUON_REJECTED",
+        "message": "R5_12_NS_STD_MUON_REJECTED: p(1)=701/1000 lies outside target band [9969/10000, 5009/5000]"
+      },
+      {
+        "caught": true,
+        "code": "R5_13_NS_LO_GE_HI",
+        "message": "R5_13_NS_LO_GE_HI: interval must satisfy lo < hi, got [1, 1/2]"
+      },
+      {
+        "caught": true,
+        "code": "R5_14_M192_SIGN_FLIP_PERTURB",
+        "message": "R5_14_M192_SIGN_FLIP_PERTURB: orthogonality error max_abs=2 (expected 0)"
+      },
+      {
+        "caught": true,
+        "code": "R5_15_M192_WRONG_SELF_INVERSE",
+        "message": "R5_15_M192_WRONG_SELF_INVERSE: orthogonality error max_abs=80 (expected 0)"
+      },
+      {
+        "caught": true,
+        "code": "R5_16_DIM_NOT_MULT_64",
+        "message": "R5_16_DIM_NOT_MULT_64: dim=190 is not divisible by 64 (remainder=62)"
+      },
+      {
+        "caught": true,
+        "code": "R5_17_DUP_JSON_KEY",
+        "message": "R5_17_DUP_JSON_KEY: duplicate JSON object key 'a'"
+      },
+      {
+        "caught": true,
+        "code": "R5_18_PREREG_HASH_MISMATCH",
+        "message": "R5_18_PREREG_HASH_MISMATCH: expected 0000000000000000000000000000000000000000000000000000000000000000, got 7e3c883b0cfc2804cebb4bbea705129f7de716496fdfbe838a4d0b66e562b94d"
+      },
+      {
+        "caught": true,
+        "code": "R5_19_SPECTRAL_TOL_EXCEEDED",
+        "message": "R5_19_SPECTRAL_TOL_EXCEEDED: fp32 max_dev_from_1=0.025 >= 0.02"
+      },
+      {
+        "caught": true,
+        "code": "R5_20_TORCH_UNAVAILABLE",
+        "message": "R5_20_TORCH_UNAVAILABLE: PyTorch 64x64 FP64/FP32/BF16 spectral check unavailable"
+      }
+    ],
+    "total_controls": 20
+  },
+  "schema": "aletheia.p396_cispo_muon_exact.v1",
+  "verification_scope": "full_torch_verified"
+}

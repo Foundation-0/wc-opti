@@ -1,0 +1,1480 @@
+{
+  "gate_verification_scope": {
+    "external_cli_gates_required": [
+      {
+        "command": "for flags in '-I -B' '-I -O -B' '-I -B -W error'; do CUDA_VISIBLE_DEVICES='' python3 $flags verify_p393_p395.py --live-lean --check; done",
+        "description": "Bit-identical 3x isolated-mode R4 execution of verify_p393_p395.py --check (-I -B, -I -O -B, -I -B -W error)",
+        "gate": "KG-4_external_3x_verifier_r4"
+      },
+      {
+        "command": "PYTHONPATH=$HOME/Projects/expedition/publish/aletheia-s168-velocity-engine python3 -B -m aletheia mutate verify_p393_p395.py --work-root . --test-cmd 'python3 -I -B test_p393_p395.py' --workers 4 --max-mutants 0 --json",
+        "description": "Untruncated 100.0% mutation kill rate (0 survived, 0 skipped) via aletheia mutate --max-mutants 0",
+        "gate": "KG-5a_external_mutate_100pct"
+      },
+      {
+        "command": "PYTHONPATH=$HOME/Projects/expedition/publish/aletheia-s168-velocity-engine python3 -B -m aletheia audit-check . --safety-scan --include-host-hygiene --prereg-check --plan-commit a6210e238ccae526fec778a29200f73a58c9bd3d --data-commit HEAD --lean-audit --allow-project-import Spec --strict-ancestors --scripts verify_p393_p395.py --timeout 300 --json",
+        "description": "Zero-finding static, safety, host-hygiene, Lean 4, R4 script, and git-DAG preregistration audit",
+        "gate": "KG-5b_external_audit_check"
+      }
+    ],
+    "in_script_verified": [
+      "KG-1_spec_pure_init_choice_free",
+      "KG-2_live_tomography_120_cells",
+      "KG-3_exact_q_cgls_thermal_r5",
+      "KG-4_r4_determinism_in_script_hygiene",
+      "KG-5_static_hygiene_and_lean_audit_in_script"
+    ]
+  },
+  "kg4_in_script_determinism_hygiene": {
+    "bare_assert_count": 0,
+    "float_literal_count": 0,
+    "stderr_only_telemetry": true,
+    "test_suite_3x_bit_identical": true,
+    "test_suite_3x_modes": [
+      "-I -B",
+      "-I -O -B",
+      "-I -B -W error"
+    ],
+    "test_suite_3x_stdout_sha256": "18ae45cb38c7a1eaf1eaee465a30dcb0a087b76a373939dde519cb33eab9fbca"
+  },
+  "kg5_in_script_static_hygiene": {
+    "crlf_count": 0,
+    "elf_count": 0,
+    "forbidden_lean_keyword_count": 0,
+    "host_path_leak_count": 0,
+    "lake_dir_count": 0,
+    "pycache_count": 0,
+    "symlink_count": 0
+  },
+  "kill_gates": {
+    "KG-1_spec_pure_init_choice_free": true,
+    "KG-2_live_tomography_120_cells": true,
+    "KG-3_exact_q_cgls_thermal_r5": true,
+    "KG-4_r4_determinism_in_script_hygiene": true,
+    "KG-5_static_hygiene_and_lean_audit_in_script": true
+  },
+  "manifest": {
+    "lakefile_external_deps": 0,
+    "manifest_packages": 0,
+    "mitigation_parity_count": 6,
+    "part_a_prereg_count": 30,
+    "prelude_block_count": 10,
+    "spec_theorem_count": 84,
+    "statement_parity_count": 30,
+    "toolchain": "leanprover/lean4:v4.36.0",
+    "verify_axioms_count": 84
+  },
+  "overall_pass": true,
+  "part_a_lean436_tomography": {
+    "lean_version": "Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
+    "matrix": [
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [
+            "propext",
+            "Quot.sound"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "theorem": "t1_nat_add_comm_assoc",
+        "tier": "T1"
+      },
+      {
+        "constructive": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_ZERO_AXIOMS"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [
+            "propext",
+            "Quot.sound"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "theorem": "t1_nat_linear_ineq",
+        "tier": "T1"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [
+            "propext",
+            "Quot.sound"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "theorem": "t1_int_linear_cancel",
+        "tier": "T1"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [
+            "propext",
+            "Quot.sound"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "theorem": "t1_int_trichotomy_bound",
+        "tier": "T1"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [
+            "propext",
+            "Quot.sound"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "theorem": "t1_int_abs_nonneg",
+        "tier": "T1"
+      },
+      {
+        "constructive": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_ZERO_AXIOMS"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_ZERO_AXIOMS"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "theorem": "t1_nat_dec_concrete",
+        "tier": "T1"
+      },
+      {
+        "constructive": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_ZERO_AXIOMS"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_ZERO_AXIOMS"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "theorem": "t1_int_dec_concrete",
+        "tier": "T1"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "theorem": "t1_int_linear_system",
+        "tier": "T1"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t2_int_sq_nonneg",
+        "tier": "T2"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t2_int_am_gm_2",
+        "tier": "T2"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t2_int_cauchy_2d",
+        "tier": "T2"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t2_int_schur_2x2",
+        "tier": "T2"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t2_nat_div_mod_id",
+        "tier": "T2"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "theorem": "t2_int_emod_nonneg",
+        "tier": "T2"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t2_qrat_add_comm",
+        "tier": "T2"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t2_qrat_mul_distrib",
+        "tier": "T2"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t2_nat_gauss_sum",
+        "tier": "T2"
+      },
+      {
+        "constructive": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_ZERO_AXIOMS"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t2_nat_fin_sum_shift",
+        "tier": "T2"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t3_brahmagupta_sq",
+        "tier": "T3"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t3_rank2_det3_zero",
+        "tier": "T3"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t3_orthog_pythagoras",
+        "tier": "T3"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t3_cgls_1step_energy_2d",
+        "tier": "T3"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t3_cgls_residual_orthog",
+        "tier": "T3"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t3_mult_thermal_cancel",
+        "tier": "T3"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [
+            "propext",
+            "Quot.sound"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "theorem": "t3_abba_linear_drift_cancel",
+        "tier": "T3"
+      },
+      {
+        "constructive": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_ZERO_AXIOMS"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t4_struct_ext_pair",
+        "tier": "T4"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "theorem": "t4_prop_contrapositive_dec",
+        "tier": "T4"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "theorem": "t4_int_decle_clamp_bounds",
+        "tier": "T4"
+      },
+      {
+        "constructive": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_ZERO_AXIOMS"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t4_prop_and_or_distrib",
+        "tier": "T4"
+      },
+      {
+        "constructive": {
+          "axioms": [
+            "propext"
+          ],
+          "has_classical_choice": false,
+          "passed": true,
+          "status": "SAFE_CHOICE_FREE_PURE_INIT"
+        },
+        "decide": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "grind": {
+          "axioms": [
+            "propext",
+            "Classical.choice",
+            "Quot.sound"
+          ],
+          "has_classical_choice": true,
+          "passed": true,
+          "status": "UNSAFE_FOR_CHOICE_FREE_PURE_INIT"
+        },
+        "omega": {
+          "axioms": [],
+          "has_classical_choice": false,
+          "passed": false,
+          "status": "SOLVER_FAILED"
+        },
+        "theorem": "t4_list_length_append",
+        "tier": "T4"
+      }
+    ],
+    "omega_conjunction_mitigation": {
+      "checked_count": 6,
+      "choice_free": true,
+      "mitigated_theorems": [
+        "t1_nat_dec_concrete",
+        "t1_int_dec_concrete",
+        "t1_int_linear_system",
+        "t2_int_emod_nonneg",
+        "t4_prop_contrapositive_dec",
+        "t4_int_decle_clamp_bounds"
+      ],
+      "propext_only_count": 0,
+      "tactic": "constructor <;> omega",
+      "union_axioms": [
+        "Quot.sound",
+        "propext"
+      ],
+      "zero_axiom_count": 0
+    },
+    "spec_certification": {
+      "checked_count": 84,
+      "choice_free": true,
+      "lake_build_rc": 0,
+      "leanchecker_spec_fresh": true,
+      "leanchecker_spec_rc": 0,
+      "leanchecker_verify_axioms_fresh": true,
+      "leanchecker_verify_axioms_rc": 0,
+      "propext_only_count": 75,
+      "union_axioms": [
+        "propext"
+      ],
+      "warning_as_error_rc": 0,
+      "zero_axiom_count": 9
+    },
+    "strategy_summary": {
+      "constructive": {
+        "choice_free_pass_count": 30,
+        "classical_choice_count": 0,
+        "failed": 0,
+        "leanchecker_rc": 0,
+        "passed": 30,
+        "safe_for_choice_free_pure_init": true,
+        "total": 30,
+        "zero_axiom_pass_count": 6
+      },
+      "decide": {
+        "choice_free_pass_count": 2,
+        "classical_choice_count": 0,
+        "failed": 28,
+        "leanchecker_rc": 0,
+        "passed": 2,
+        "safe_for_choice_free_pure_init": true,
+        "total": 30,
+        "zero_axiom_pass_count": 2
+      },
+      "grind": {
+        "choice_free_pass_count": 0,
+        "classical_choice_count": 25,
+        "failed": 5,
+        "leanchecker_rc": 0,
+        "passed": 25,
+        "safe_for_choice_free_pure_init": false,
+        "total": 30,
+        "zero_axiom_pass_count": 0
+      },
+      "omega": {
+        "choice_free_pass_count": 6,
+        "classical_choice_count": 6,
+        "failed": 18,
+        "leanchecker_rc": 0,
+        "passed": 12,
+        "safe_for_choice_free_pure_init": false,
+        "total": 30,
+        "zero_axiom_pass_count": 0
+      }
+    },
+    "tactic_mechanism_diagnostics": {
+      "all_mechanisms_confirmed": true,
+      "grind_commring_stepwise_imp_1eq": {
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "constant": "Lean.Grind.CommRing.Stepwise.imp_1eq",
+        "has_classical_choice": true
+      },
+      "grind_one_plus_one": {
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "has_classical_choice": true,
+        "pp_explicit_has_classical_by_contradiction": true,
+        "pp_explicit_sha256": "4b2c48525fd67dea38fd1f0cc1370dfc3573410daa2f059bf57b4814fcd5ba7c",
+        "pp_explicit_witness_lines": [
+          "(@Classical.byContradiction True"
+        ],
+        "statement": "1 + 1 = 2",
+        "tactic": "grind"
+      },
+      "grind_true": {
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "has_classical_choice": true,
+        "pp_explicit_has_classical_by_contradiction": true,
+        "pp_explicit_sha256": "8adf00afb89eafa61cc07a4d3a485a9a8187399493bd65e80a3bc5da357ccb42",
+        "pp_explicit_term": "theorem diag_grind_true._proof_1_1 : True :=\n@Classical.byContradiction True\n  (Lean.Grind.intro_with_eq (Not True) False False Lean.Grind.not_true fun h => False.casesOn (fun x => False) h)",
+        "statement": "True",
+        "tactic": "grind"
+      },
+      "omega_clean_atomic": {
+        "axioms": [
+          "propext",
+          "Quot.sound"
+        ],
+        "has_classical_choice": false,
+        "pp_explicit_has_classical_prop_decidable": false,
+        "pp_explicit_has_decidable_by_contradiction": true,
+        "pp_explicit_sha256": "1f2bab3dfa0385032887335f7993418623bb4f2f029747b1fab2c8d50a5b66f9",
+        "statement": "\u2200 a b : Nat, a \u2264 b \u2192 2 * a + 3 \u2264 2 * b + 5",
+        "tactic": "intros; omega"
+      },
+      "omega_conj_leak": {
+        "axioms": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "has_classical_choice": true,
+        "pp_explicit_classical_prop_decidable_count": 2,
+        "pp_explicit_has_decidable_by_contradiction": true,
+        "pp_explicit_has_or_not_not_of_not_and": true,
+        "pp_explicit_inner_sha256": "7c8c16068b87968f5e25002f02bba45feb4dc92a18ce170a345356a120d0a5a5",
+        "pp_explicit_outer_sha256": "f542f64a29122ac8aefec6d3cbee838db511a735b778f732edbbb78fbc4a7a19",
+        "pp_explicit_witness_lines": [
+          "(@Lean.Omega.Decidable.or_not_not_of_not_and",
+          "(Classical.propDecidable",
+          "(Classical.propDecidable"
+        ],
+        "statement": "17 * 23 + 11 = 402 \u2227 100 \u2264 402",
+        "tactic": "omega"
+      },
+      "omega_or_not_not_of_not_and_lemma": {
+        "axioms": [],
+        "constant": "Lean.Omega.Decidable.or_not_not_of_not_and",
+        "has_classical_choice": false
+      }
+    },
+    "tomography_cell_count": 120
+  },
+  "part_b_cgls_exact_q": {
+    "cols": 3,
+    "converged_exact": true,
+    "iterations": 3,
+    "normal_eq_final": "0/1",
+    "nr_final": "32/35",
+    "nr_init": "3482/1",
+    "rows": 5,
+    "steps": [
+      {
+        "alpha": "359167/371386516",
+        "excess": "0/1",
+        "ip": "3591670/1",
+        "iter": 0,
+        "normal_eq_norm_sq": "476209036224644535/17240993033327282",
+        "nq": "3713865160/1",
+        "nr": "3482/1",
+        "nr_next": "1579254911/185693258",
+        "orth_dot": "0/1",
+        "strict_decrease": true
+      },
+      {
+        "alpha": "2735614086842124001/13087698069284773195",
+        "excess": "0/1",
+        "ip": "476209036224644535/17240993033327282",
+        "iter": 1,
+        "normal_eq_norm_sq": "13655681196801359068166229/53112124257998480775537889",
+        "nq": "211530116360286186035785425/1600768083756922787432378",
+        "nr": "1579254911/185693258",
+        "nr_next": "19905230419811/7287806546417",
+        "orth_dot": "0/1",
+        "strict_decrease": true
+      },
+      {
+        "alpha": "7287806546417/1031232841415",
+        "excess": "0/1",
+        "ip": "13655681196801359068166229/53112124257998480775537889",
+        "iter": 2,
+        "normal_eq_norm_sq": "0/1",
+        "nq": "14082186922034853321198737005215574035/387070886861554476869605550608620693713",
+        "nr": "19905230419811/7287806546417",
+        "nr_next": "32/35",
+        "orth_dot": "0/1",
+        "strict_decrease": true
+      }
+    ]
+  },
+  "part_b_thermal_16x_benchmark": {
+    "null_regime_1x": {
+      "abab_lin_bias": "-3/2",
+      "abba_lin_bias": "0/1",
+      "abba_quad_bias": "1/2",
+      "cotimed_mult_max_err": "0/1",
+      "cotimed_mult_mean_ratio": "1/1",
+      "n_slots": 16,
+      "seq_lin_bias": "-12/1",
+      "seq_mult_err": "16/73",
+      "seq_mult_ratio": "57/73",
+      "tm8_quad_bias": "0/1",
+      "true_diff": "0/1",
+      "true_ratio": "1/1"
+    },
+    "scale_max": "8/5",
+    "scale_min": "1/1",
+    "seq_null_self_check_rejected": {
+      "expected_code": "SELF_CHECK_DRIFT_EXCEEDED",
+      "observed_code": "SELF_CHECK_DRIFT_EXCEEDED",
+      "rejected": true
+    },
+    "speedup_regime_1_25x": {
+      "abab_lin_bias": "-3/2",
+      "abba_lin_bias": "0/1",
+      "abba_quad_bias": "1/2",
+      "cotimed_mult_max_err": "0/1",
+      "cotimed_mult_mean_ratio": "5/4",
+      "n_slots": 16,
+      "seq_lin_bias": "-12/1",
+      "seq_mult_err": "20/73",
+      "seq_mult_ratio": "285/292",
+      "tm8_quad_bias": "0/1",
+      "true_diff": "25/1",
+      "true_ratio": "5/4"
+    },
+    "tau_ladder_check": {
+      "complete_slow_score": "1/101",
+      "lexicographic_order_holds": true,
+      "partial_fast_score": "-5006/1001"
+    }
+  },
+  "preregistration": {
+    "bytes": 9826,
+    "file": "PREREGISTRATION.md",
+    "locked": true,
+    "sha256": "f5f1085db4091938085b1cb1ef64722411671b1dd68f9967cc57f62d1e87c3f1"
+  },
+  "r5_negative_controls": {
+    "all_rejected": true,
+    "controls": [
+      {
+        "expected_code": "CGLS_NOT_ORTHOGONAL",
+        "id": "R5-01_CGLS_WRONG_ALPHA",
+        "observed_code": "CGLS_NOT_ORTHOGONAL",
+        "rejected": true
+      },
+      {
+        "expected_code": "CGLS_MONOTONICITY_VIOLATED",
+        "id": "R5-02_CGLS_SIGN_FLIP_STEP",
+        "observed_code": "CGLS_MONOTONICITY_VIOLATED",
+        "rejected": true
+      },
+      {
+        "expected_code": "CGLS_ZERO_Q",
+        "id": "R5-03_CGLS_ZERO_Q",
+        "observed_code": "CGLS_ZERO_Q",
+        "rejected": true
+      },
+      {
+        "expected_code": "CGLS_DIM_MISMATCH",
+        "id": "R5-04_CGLS_DIM_MISMATCH",
+        "observed_code": "CGLS_DIM_MISMATCH",
+        "rejected": true
+      },
+      {
+        "expected_code": "CGLS_BAD_MAX_ITERS",
+        "id": "R5-05_CGLS_BAD_MAX_ITERS",
+        "observed_code": "CGLS_BAD_MAX_ITERS",
+        "rejected": true
+      },
+      {
+        "expected_code": "SELF_CHECK_DRIFT_EXCEEDED",
+        "id": "R5-06_THERMAL_SEQ_NULL_DRIFT",
+        "observed_code": "SELF_CHECK_DRIFT_EXCEEDED",
+        "rejected": true
+      },
+      {
+        "expected_code": "SELF_CHECK_DRIFT_EXCEEDED",
+        "id": "R5-07_THERMAL_ABAB_LINEAR_FAIL",
+        "observed_code": "SELF_CHECK_DRIFT_EXCEEDED",
+        "rejected": true
+      },
+      {
+        "expected_code": "THERMAL_NONPOS_SCALE",
+        "id": "R5-08_THERMAL_NONPOS_SCALE",
+        "observed_code": "THERMAL_NONPOS_SCALE",
+        "rejected": true
+      },
+      {
+        "expected_code": "THERMAL_NONPOS_TIME",
+        "id": "R5-09_THERMAL_NONPOS_TIME",
+        "observed_code": "THERMAL_NONPOS_TIME",
+        "rejected": true
+      },
+      {
+        "expected_code": "THERMAL_BAD_LEN",
+        "id": "R5-10_THERMAL_BAD_LEN",
+        "observed_code": "THERMAL_BAD_LEN",
+        "rejected": true
+      },
+      {
+        "expected_code": "TAU_BAD_N_SOLVED",
+        "id": "R5-11_TAU_BAD_N_SOLVED",
+        "observed_code": "TAU_BAD_N_SOLVED",
+        "rejected": true
+      },
+      {
+        "expected_code": "TAU_NONPOS_SPEEDUP",
+        "id": "R5-12_TAU_NONPOS_SPEEDUP",
+        "observed_code": "TAU_NONPOS_SPEEDUP",
+        "rejected": true
+      },
+      {
+        "expected_code": "AXIOM_FORBIDDEN_Classical_choice",
+        "id": "R5-13_LEAN_AX_CHOICE_REJECT",
+        "observed_code": "AXIOM_FORBIDDEN_Classical_choice",
+        "rejected": true
+      },
+      {
+        "expected_code": "AXIOM_FORBIDDEN_sorryAx",
+        "id": "R5-14_LEAN_AX_SORRY_REJECT",
+        "observed_code": "AXIOM_FORBIDDEN_sorryAx",
+        "rejected": true
+      },
+      {
+        "expected_code": "AXIOM_FORBIDDEN_Lean_ofReduceBool",
+        "id": "R5-15_LEAN_AX_REDUCEBOOL_REJECT",
+        "observed_code": "AXIOM_FORBIDDEN_Lean_ofReduceBool",
+        "rejected": true
+      },
+      {
+        "expected_code": "AXIOM_FORBIDDEN_Lean_trustCompiler",
+        "id": "R5-16_LEAN_AX_TRUSTCOMPILER_REJECT",
+        "observed_code": "AXIOM_FORBIDDEN_Lean_trustCompiler",
+        "rejected": true
+      },
+      {
+        "expected_code": "TYPE_NOT_STRICT_INT",
+        "id": "R5-17_JSON_BOOL_AS_INT_REJECT",
+        "observed_code": "TYPE_NOT_STRICT_INT",
+        "rejected": true
+      },
+      {
+        "expected_code": "JSON_FLOAT_FORBIDDEN",
+        "id": "R5-18_JSON_FLOAT_REJECT",
+        "observed_code": "JSON_FLOAT_FORBIDDEN",
+        "rejected": true
+      },
+      {
+        "expected_code": "JSON_DUP_KEY",
+        "id": "R5-19_JSON_DUP_KEY_REJECT",
+        "observed_code": "JSON_DUP_KEY",
+        "rejected": true
+      },
+      {
+        "expected_code": "PREREG_HASH_MISMATCH",
+        "id": "R5-20_PREREG_HASH_MISMATCH",
+        "observed_code": "PREREG_HASH_MISMATCH",
+        "rejected": true
+      }
+    ],
+    "count": 20
+  },
+  "schema": "p393_p395_cgls_grind_results.v1",
+  "study_id": "EXP-P393-P395-CGLS-GRIND-EXACT"
+}

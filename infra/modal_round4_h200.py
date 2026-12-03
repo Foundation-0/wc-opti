@@ -782,16 +782,17 @@ def eval_arm_b_model(blocks_f64: Any, c_rate: float = 4.0) -> dict[str, Any]:
         rel_err = err_sq.sqrt() / w_norm
         err_pow = float(err_sq.sum().item())
         sqnr = 10.0 * math.log10(max(float(w.pow(2).sum().item()), 1e-30) / max(err_pow, 1e-30))
-        return sqnr, rel_err, err_sq, mem
+        return sqnr, rel_err, err_sq, err_pow, mem
 
     unclipped: dict[str, Any] = {}
     err_sq_orig_map: dict[str, Any] = {}
     for qname in ("bw16_int", "lambda_a_rm14", "z16_scalar"):
-        sq_o, rv_o, esq_o, mem_o = _run_unclipped(w_orig, rms_orig, qname)
-        sq_q, rv_q, _esq_q, mem_q = _run_unclipped(w_q16, rms_q16, qname)
+        sq_o, rv_o, esq_o, ep_o, mem_o = _run_unclipped(w_orig, rms_orig, qname)
+        sq_q, rv_q, _esq_q, ep_q, mem_q = _run_unclipped(w_q16, rms_q16, qname)
         err_sq_orig_map[qname] = esq_o
         diff_vec = (rv_o - rv_q).abs()
-        broken_frac = float((diff_vec > 1e-6).to(torch.float64).mean().item())
+        broken_cnt = int((diff_vec > 1e-6).sum().item())
+        broken_frac = float(broken_cnt) / float(n_blk)
         entry: dict[str, Any] = {
             "sqnr_db_orig": _nz(sq_o, 8),
             "sqnr_db_q16": _nz(sq_q, 8),
@@ -799,6 +800,10 @@ def eval_arm_b_model(blocks_f64: Any, c_rate: float = 4.0) -> dict[str, Any]:
             "max_block_rel_err_diff": float(diff_vec.max().item()),
             "mean_block_rel_err_diff": float(diff_vec.mean().item()),
             "broken_block_fraction_1e6": _nz(broken_frac, 6),
+            "broken_block_count_1e6": broken_cnt,
+            "rel_err_diff_sum": float(diff_vec.sum().item()),
+            "err_pow_orig": float(ep_o),
+            "err_pow_q16": float(ep_q),
         }
         if mem_o is not None and mem_q is not None:
             entry["membership_orig"] = mem_o
@@ -808,6 +813,8 @@ def eval_arm_b_model(blocks_f64: Any, c_rate: float = 4.0) -> dict[str, Any]:
     # Paired per-block z-score of (err_sq_rm14 - err_sq_bw16) normalized by block power.
     blk_pow = torch.clamp(w_orig.pow(2).sum(dim=-1), min=1e-24)
     delta_rel_mse = (err_sq_orig_map["lambda_a_rm14"] - err_sq_orig_map["bw16_int"]) / blk_pow
+    delta_sum = float(delta_rel_mse.sum().item())
+    delta_sum_sq = float(delta_rel_mse.pow(2).sum().item())
     delta_mean = float(delta_rel_mse.mean().item())
     delta_std = float(delta_rel_mse.std(unbiased=True).item())
     paired_z = delta_mean / max(delta_std / math.sqrt(float(n_blk)), 1e-30)
@@ -863,6 +870,13 @@ def eval_arm_b_model(blocks_f64: Any, c_rate: float = 4.0) -> dict[str, Any]:
             unclipped["bw16_int"]["sqnr_db_orig"] - unclipped["z16_scalar"]["sqnr_db_orig"], 6
         ),
         "paired_z_bw16_vs_rm14": _nz(paired_z, 3),
+        "paired_delta_stats": {
+            "n": int(n_blk),
+            "sum": delta_sum,
+            "sum_sq": delta_sum_sq,
+            "mean": delta_mean,
+            "std_unbiased": delta_std,
+        },
     }
 
 
@@ -1571,6 +1585,8 @@ def run_arm_d_mxfp8_and_steady_nvml(halo_dir: str, device: Any) -> dict[str, Any
     torch.cuda.empty_cache()
 
     # 3. Single-bank mxfp8 K=1152 dequant benchmark: Stock eager vs frozen_bank_k128 Triton (+ steady NVML!).
+    # Note: BF16 dequantized output write-only bytes = E * O * I * 2 (2 B/elem, excluding packed FP8 + E8M0 scale reads),
+    # distinct from Arm A's 4 B/elem read+write rotation bandwidth.
     fb_logger = logging.getLogger("halo.kernels.lowp.frozen_bank")
     dn_out_bytes = int(mx_dn.num_experts) * int(mx_dn.out_features) * int(mx_dn.in_features) * 2
     gu_out_bytes = int(mx_gu.num_experts) * int(mx_gu.out_features) * int(mx_gu.in_features) * 2
@@ -1717,9 +1733,9 @@ def run_arm_d_mxfp8_and_steady_nvml(halo_dir: str, device: Any) -> dict[str, Any
     for entry in (l24_stock, l24_k128, l24_steady):
         entry["speedup_vs_stock_x"] = _nz(base_ms / max(entry["dequant_wall_ms"], 1e-6), 3)
 
-    # Full VRAM teardown of Inkling-2-Mini banks!
+    # Full VRAM teardown of Inkling-2-Mini banks (explicitly clear closures holding tensor refs)!
     real_banks.clear()
-    del real_banks, mx_dn, mx_gu
+    del real_banks, mx_dn, mx_gu, _bench_24l, _one_24l_pass, ref_lin, _f_r0_scale, _f_boundary, _f_nondet, _f_nan
     gc.collect()
     torch.cuda.empty_cache()
     teardown_bytes = int(torch.cuda.memory_allocated(device))
@@ -1739,6 +1755,7 @@ def run_arm_d_mxfp8_and_steady_nvml(halo_dir: str, device: Any) -> dict[str, Any
             "bank_key": f"layer{mx_dn_key[0]}_{mx_dn_key[1]}",
             "shape": [128, 2304, 1152],
             "quant_format": "mxfp8",
+            "gb_per_s_basis": "bf16_output_write_only_2B_per_elem",
             "bit_exact_delta0": k1152_bit_exact,
             "stock_eager_warnings": len(warn_stock.messages),
             "k128_eager_warnings": len(warn_k128.messages),
@@ -2109,7 +2126,7 @@ def evaluate_kill_gates(payload: dict[str, Any]) -> dict[str, Any]:
     g3_pass = bool(
         kp["all_finite"]
         and kp["triton_vs_dense_bf16_max_abs"] <= 2e-2
-        and kp["triton_vs_dense_f32_max_abs"] <= 2e-2
+        and kp["triton_vs_dense_f32_max_abs"] <= 1e-5
         and kb["geomean_u64_vs_gsr64_speedup_x"] >= 1.25
         and kb["max_u64_vs_block_h16_latency_ratio"] <= 1.35
         and kb["shapes"]["5376x21504"]["kernels"]["triton_u64_kron"]["gb_per_s"] > 1000.0
@@ -2293,6 +2310,14 @@ def run_cpu_selftest() -> dict[str, Any]:
             "SELFTEST_Q16_BREAK_FAIL", f"rm={rm}")
     require(bw["membership_orig"]["valid_count"] == 1024 and rm["membership_orig"]["valid_count"] == 1024,
             "SELFTEST_MEMBERSHIP_FAIL", "Bad lattice membership")
+    pds = res_b["paired_delta_stats"]
+    pds_mean = pds["sum"] / float(pds["n"])
+    pds_var = (pds["sum_sq"] - float(pds["n"]) * pds_mean * pds_mean) / float(pds["n"] - 1)
+    pds_z = pds_mean / (math.sqrt(pds_var) / math.sqrt(float(pds["n"])))
+    require(math.isclose(res_b["paired_z_bw16_vs_rm14"], pds_z, rel_tol=0.0, abs_tol=2e-3),
+            "SELFTEST_PAIRED_Z_STATS_FAIL", f"z={res_b['paired_z_bw16_vs_rm14']} vs {pds_z}")
+    require(bw["broken_block_count_1e6"] == 0 and rm["broken_block_count_1e6"] >= 512,
+            "SELFTEST_BROKEN_CNT_FAIL", f"bw={bw['broken_block_count_1e6']}, rm={rm['broken_block_count_1e6']}")
 
     # 5. Arm C selftest on anisotropic activations (kappa >> 100) with disjoint cal/test.
     scales_ch = torch.ones(256, dtype=torch.float32)
@@ -2486,6 +2511,12 @@ def _run_remote_round4_h200(run_id: str) -> dict[str, Any]:
             "test_prompts_sha256": hashlib.sha256(
                 json.dumps([[k, _full_prompt_text(k, t)] for k, t in _TEST_TOPICS]).encode("utf-8")
             ).hexdigest(),
+            "cal_prompt_item_sha256s": [
+                hashlib.sha256(_full_prompt_text(k, t).encode("utf-8")).hexdigest() for k, t in _CAL_TOPICS
+            ],
+            "test_prompt_item_sha256s": [
+                hashlib.sha256(_full_prompt_text(k, t).encode("utf-8")).hexdigest() for k, t in _TEST_TOPICS
+            ],
             "models": arm_c_models,
         },
         "arm_d": arm_d,

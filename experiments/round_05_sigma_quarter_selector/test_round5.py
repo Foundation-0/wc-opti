@@ -11,6 +11,7 @@ for _blas_env in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", 
 
 import copy
 import hashlib
+import importlib.util
 import io
 import json
 import math
@@ -24,10 +25,19 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
 
-import verify as v
+
+def _load_local_module(mod_name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load {mod_name} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+v = _load_local_module("_wc_opti_round05_verify", HERE / "verify.py")
 
 
 def _clean_fixtures() -> tuple[dict[str, Any], dict[str, Any], str, str, str]:
@@ -37,6 +47,46 @@ def _clean_fixtures() -> tuple[dict[str, Any], dict[str, Any], str, str, str]:
     res = v.verify_and_derive_results(raw, prereg_sha256=prereg_sha, raw_sha256=raw_sha)
     md = v._read_lf_utf8(v.REPORT_PATH)
     return raw, res, md, prereg_sha, raw_sha
+
+
+def _sample_index_md(res: dict[str, Any]) -> str:
+    dm = v._derived_report_metrics(res)
+    m = res["meta"]
+    gm = res["arm_c"]["geomean_speedup_x"]
+    l2g = dm["l2g"]
+    nv_sum = dm["nv_sum"]
+    return (
+        f"**Progression Chain:** `Round 05 ({dm['dstar_wins']}/27 {dm['dsu_hi_pct']}..{dm['dsu_lo_pct']} "
+        f"{dm['wins_id_total']}/189 {l2g['delta_sqnr_vs_s14_u64']:+.2f} dB "
+        f"GSR-64 Block-H16 {gm['f32_dstar_u64']:.2f}x {dm['u64_ieee_sci']} ${m['estimated_usd']:.4f})`\n\n"
+        "| Round | Target & Hardware | Headline E2E / Kernel Result | Spend | Artifacts |\n"
+        "|---|---|---|---:|---|\n"
+        f"| **Round 05** (Fused Triton vs `GSR-64`/`Block-H16`) | `[PRE-AUDIT / TEAM-OPEN]` | "
+        f"`{dm['promoted']}/{dm['total_gates']}` `PROMOTE` / `{dm['falsified']}/{dm['total_gates']}` `FALSIFIED` "
+        f"({m['gpu_wall_s']:.2f} s, {m['final_gpu_alloc_mib']:.2f} MiB): "
+        f"{dm['dstar_wins']}/27 {dm['dsu_hi_pct']}..{dm['dsu_lo_pct']} ({dm['all_dstar_hi_pct']}..{dm['all_dstar_lo_pct']}), "
+        f"{dm['s12_over']}/9, {dm['wins_id_total']}/189, {dm['wins_s14_total']}/189, {dm['ora_agree_pct']}, "
+        f"{dm['max_ora_gap']}, {dm['non_deg_cells']}/8, {l2g['cal_selected_eval_out_sqnr_db']:.2f} dB, "
+        f"{l2g['delta_sqnr_vs_s14_u64']:+.2f} dB, {dm['u64_ieee_sci']}, {dm['had163_bf16io_err']}, "
+        f"{gm['f32_dstar_u64']:.4f}x/{gm['f32_dstar_had163']:.4f}x, {gm['bf16_dstar_u64']:.4f}x/{gm['bf16_dstar_had163']:.4f}x, "
+        f"{dm['bw_8192_bf16']}/{dm['bw_8192_f32']} GB/s, {dm['bf16_small_sp']}, "
+        f"{nv_sum['records_verified']}/32, {dm['tokj_all_range_2d']}, {dm['tokj_8192_range_2d']}, "
+        f"{nv_sum['sw_power_cap_records']}/32 SW_POWER_CAP=0x4, GSR-64, Block-H16 "
+        f"| `${m['estimated_usd']:.4f}` ({m['gpu_wall_s']:.2f} s) | [REPORT.md](round_05_sigma_quarter_selector/REPORT.md) |\n"
+    )
+
+
+def _sample_readme_md(res: dict[str, Any]) -> str:
+    dm = v._derived_report_metrics(res)
+    m = res["meta"]
+    gm = res["arm_c"]["geomean_speedup_x"]
+    l2g = dm["l2g"]
+    return (
+        f"| [`experiments/`](experiments/INDEX.md) | Round 05 ({dm['dstar_wins']}/27 {dm['dsu_hi_pct']}..{dm['dsu_lo_pct']}, "
+        f"{dm['wins_id_total']}/189, {l2g['delta_sqnr_vs_s14_u64']:+.2f} dB, GSR-64/Block-H16 "
+        f"{gm['f32_dstar_u64']:.2f}x {v.THUE_MORSE_SCHEDULE}, {dm['promoted']}/{dm['total_gates']} PROMOTE, "
+        f"${m['estimated_usd']:.4f}) |\n"
+    )
 
 
 class TestRound05Verifier(unittest.TestCase):
@@ -86,15 +136,36 @@ class TestRound05Verifier(unittest.TestCase):
         self._expect_fail(lambda: v._geomean([1.0, float("nan")]), "BAD_GEOMEAN")
         self.assertAlmostEqual(v._geomean([1.0, 4.0]), 2.0, places=9)
 
-        # Verify --build mode & RESULTS_JSON_MISMATCH / RESULTS_BYTES_MISMATCH in isolated tempdir.
+        # Verify --build mode & RESULTS_JSON_MISMATCH / RESULTS_BYTES_MISMATCH + optional/required top docs in isolated tempdir.
         with tempfile.TemporaryDirectory() as td:
             tmp_res = Path(td) / "results.json"
-            old_path = v.RESULTS_PATH
+            tmp_idx = Path(td) / "INDEX.md"
+            tmp_rdm = Path(td) / "README.md"
+            old_res, old_idx, old_rdm = v.RESULTS_PATH, v.INDEX_PATH, v.README_PATH
             try:
                 v.RESULTS_PATH = tmp_res
-                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                v.INDEX_PATH = tmp_idx
+                v.README_PATH = tmp_rdm
+                # Missing top docs pass when optional, fail when --require-top-docs is set.
+                buf_opt = io.StringIO()
+                with redirect_stdout(buf_opt), redirect_stderr(io.StringIO()):
                     self.assertEqual(v.main(["--build"]), 0)
-                self.assertEqual(tmp_res.read_bytes(), old_path.read_bytes())
+                opt_parsed = v.load_strict_json_text(buf_opt.getvalue())
+                self.assertFalse(opt_parsed["index_verified"])
+                self.assertFalse(opt_parsed["readme_verified"])
+                self.assertEqual(tmp_res.read_bytes(), old_res.read_bytes())
+
+                self._expect_fail(lambda: v.main(["--require-top-docs"]), "MISSING_INDEX_MD")
+                tmp_idx.write_text(_sample_index_md(self.res), encoding="utf-8")
+                self._expect_fail(lambda: v.main(["--require-top-docs"]), "MISSING_README_MD")
+                tmp_rdm.write_text(_sample_readme_md(self.res), encoding="utf-8")
+
+                buf_req = io.StringIO()
+                with redirect_stdout(buf_req), redirect_stderr(io.StringIO()):
+                    self.assertEqual(v.main(["--require-top-docs"]), 0)
+                req_parsed = v.load_strict_json_text(buf_req.getvalue())
+                self.assertTrue(req_parsed["index_verified"])
+                self.assertTrue(req_parsed["readme_verified"])
 
                 # Tamper value -> RESULTS_JSON_MISMATCH
                 bad_obj = copy.deepcopy(self.res)
@@ -106,7 +177,9 @@ class TestRound05Verifier(unittest.TestCase):
                 tmp_res.write_text(json.dumps(self.res, sort_keys=False) + "\n", encoding="utf-8")
                 self._expect_fail(lambda: v.main([]), "RESULTS_BYTES_MISMATCH")
             finally:
-                v.RESULTS_PATH = old_path
+                v.RESULTS_PATH = old_res
+                v.INDEX_PATH = old_idx
+                v.README_PATH = old_rdm
 
         # Verify _expect_fail catches non-failing control & wrong refusal code.
         self._expect_fail(lambda: v._expect_fail(lambda: None, "X"), "CONTROL_DID_NOT_FAIL")
@@ -189,7 +262,13 @@ class TestRound05Verifier(unittest.TestCase):
         edge["nvml_avg_power_w"] = 50.01
         edge["energy_joules"] = round(50.01 * 1.9, 3)
         edge["tok_per_j"] = round(edge["total_tokens"] / edge["energy_joules"], 3)
+        edge["joules_per_step"] = round(edge["energy_joules"] / edge["steps"], 5)
         v._check_nvml_record(edge, "edge_ok")
+
+        # Allowed SW_POWER_CAP (0x4) passes _check_nvml_record; any other throttle bit fails.
+        edge_sw = copy.deepcopy(edge)
+        edge_sw["throttle_mask_or"] = 4
+        v._check_nvml_record(edge_sw, "edge_sw_power_cap_ok")
 
         self._expect_fail(lambda: v._check_nvml_record([], "not_dict"), "NVML_TYPE")  # type: ignore[arg-type]
         for field, bad_val, code in (
@@ -200,6 +279,12 @@ class TestRound05Verifier(unittest.TestCase):
             ("thr_ok", 34, "NVML_THR_OK"),
             ("thr_fail", 1, "NVML_THR_FAIL"),
             ("throttle_mask_or", -1, "NVML_THR_MASK"),
+            ("throttle_mask_or", True, "NVML_THR_MASK"),
+            ("throttle_mask_or", 1, "NVML_THR_MASK"),
+            ("throttle_mask_or", 2, "NVML_THR_MASK"),
+            ("throttle_mask_or", 8, "NVML_THR_MASK"),
+            ("throttle_mask_or", 0x20, "NVML_THR_MASK"),
+            ("throttle_mask_or", 0x40, "NVML_THR_MASK"),
             ("steps", 0, "NVML_STEPS"),
             ("total_tokens", 0, "NVML_TOKENS"),
             ("telemetry_complete", False, "NVML_INCOMPLETE"),
@@ -207,6 +292,8 @@ class TestRound05Verifier(unittest.TestCase):
             ("nvml_avg_power_w", 50.0, "NVML_POWER"),
             ("energy_joules", 0.0, "NVML_ENERGY"),
             ("tok_per_j", 0.0, "NVML_TOK_J"),
+            ("joules_per_step", 0.0, "NVML_JPS"),
+            ("gb_per_j", 0.0, "NVML_GBJ"),
             ("disclaimer", "wrong", "NVML_DISCLAIMER"),
         ):
             rec = copy.deepcopy(base)
@@ -220,6 +307,10 @@ class TestRound05Verifier(unittest.TestCase):
         rec_tj = copy.deepcopy(base)
         rec_tj["tok_per_j"] = base["tok_per_j"] * 1.5
         self._expect_fail(lambda: v._check_nvml_record(rec_tj, "tj"), "NVML_TOK_J_PARITY")
+
+        rec_jps = copy.deepcopy(base)
+        rec_jps["joules_per_step"] = base["joules_per_step"] * 1.5
+        self._expect_fail(lambda: v._check_nvml_record(rec_jps, "jps"), "NVML_JPS_PARITY")
 
     def test_05_arm_a_and_b_invariants(self) -> None:
         d = copy.deepcopy(self.raw)
@@ -287,6 +378,14 @@ class TestRound05Verifier(unittest.TestCase):
             (lambda b: b["per_projection"]["L2_gate_proj"].__setitem__("cal_selected_op", "id"), "ARM_B_PP_OP"),
             (lambda b: b["per_projection"]["L2_gate_proj"].__setitem__("cal_selected_eval_rel_out_l2", 0.5), "ARM_B_PP_L2"),
             (lambda b: b["per_projection"]["L2_gate_proj"].__setitem__("cal_selected_eval_out_sqnr_db", 1.0), "ARM_B_PP_SQ"),
+            (lambda b: b["per_projection"]["L2_gate_proj"].__setitem__("id_eval_rel_out_l2", 0.5), "ARM_B_PP_ID_L2"),
+            (lambda b: b["per_projection"]["L2_gate_proj"].__setitem__("id_eval_out_sqnr_db", 1.0), "ARM_B_PP_ID_SQ"),
+            (lambda b: b["per_projection"]["L2_gate_proj"].__setitem__("s14_u64_eval_rel_out_l2", 0.5), "ARM_B_PP_S14_L2"),
+            (lambda b: b["per_projection"]["L2_gate_proj"].__setitem__("s14_u64_eval_out_sqnr_db", 1.0), "ARM_B_PP_S14_SQ"),
+            (lambda b: b["per_projection"]["L2_gate_proj"].__setitem__("oracle_eval_rel_out_l2", 0.5), "ARM_B_PP_ORA_L2"),
+            (lambda b: b["per_projection"]["L2_gate_proj"].__setitem__("oracle_eval_out_sqnr_db", 1.0), "ARM_B_PP_ORA_SQ"),
+            (lambda b: b["per_projection"]["L2_gate_proj"].__setitem__("delta_l2_vs_id", 0.5), "ARM_B_PP_DELTA"),
+            (lambda b: b["per_projection"]["L2_gate_proj"].__setitem__("delta_sqnr_vs_s14_u64", 99.0), "ARM_B_PP_DELTA"),
             (lambda b: b["shuffled_null"].__setitem__("seed", 1), "ARM_B_SHUF_SEED"),
             (lambda b: b.__setitem__("cal_selected_mean_eval_rel_out_l2", 0.5), "ARM_B_SEL_L2"),
             (lambda b: b.__setitem__("cal_selected_mean_eval_out_sqnr_db", 1.0), "ARM_B_SEL_SQ"),
@@ -313,16 +412,31 @@ class TestRound05Verifier(unittest.TestCase):
             (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"].__setitem__("schedule", "ABABABAB"), "PAIR_SCHED"),
             (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"]["slot_median_ms"].pop(), "PAIR_SLOTS"),
             (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"].__setitem__("rw_bytes_fused", 123), "BAD_RW_BYTES"),
+            (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"].__setitem__("rw_bytes_unfused", 123), "BAD_RW_BYTES_UNFUSED"),
             (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"].__setitem__("unfused_tm_ms", 9.9), "TM_A_PARITY"),
             (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"].__setitem__("fused_tm_ms", 9.9), "TM_B_PARITY"),
+            (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"].__setitem__("tm_delta_ms", 9.9), "TM_DELTA_PARITY"),
             (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"].__setitem__("speedup_x", 9.9), "TM_SP_PARITY"),
             (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"].__setitem__("fused_gb_per_s", 1.0), "TM_BW_PARITY"),
+            (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"].__setitem__("unfused_gb_per_s", 1.0), "TM_UNFUSED_BW_PARITY"),
+            (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"]["nvml_fused"].__setitem__("total_tokens", 1), "NVML_TOK_J_PARITY"),
+            (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"]["nvml_fused"].__setitem__("gb_per_j", 999.0), "NVML_GBJ_PARITY"),
+            (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"]["nvml_unfused"].__setitem__("gb_per_j", 999.0), "NVML_GBJ_PARITY"),
+            (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"]["nvml_fused"].__setitem__("throttle_mask_or", 4), "NVML_BF16_THROTTLE"),
             (lambda c: c["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"].__setitem__("tok_per_j_ratio_fused_over_unfused", 9.9), "TOKJ_RATIO"),
             (lambda c: c["geomean_speedup_x"].__setitem__("bf16_dstar_u64", 9.9), "GEOMEAN_PARITY"),
         ):
             d = copy.deepcopy(self.raw)
             mutate_fn(d["arm_c"])
             self._expect_fail(lambda dd=d: self._verify(dd), code)
+
+        # Verify NVML_TOTAL_TOKENS_PARITY on both fused and unfused when total_tokens mismatches steps*m_r.
+        for side in ("nvml_fused", "nvml_unfused"):
+            d_tok = copy.deepcopy(self.raw)
+            nv_tok = d_tok["arm_c"]["shapes"]["2048x5120"]["pairs"]["bf16_dstar_u64"][side]
+            nv_tok["total_tokens"] = nv_tok["steps"] * 1024
+            nv_tok["tok_per_j"] = round(nv_tok["total_tokens"] / nv_tok["energy_joules"], 3)
+            self._expect_fail(lambda dd=d_tok: self._verify(dd), "NVML_TOTAL_TOKENS_PARITY")
 
         # Gate verdict mismatch & promoted count mismatch.
         d = copy.deepcopy(self.raw)
@@ -381,8 +495,13 @@ class TestRound05Verifier(unittest.TestCase):
         # Flip G7 to FALSIFIED when wall <= 1200 but spend > 2.00? Not possible at $4.54/hr ($1.51 at 1200s); test tok/J inversion!
         d7t = copy.deepcopy(self.raw)
         p8 = d7t["arm_c"]["shapes"]["8192x14336"]["pairs"]["bf16_dstar_u64"]
-        p8["nvml_fused"]["tok_per_j"] = p8["nvml_unfused"]["tok_per_j"]
-        p8["nvml_fused"]["total_tokens"] = int(round(p8["nvml_fused"]["tok_per_j"] * p8["nvml_fused"]["energy_joules"]))
+        nf = p8["nvml_fused"]
+        target_tj = p8["nvml_unfused"]["tok_per_j"]
+        nf["tok_per_j"] = target_tj
+        nf["energy_joules"] = round(nf["total_tokens"] / target_tj, 3)
+        nf["nvml_avg_power_w"] = round(nf["energy_joules"] / nf["wall_s"], 2)
+        nf["joules_per_step"] = round(nf["energy_joules"] / nf["steps"], 5)
+        nf["gb_per_j"] = round((nf["steps"] * p8["rw_bytes_fused"] / 1e9) / nf["energy_joules"], 3)
         p8["tok_per_j_ratio_fused_over_unfused"] = 1.0
         d7t["kill_gates"]["gates"]["G7_steady_nvml_and_budget"] = "FALSIFIED"
         d7t["kill_gates"]["promoted_count"] = 3
@@ -416,9 +535,12 @@ class TestRound05Verifier(unittest.TestCase):
             duped = "\n".join(dup_line if ln.startswith(drop_prefix) else ln for ln in md_lines) + "\n"
             self._expect_fail(lambda txt=duped: v.verify_report_parity(txt, self.res), dup_code)
 
-        # Table 0 checks.
+        # Table 0 checks (key, verdict, col-3 evidence) + Table 5 notes + Table 6 P1-4 header.
         self._expect_fail(lambda: v.verify_report_parity(self.md.replace("`G1_dstar_and_s12_overshoot`", "`G9_fake`"), self.res), "REPORT_T0_KEY")
         self._expect_fail(lambda: v.verify_report_parity(self.md.replace("| **`PROMOTE`** |", "| **`FALSIFIED`** |", 1), self.res), "REPORT_T0_VERDICT")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("27/27 all rotation/quantizer", "99/27 all rotation/quantizer"), self.res), "REPORT_T0_EVIDENCE")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("MISS +0.001408", "MISS +0.000000"), self.res), "REPORT_T5_NOTE")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("Unfused `GSR-64`/`H16` TM", "Unfused TM"), self.res), "REPORT_T6_HEADER")
 
         # Table 1..6 numeric parity checks.
         self._expect_fail(lambda: v.verify_report_parity(self.md.replace("0.064050", "0.999999", 1), self.res), "REPORT_T1_PARITY")
@@ -429,17 +551,22 @@ class TestRound05Verifier(unittest.TestCase):
         self._expect_fail(lambda: v.verify_report_parity(self.md.replace("0.00000191", "0.50000000", 1), self.res), "REPORT_T5_PARITY")
         self._expect_fail(lambda: v.verify_report_parity(self.md.replace("2128.58", "100.00", 1), self.res), "REPORT_T6_PARITY")
 
-        # Prose headline checks.
-        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("$0.2326", "$9.9999"), self.res), "PROSE_USD")
-        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("184.48", "999.99"), self.res), "PROSE_WALL")
-        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("32.00 MiB", "99.00 MiB"), self.res), "PROSE_TEARDOWN")
-        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("1.3884x", "9.9999x"), self.res), "PROSE_GM_BF16_U64")
-        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("1.3835x", "9.9999x"), self.res), "PROSE_GM_BF16_H163")
-        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("3.1712x", "9.9999x"), self.res), "PROSE_GM_F32_U64")
-        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("3.1014x", "9.9999x"), self.res), "PROSE_GM_F32_H163")
+        # Section-scoped prose headline, range, P1-4, and P2-1..4 checks.
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("## 0.", "## X."), self.res), "REPORT_SECTIONS")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("-12.4%", "-20.7% to -44.2%", 1), self.res), "PROSE_STALE_RANGE")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("$0.2326", "$9.9999", 1), self.res), "PROSE_USD")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("184.48", "999.99", 1), self.res), "PROSE_WALL")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("32.00 MiB", "99.00 MiB", 1), self.res), "PROSE_TEARDOWN")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("1.3884x", "9.9999x", 1), self.res), "PROSE_GM_BF16_U64")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("1.3835x", "9.9999x", 1), self.res), "PROSE_GM_BF16_H163")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("3.1712x", "9.9999x", 1), self.res), "PROSE_GM_F32_U64")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("3.1014x", "9.9999x", 1), self.res), "PROSE_GM_F32_H163")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("Preregistration Erratum", "Err"), self.res), "PROSE_P21_ERRATUM")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("SW_POWER_CAP", "NONE", 1), self.res), "PROSE_P23_SWCAP")
+        self._expect_fail(lambda: v.verify_report_parity(self.md.replace("rw_bytes_unfused", "x"), self.res), "PROSE_P24_UNFUSED")
 
     def test_08_runner_math_and_thue_morse_cpu_only(self) -> None:
-        import modal_round5_h200 as m5
+        m5 = _load_local_module("_wc_opti_round05_modal", HERE / "modal_round5_h200.py")
 
         tm = m5.thue_morse_moments(m5.THUE_MORSE_SCHEDULE)
         self.assertEqual(tm["linear_moment_diff"], 0)
@@ -448,6 +575,32 @@ class TestRound05Verifier(unittest.TestCase):
         self.assertEqual(pman["cal_prompts_sha256"], v.EXPECTED_CAL_PROMPTS_SHA256)
         self.assertEqual(pman["eval_prompts_sha256"], v.EXPECTED_EVAL_PROMPTS_SHA256)
         self.assertEqual(len(set(pman["cal_prompt_item_sha256s"]) & set(pman["eval_prompt_item_sha256s"])), 0)
+        runner_src = (HERE / "modal_round5_h200.py").read_text(encoding="utf-8")
+        self.assertIn("out_f32_unfused", runner_src)
+        self.assertIn("out=out_bf16_unfused.view(-1, 64)", runner_src)
+        self.assertIn("exact_sp = statistics.mean", runner_src)
+
+    def test_09_cross_doc_index_and_readme_parity(self) -> None:
+        idx_txt = v._read_lf_utf8(v.INDEX_PATH) if v.INDEX_PATH.is_file() else _sample_index_md(self.res)
+        rdm_txt = v._read_lf_utf8(v.README_PATH) if v.README_PATH.is_file() else _sample_readme_md(self.res)
+        v.verify_index_parity(idx_txt, self.res)
+        v.verify_readme_parity(rdm_txt, self.res)
+
+        caught = v.run_r5_negative_controls(self.raw, self.res, self.md, index_text=idx_txt, readme_text=rdm_txt)
+        self.assertGreaterEqual(len(caught), 39)
+
+        self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("-12.4%..-44.2%", "-20.7%..-44.2%", 1), self.res), "INDEX_STALE_RANGE")
+        self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("Progression Chain:", "Chain:"), self.res), "INDEX_CHAIN_MISSING")
+        self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("189/189", "0/189", 1), self.res), "INDEX_CHAIN_PARITY")
+        self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("**Round 05**", "**Round 99**"), self.res), "INDEX_R5_ROW")
+        self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("Fused Triton vs `GSR-64`/`Block-H16`", "Fused Triton", 1), self.res), "INDEX_R5_LABEL")
+        self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("[PRE-AUDIT / TEAM-OPEN]", "[RAW]"), self.res), "INDEX_R5_TAG")
+        self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("43.62 dB", "10.00 dB", 1), self.res), "INDEX_R5_SUMMARY")
+        self._expect_fail(lambda: v.verify_index_parity(idx_txt.replace("`$0.2326`", "`$9.9999`", 1), self.res), "INDEX_R5_SPEND")
+
+        self._expect_fail(lambda: v.verify_readme_parity(rdm_txt.replace("-12.4%..-44.2%", "-20.7%..-44.2%", 1), self.res), "README_STALE_RANGE")
+        self._expect_fail(lambda: v.verify_readme_parity(rdm_txt.replace("Round 05", "Round 99"), self.res), "README_R5_LINE")
+        self._expect_fail(lambda: v.verify_readme_parity(rdm_txt.replace("GSR-64", "OLD_OP", 1), self.res), "README_R5_PARITY")
 
 
 def main() -> int:

@@ -1473,16 +1473,18 @@ def run_arm_c_triton_thue_morse(device: Any) -> dict[str, Any]:
         out_bf16_fused = torch.empty((m_rows, k_cols), device=device, dtype=torch.bfloat16)
         out_bf16_unfused = torch.empty((m_rows, k_cols), device=device, dtype=torch.bfloat16)
         out_f32_fused = torch.empty((m_rows, k_cols), device=device, dtype=torch.float32)
+        out_f32_unfused = torch.empty((m_rows, k_cols), device=device, dtype=torch.float32)
 
         # Effective HBM read+write bytes (ignoring tiny K*4B scale vector cached in L2).
         rw_bf16_fused = m_rows * k_cols * 4       # 2B read + 2B write
         rw_bf16_unfused = m_rows * k_cols * 8     # pass 1 (2+2) + pass 2 (2+2)
         rw_f32_fused = m_rows * k_cols * 6        # 2B read + 4B write
+        # Nominal two-pass model (14 B/elem = [2+4] + [4+4]); eager .to(f32) + *d_f may add 8 B/elem intermediate.
         rw_f32_unfused = m_rows * k_cols * 14     # pass 1 (2+4) + pass 2 (4+4)
 
         def _unfused_bf16_u64() -> Any:
             xs = x_b * d_b
-            return torch.matmul(xs.view(-1, 64), gsr64_t_bf16).view(m_rows, k_cols)
+            return torch.matmul(xs.view(-1, 64), gsr64_t_bf16, out=out_bf16_unfused.view(-1, 64)).view(m_rows, k_cols)
 
         def _fused_bf16_u64() -> Any:
             return triton_fused_scale_rot(x_b, d_f, had163_t_bf16, do_h4=True, out_fp32=False, out=out_bf16_fused)
@@ -1496,14 +1498,14 @@ def run_arm_c_triton_thue_morse(device: Any) -> dict[str, Any]:
 
         def _unfused_f32_u64() -> Any:
             xs = x_b.to(torch.float32) * d_f
-            return torch.matmul(xs.view(-1, 64), gsr64_t_f32).view(m_rows, k_cols)
+            return torch.matmul(xs.view(-1, 64), gsr64_t_f32, out=out_f32_unfused.view(-1, 64)).view(m_rows, k_cols)
 
         def _fused_f32_u64() -> Any:
             return triton_fused_scale_rot(x_b, d_f, had163_t_f32, do_h4=True, out_fp32=True, out=out_f32_fused)
 
         def _unfused_f32_h16() -> Any:
             xs = x_b.to(torch.float32) * d_f
-            return torch.matmul(xs.view(-1, 16), h16_t_f32).view(m_rows, k_cols)
+            return torch.matmul(xs.view(-1, 16), h16_t_f32, out=out_f32_unfused.view(-1, 16)).view(m_rows, k_cols)
 
         def _fused_f32_h163() -> Any:
             return triton_fused_scale_rot(x_b, d_f, had163_t_f32, do_h4=False, out_fp32=True, out=out_f32_fused)
@@ -1516,13 +1518,17 @@ def run_arm_c_triton_thue_morse(device: Any) -> dict[str, Any]:
         }
 
         pairs_res: dict[str, Any] = {}
+        a_tm_idx = [i for i, ch in enumerate(THUE_MORSE_SCHEDULE) if ch == "A"]
+        b_tm_idx = [i for i, ch in enumerate(THUE_MORSE_SCHEDULE) if ch == "B"]
         for pname in KERNEL_PAIRS:
             fna, fnb, rwa, rwb = pair_fns[pname]
             res = _bench_thue_morse_pair(
                 fna, fnb, m_rows=m_rows, rw_bytes_a=rwa, rw_bytes_b=rwb, warmup=12, slot_reps=30, steady_target_s=2.15
             )
             pairs_res[pname] = res
-            pair_speedups[pname].append(res["speedup_x"])
+            slots = res["slot_median_ms"]
+            exact_sp = statistics.mean(slots[i] for i in a_tm_idx) / statistics.mean(slots[i] for i in b_tm_idx)
+            pair_speedups[pname].append(exact_sp)
             print(
                 f"[r5-arm-c] {slug} {pname}: unfused={res['unfused_tm_ms']}ms fused={res['fused_tm_ms']}ms "
                 f"speedup={res['speedup_x']}x bw={res['fused_gb_per_s']}GB/s "
@@ -1531,7 +1537,7 @@ def run_arm_c_triton_thue_morse(device: Any) -> dict[str, Any]:
             )
 
         shapes_out[slug] = {"shape": [m_rows, k_cols], "pairs": pairs_res}
-        del x_b, d_f, d_b, out_bf16_fused, out_bf16_unfused, out_f32_fused
+        del x_b, d_f, d_b, out_bf16_fused, out_bf16_unfused, out_f32_fused, out_f32_unfused
         torch.cuda.empty_cache()
 
     geomean_speedups = {pk: _nz(_geomean(pair_speedups[pk]), 4) for pk in KERNEL_PAIRS}

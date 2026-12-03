@@ -1,0 +1,8 @@
+name = "sigma_quarter_commensurability"
+defaultTargets = ["Spec", "VerifyAxioms"]
+
+[[lean_lib]]
+name = "Spec"
+
+[[lean_lib]]
+name = "VerifyAxioms"

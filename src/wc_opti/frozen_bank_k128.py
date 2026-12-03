@@ -17,8 +17,12 @@ except ImportError:  # pragma: no cover
 
 if triton is not None:
     @triton.jit
+    def _mul_rn(a, b):
+        return tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=r,r,r", [a, b], dtype=tl.float32, is_pure=True, pack=1)
+
+    @triton.jit
     def _pow2_f32(exp_i32):
-        return ((exp_i32 + 127) << 23).to(tl.float32, bitcast=True)
+        return tl.where(exp_i32 == -127, 0x00400000, (exp_i32 + 127) << 23).to(tl.float32, bitcast=True)
 
     @triton.jit
     def _e2m1_decode(code):
@@ -33,8 +37,8 @@ if triton is not None:
         packed = tl.load(data_ptr + row * (K // 2) + col0 // 2 + tl.arange(0, BLOCK_K // 2)).to(tl.int32)
         elems = tl.reshape(tl.join(_e2m1_decode(packed & 0x0F), _e2m1_decode(packed >> 4)), [BLOCK_K // 16, 16])
         scales = tl.load(scales_ptr + row * (K // 16) + col0 // 16 + tl.arange(0, BLOCK_K // 16)).to(tl.float32)
-        scales = scales * tl.load(global_ptr + row // rows_per_scale)
-        tl.store(out_ptr + row * K + col0 + tl.arange(0, BLOCK_K), tl.reshape(elems * scales[:, None], [BLOCK_K]).to(tl.bfloat16))
+        scales = _mul_rn(scales, tl.load(global_ptr + row // rows_per_scale))
+        tl.store(out_ptr + row * K + col0 + tl.arange(0, BLOCK_K), tl.reshape(_mul_rn(elems, scales[:, None]), [BLOCK_K]).to(tl.bfloat16))
 
     @triton.jit(do_not_specialize_on_alignment=["scales_ptr"])
     def _mxfp8_bank_k128_kernel(data_ptr, scales_ptr, out_ptr, K: tl.constexpr, BLOCK_K: tl.constexpr):
@@ -42,7 +46,7 @@ if triton is not None:
         elems = tl.load(data_ptr + row * K + col0 + tl.arange(0, BLOCK_K)).to(tl.float32)
         codes = tl.load(scales_ptr + row * (K // 32) + col0 // 32 + tl.arange(0, BLOCK_K // 32)).to(tl.int32)
         scales = tl.where(codes == 255, float("nan"), _pow2_f32(codes - 127))
-        tl.store(out_ptr + row * K + col0 + tl.arange(0, BLOCK_K), tl.reshape(tl.reshape(elems, [BLOCK_K // 32, 32]) * scales[:, None], [BLOCK_K]).to(tl.bfloat16))
+        tl.store(out_ptr + row * K + col0 + tl.arange(0, BLOCK_K), tl.reshape(_mul_rn(tl.reshape(elems, [BLOCK_K // 32, 32]), scales[:, None]), [BLOCK_K]).to(tl.bfloat16))
 
 def select_dequant_block_k(in_features: int, quant_format: str = "nvfp4") -> int:
     """Choose fused Triton tile width: 256 if 256|K, 128 if 128|K (cures K=1152=9*128)."""

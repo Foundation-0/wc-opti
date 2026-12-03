@@ -1,0 +1,188 @@
+{
+  "study_id": "EXP-SINKHORN-JVP-EXACT",
+  "date_utc": "2026-12-03",
+  "novelty_classification": "N1",
+  "overall_stage1_verdict": "PARTIAL_PROMOTE_WITH_HONEST_FALSIFICATIONS",
+  "preregistration": {
+    "plan_commit": "a019aeb2460ae4f55692754f9acc4ceb075e660f",
+    "file": "PREREGISTRATION.md",
+    "sha256": "4ed5b11113057de17d149052838b60fd2fd56dc653fc8d551af18f5113a1c982",
+    "untouched_since_lock": true
+  },
+  "execution_hygiene": {
+    "local_gpu_calls": 0,
+    "cuda_visible_devices": "",
+    "wc_opti_git_writes": 0,
+    "wc_spec_git_writes": 0,
+    "bare_assert_count": 0,
+    "pycache_count": 0
+  },
+  "kill_gates": {
+    "KG-A": {
+      "verdict": "PASS",
+      "lean_version": "4.36.0",
+      "public_theorems": 144,
+      "private_theorems": 63,
+      "required_min_public_theorems": 75,
+      "external_packages": [],
+      "axioms_used": ["Quot.sound", "propext"],
+      "axiom_free_theorems": 5,
+      "disallowed_axioms": [],
+      "lake_build_rc": 0,
+      "lean_warning_as_error_rc": 0,
+      "leanchecker_fresh_rc": 0,
+      "lean_audit_findings": 0
+    },
+    "KG-B": {
+      "verdict": "PASS",
+      "script": "src/exact_q_sinkhorn_jvp.py",
+      "float_literals": 0,
+      "forbidden_import_hits": 0,
+      "forbidden_call_hits": 0,
+      "rank2_dipole_phi2_chain": ["3267", "4680", "4761"],
+      "sinkhorn_2x2_cayley_contraction_exact": "1/9",
+      "u64_dipole_g16_inflation_exact": "16",
+      "rademacher_exhaustive_probes": 16,
+      "hadamard4_zero_variance_exact": true
+    },
+    "KG-C": {
+      "verdict": "PARTIAL_FALSIFIED",
+      "seeds": [20261, 20262, 20263, 20264, 20265],
+      "sub_gates": {
+        "C1_u64_degrades_id_nvfp4_g16": {
+          "verdict": "FALSIFIED",
+          "pass_count": 1,
+          "total_seeds": 5,
+          "mean_id_sqnr_db": 18.341460520497034,
+          "mean_u64_sqnr_db": 19.807145452508024,
+          "mechanistic_cause": "Preregistered smooth geomspace(1.0, 164.0) yields single-channel variance share p=0.08 << 36/37; exact orthogonal U_64 therefore improves Id on 4/5 seeds. Post-prereg diagnostic with massive activation sink (sigma_0=sigma_64=3600, p=0.983 > 36/37) reproduces 5/5 U_64 collapse (-10.40 dB mean, 25.02 -> 14.62 dB)."
+        },
+        "C2_sinkhorn_id_beats_all_nvfp4_g16": {
+          "verdict": "FALSIFIED",
+          "pass_count": 1,
+          "total_seeds": 5,
+          "mean_dstar_sqnr_db": 21.689933605968967,
+          "mean_dstar_u64_sqnr_db": 23.296325560238266,
+          "mean_sinkhorn_id_sqnr_db": 21.75525088773891,
+          "mean_sinkhorn_u64_sqnr_db": 24.384123988591725,
+          "mean_phi2_reduction_vs_dstar_pct": -74.21667051931658,
+          "mechanistic_cause": "Under smooth geomspace(1, 164), Sinkhorn_JVP_U64 (24.38 dB) beats Sinkhorn_JVP_Id (21.76 dB) and beats all baselines including D_star_U64 (23.30 dB, +1.09 dB) on 5/5 seeds; Sinkhorn_JVP_Id alone beats D_star on 3/5 seeds (+0.07 dB mean) because row scale L_i cancels inside normal-range per-16 FP8 E4M3 blocks."
+        },
+        "C3_NVFP4_g64_best_sinkhorn_beats_all": {
+          "verdict": "PASS",
+          "pass_count": 5,
+          "total_seeds": 5,
+          "mean_dstar_u64_sqnr_db": 22.192266422757406,
+          "mean_sinkhorn_u64_sqnr_db": 23.58909772346726,
+          "mean_gain_over_best_baseline_db": 1.3968313007098544
+        },
+        "C3_INT4_g64_best_sinkhorn_beats_all": {
+          "verdict": "PASS",
+          "pass_count": 5,
+          "total_seeds": 5,
+          "mean_dstar_u64_sqnr_db": 23.22977891268543,
+          "mean_sinkhorn_u64_sqnr_db": 24.17374949833957,
+          "mean_gain_over_best_baseline_db": 0.9439705856541398
+        },
+        "C4_tangent_only_jvp_fidelity": {
+          "verdict": "FALSIFIED",
+          "hadamard_pass_count": 5,
+          "hadamard_gate_max_rel_err": 1.1680925485572877e-14,
+          "hadamard_up_max_rel_err": 1.1663485668235588e-14,
+          "backward_cache_bytes": 0,
+          "rademacher_128_pass_count": 0,
+          "rademacher_128_mean_pearson": 0.9998378696721131,
+          "rademacher_128_mean_spearman": 0.8521928218275041,
+          "mechanistic_cause": "Exact Hadamard TangentOnly passes 5/5 (max_rel_err=1.17e-14, 0 backward cache). Stochastic 128-probe U-statistic achieves 0.9998 Pearson but 0.8522 Spearman (< 0.90) due to the exact Cramer-Rao bulk-channel noise floor Std(h_U[bulk]) = sqrt(2)*(sum h_j)/(K*sqrt(N)) under ~64x dipole dominance."
+        },
+        "C5_gauge_free_bilinear_up_down": {
+          "verdict": "PASS",
+          "pass_count": 5,
+          "total_seeds": 5,
+          "pre_quant_max_abs_err_max": 6.39e-14,
+          "runtime_extra_ops": 0,
+          "mean_nvfp4_g16_sqnr_db": {
+            "Id": 16.344764531905746,
+            "D_star": 16.41362308670322,
+            "Sinkhorn_JVP_Id": 18.137981368248283
+          },
+          "mean_nvfp4_g64_sqnr_db": {
+            "Id": 12.767173423933576,
+            "D_star": 12.773275203594702,
+            "Sinkhorn_JVP_Id": 16.639315430256524
+          },
+          "mean_int4_g64_sqnr_db": {
+            "Id": 9.6586119551962,
+            "D_star": 9.937943714791635,
+            "Sinkhorn_JVP_Id": 15.521450998040603
+          }
+        }
+      },
+      "post_prereg_massive_sink_diagnostic": {
+        "preregistered": false,
+        "sigma_outlier_ratio": 3600.0,
+        "variance_concentration_p": 0.9828009828009828,
+        "u64_collapse_seeds": 5,
+        "total_seeds": 5,
+        "mean_id_sqnr_db": 25.02,
+        "mean_u64_sqnr_db": 14.62,
+        "mean_u64_delta_db": -10.40,
+        "mean_dstar_sqnr_db": 30.45,
+        "mean_sinkhorn_u64_sqnr_db": 33.13
+      }
+    },
+    "KG-R5": {
+      "verdict": "PASS",
+      "controls_verified": 18,
+      "controls_required": 18,
+      "mutate_exact_q": {
+        "total": 58,
+        "killed": 58,
+        "survived": 0,
+        "kill_rate_pct": 100.0,
+        "null_mutant": "passed",
+        "truncated": false
+      },
+      "mutate_sinkhorn_jvp_scale": {
+        "total": 29,
+        "killed": 29,
+        "survived": 0,
+        "kill_rate_pct": 100.0,
+        "null_mutant": "passed",
+        "truncated": false
+      },
+      "mutate_combined_kill_rate_pct": 100.0
+    },
+    "KG-HYGIENE": {
+      "verdict": "PASS",
+      "three_x_isolated_parity": {
+        "exact_q_sinkhorn_jvp_sha256": "7a8c5258abacb1818047eace5e6f7275fa9fb8fba988333426355aa437c077fa",
+        "sinkhorn_jvp_scale_sha256": "d695f253bd87b6bf6f1b7201cecfc728d95a3cb4bbdb0352f9cb911fa62e0477",
+        "test_sinkhorn_jvp_exact_sha256": "828ccf6212dc9124eef3aba5513701547ecc71c43aee315a78c8e8aa28c0dd22"
+      },
+      "audit_check_findings": 0
+    }
+  },
+  "wc_opti_round06_recommendation": {
+    "promote": [
+      "gauge_free_bilinear two-sided Power-Sinkhorn on (up_proj, down_proj) and (v_proj, o_proj): 0 runtime dequant ops, +1.72/+3.87/+5.58 dB over D* across NVFP4_g16/NVFP4_g64/INT4_g64 (15/15 cells)",
+      "Sinkhorn_JVP_U64 on non-spiky layers (p << 36/37): +1.09/+1.40/+0.94 dB over D*+U_64 across NVFP4_g16/NVFP4_g64/INT4_g64 (15/15 cells)",
+      "TangentOnly streaming forward-mode JVP with exact orthogonal block-Hadamard probes (0 backward activation cache, < 1.2e-14 exactness)"
+    ],
+    "hold_or_caution": [
+      "Do NOT fold gate_proj L^{-1} across SiLU into down_proj (algebraically obstructed; pre-quant rel_mse = 0.0325)",
+      "On spiky massive-sink gate_proj layers (L2_gate_proj, p > 36/37) under NVFP4_g16, prefer 1-sided D*+Id (skip U_64, 0 epilogue ops) unless group size is g64/INT4_g64 or FP8 E4M3 underflow is detected"
+    ]
+  },
+  "artifact_sha256": {
+    "PREREGISTRATION.md": "4ed5b11113057de17d149052838b60fd2fd56dc653fc8d551af18f5113a1c982",
+    "lean-toolchain": "582a63f8f9c5128067b688778c1051cf1464c3ca9d57b9325025c051c29b774a",
+    "lakefile.toml": "3fb7ea616c71846cab72ae15da677b43dc8b26618e46344a0cc6c9855141bc62",
+    "lake-manifest.json": "bba5bf67ce7cd51f8bf4450509066fff4c8f9815518eaf96e2ba2b0956e252d2",
+    "lean/SinkhornJvpExact.lean": "9074a36b390a4da7d8e4040dce09a48972356ffa6c2fe83590c733b0e21b7581",
+    "lean/VerifyAxioms.lean": "5c52b6d9314a7a196e120d63616982c35583bec76c4c92bd7a7cb71b55b328ce",
+    "src/exact_q_sinkhorn_jvp.py": "ae6c7a47e8091be7242e6d464507f4d58e4ac5b8ece453da03b35e0387c27252",
+    "src/sinkhorn_jvp_scale.py": "f23ceb73fa6d934814933e32bb557f1361ade165faa69bb0f9143ea067f44615",
+    "tests/test_sinkhorn_jvp_exact.py": "ddedf12593b60120b01e8bd47e037cd601999373c399e77869fff45f55cbcb88"
+  }
+}

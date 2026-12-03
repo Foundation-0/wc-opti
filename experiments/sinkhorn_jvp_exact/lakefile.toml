@@ -1,0 +1,10 @@
+name = "sinkhorn_jvp_exact"
+defaultTargets = ["SinkhornJvpExact", "VerifyAxioms"]
+
+[[lean_lib]]
+name = "SinkhornJvpExact"
+srcDir = "lean"
+
+[[lean_lib]]
+name = "VerifyAxioms"
+srcDir = "lean"

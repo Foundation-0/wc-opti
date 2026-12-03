@@ -6,13 +6,28 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from wc_opti.arrow_tok_pack import (
+    ArrowTokStats,
+    pinned_worker_env,
+    reference_three_pass_tokenize_pack,
+    tokenize_and_pack_arrow,
+)
 from wc_opti.frozen_bank_cache import BankCacheKey, CacheStats, FrozenBankCache
+from wc_opti.frozen_bank_v2 import TwoTierFrozenBankCache, TwoTierStats
 from wc_opti.glu_combine import (
     deinterleave_concat_gate_up,
     geglu_tanh_packed,
     gptoss_glu_packed,
     softcapped_silu_eager,
     softcapped_silu_packed,
+)
+from wc_opti.grpo_tree_plan import (
+    GrpoTreePlan,
+    build_causal_tree_mask,
+    build_grpo_tree_plan,
+    build_single_group_tree_plan,
+    score_completion_logprobs_tree,
+    tree_causal_attention,
 )
 from wc_opti.nvml_harness import (
     ENERGY_VARIANCE_DISCLAIMER,
@@ -29,6 +44,12 @@ from wc_opti.silitok_pack import (
     pack_bfd_reference,
     validate_docs_contract,
 )
+from wc_opti.tiled_attnres import (
+    attnres_eager,
+    fused_msg_gate_combine,
+    msg_gate_combine_eager,
+    tiled_attnres,
+)
 
 
 def _env_flag(name: str, default: bool = True) -> bool:
@@ -40,12 +61,14 @@ def _env_flag(name: str, default: bool = True) -> bool:
 
 @dataclass(frozen=True)
 class OptiFlags:
-    """Toggleable waterfall switches matching docs/BRAINSTORM_OPTI.md."""
+    """Toggleable waterfall switches matching docs/BRAINSTORM_OPTI.md & SYNTHESIS_ROADMAP.md."""
 
     glu_softcap: bool = True
     gptoss_1gemm: bool = True
     frozen_cache: bool = True
     arrow_tok: bool = True
+    tiled_attnres: bool = True
+    grpo_tree_plan: bool = True
 
     @classmethod
     def from_env(cls) -> OptiFlags:
@@ -54,28 +77,46 @@ class OptiFlags:
             gptoss_1gemm=_env_flag("HALO_OPT_GPTOSS_1GEMM", True),
             frozen_cache=_env_flag("HALO_OPT_FROZEN_CACHE", True),
             arrow_tok=_env_flag("HALO_OPT_ARROW_TOK", True),
+            tiled_attnres=_env_flag("HALO_OPT_TILED_ATTNRES", True),
+            grpo_tree_plan=_env_flag("HALO_OPT_GRPO_TREE_PLAN", True),
         )
 
 
 __all__ = [
+    "ArrowTokStats",
     "BankCacheKey",
     "CacheStats",
     "ENERGY_VARIANCE_DISCLAIMER",
     "FrozenBankCache",
     "GEMMA4_CONTRACT",
     "GPTOSS_CONTRACT",
+    "GrpoTreePlan",
     "INKLING2_CONTRACT",
     "NvmlTelemetryHarness",
     "OptiFlags",
     "TokenizerContract",
+    "TwoTierFrozenBankCache",
+    "TwoTierStats",
+    "attnres_eager",
+    "build_causal_tree_mask",
+    "build_grpo_tree_plan",
+    "build_single_group_tree_plan",
     "deinterleave_concat_gate_up",
     "e2e_geomean_speedup",
+    "fused_msg_gate_combine",
     "geglu_tanh_packed",
     "gptoss_glu_packed",
     "halo_digest_rows",
+    "msg_gate_combine_eager",
     "pack_bfd_arrow",
     "pack_bfd_reference",
+    "pinned_worker_env",
+    "reference_three_pass_tokenize_pack",
+    "score_completion_logprobs_tree",
     "softcapped_silu_eager",
     "softcapped_silu_packed",
+    "tiled_attnres",
+    "tokenize_and_pack_arrow",
+    "tree_causal_attention",
     "validate_docs_contract",
 ]

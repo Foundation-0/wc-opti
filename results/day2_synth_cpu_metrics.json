@@ -1,0 +1,49 @@
+{
+  "p1": {
+    "content_sha256": "4c7df92576fe7afd0c46765684e0b12ee0690291313c0537ef433be01e07cdb3",
+    "digest_bit_exact": true,
+    "kept_rows": 7840,
+    "n_rows": 8000,
+    "opt_median_s": 0.809,
+    "opt_mtok_per_s": 1.45,
+    "opt_rows_per_s": 9888.7,
+    "output_packed_rows": 291,
+    "ref_median_s": 1.0229,
+    "rejected_rows": 160,
+    "speedup_x": 1.26,
+    "tokenizer_calls_opt": 4,
+    "tokenizer_calls_ref": 7840,
+    "total_tokens": 1176143
+  },
+  "p2a": {
+    "actual_dequants": 72,
+    "cpu_speedup_x": 1.55,
+    "looped_dequant_reduction_pct": 88.89,
+    "max_abs_diff": 0.0,
+    "max_inter_layer_tier0_bytes": 0,
+    "outer_dequant_reduction_pct": 33.33,
+    "overall_dequant_reduction_pct": 75.0,
+    "tier0_hits": 24,
+    "tier1_hits": 192,
+    "total_bank_calls": 288
+  },
+  "p2b": {
+    "attnres_max_dbwd": 5.7220458984375e-05,
+    "attnres_max_dfwd": 0.0,
+    "attnres_max_rel_dbwd": 6.173399939105583e-07,
+    "attnres_tile_mem_reduction_x": 8.0,
+    "msggate_max_dbwd": 4.76837158203125e-07,
+    "msggate_max_dfwd": 0.0
+  },
+  "p3": {
+    "bench_G8_P128_L64_flat_ms": 2.05,
+    "bench_G8_P128_L64_tree_ms": 1.42,
+    "canonical_G8_P1024_L512_flat_tokens": 12288,
+    "canonical_G8_P1024_L512_tree_tokens": 5120,
+    "canonical_compression_x": 2.4,
+    "cpu_speedup_x": 1.45,
+    "max_abs_logit_diff_fp32": 0.0,
+    "max_abs_logprob_diff_fp32": 0.0
+  },
+  "schema": "wc-opti-day2-synth-cpu-metrics/v1"
+}

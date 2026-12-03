@@ -1,0 +1,67 @@
+# Simulated Halo Competition submission manifest (CPU-16 data-processing / tokenization track).
+# Matches whitecircle/halo@competition (2e91de0e3aab1387d608845ecc3ec119c7924775) schema: 1 verbatim.
+# Applies uniformly across all 7 opt-* tracks (16 *-cpu16 reference rows).
+# flip final_review: true ONLY on the final judged commit pushed to <lead>/halo.
+
+schema: 1
+
+track: "opt-inkling"
+partner_tracks: []
+title: "Single-pass B=2048 inline-filtered Arrow tokenization + silitok contract validation + heap-BFD packing"
+description: "Collapses Halo's 3-pass unbatched text tokenization, rejected-row Arrow filter, dead attention_mask allocation, and Python-list BFD packer into a single B=2048 batched inline-filtered zero-copy PyArrow pipeline with bit-identical digest_rows() SHA-256 and strict PINNED_CPU_LIMIT<=1.05 worker pinning."
+base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
+
+run:
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-small-data-processing-cpu16"
+  config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
+  gpus: 1
+  hardware: "H200"
+  minutes: 4
+
+result:
+  metric: "input rows per second"
+  unit: "rows/s"
+  baseline: null
+  value: null
+  repeats: 3
+  seed: null
+  conditions: "16 pinned CPUs (HALO_DATASET_NUM_PROC=16, TOKENIZERS_PARALLELISM=false, RAYON_NUM_THREADS=1), 100,000 FineWeb-Edu rows, max_length=4096, bfd packing. Local CPU parity/microbenchmarks verified in wc-opti; official 100k compare.py run --repeats 3 pending port onto <lead>/halo-private."
+  points: []
+
+optimization:
+  category: "data-processing"
+  dataset: "HuggingFaceFW/fineweb-edu"
+  subset: "sample-10BT"
+  dataset_reason: ""
+  post: ""
+
+finetune:
+  checkpoint: ""
+  recipe: ""
+  command: ""
+  dataset: ""
+  dataset_code: ""
+  generated_with: []
+  eval_command: ""
+  eval_data: ""
+  post: ""
+
+partner:
+  used: ""
+  url: ""
+  video: ""
+
+final_review: false
+trajectories: []
+builds_on:
+  - "https://github.com/whitecircle/halo"
+writeup: ""
+artifacts:
+  - "results/day1_baseline_metrics.json"
+  - "results/DAY1_CPU_PACK_AND_PARITY.md"
+agents: []
+notes: "Simulated submission template for *-cpu16 tracks (same module covers all 7 opt-* model families: gemma, inkling, gpt-oss, mistral, nemotron, hf, meta). Keep result.seed null per Halo preparation-row schema rules; populate baseline and value directly from compare.py report output."
+limitations: "Local 20k-doc CPU microbenchmarks verified bit-exact digest_rows() SHA-256 parity; full 100,000-row pinned-16-CPU compare.py run --repeats 3 on the official Halo container is required before flipping final_review: true."
+extra:
+  model: "thinkingmachines/Inkling-2-Small"
+  reference_row: "inkling2-small-data-processing-cpu16"

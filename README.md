@@ -38,14 +38,16 @@ HALO ranks each `opt-*` submission **per GPU tier** (`H100`, `H200`, `B200`, `B3
 
 | Path | Purpose |
 |---|---|
-| [`docs/SYNTHESIS_ROADMAP.md`](docs/SYNTHESIS_ROADMAP.md) | Day-2 `HALO ⊗ SiliStack` synthesis roadmap (`P1/P2/P3`), live H200 baseline (`3,062.9 tok/s`, `-17.0 GiB`), `NO_FORCED_BRIDGE` walls, and `<lead>/halo-private` 1:1 port checklist |
+| [`experiments/`](experiments/INDEX.md) | Self-verifying `weft-loom` experiment ledger (`3x -I -B` verified): `Round 01 (+11.53% / -17.01 GiB) -> Round 02 (+30.04% / -25.00 GiB) -> Round 03 (Preregistered: NVFP4 + 14/16 cpu16)` |
+| [`docs/SYNTHESIS_ROADMAP.md`](docs/SYNTHESIS_ROADMAP.md) | Day-2 `HALO ⊗ SiliStack` synthesis roadmap (`P1/P2/P3`), live H200 waterfall, `NO_FORCED_BRIDGE` walls, and `<lead>/halo-private` 1:1 port checklist |
+| [`docs/CONVERGENCE_PR6_HADAMARD_GS.md`](docs/CONVERGENCE_PR6_HADAMARD_GS.md) | Unnormalized integer $H_4$/$H_{16}$ dyadic (`2^{-1}`, `2^{-2}`, `0.0` BF16 error) & fraction-free Gram-Schmidt conditioning convergence map |
 | [`simulated_submission/`](simulated_submission/) | Exact `whitecircle/halo@competition` `schema: 1` simulated submission manifests (`submission_opt_gpu.yaml`, `submission_opt_cpu16.yaml`, `SUBMISSION_TEMPLATE.md`) gated by [`scripts/check_submission_readiness.py`](scripts/check_submission_readiness.py) |
 | [`docs/BASELINE_AUDIT.md`](docs/BASELINE_AUDIT.md) | Pinned `whitecircle/halo@competition` (`2e91de0e3aab1387d608845ecc3ec119c7924775`, `v1.3.0`) audit, official `rows.yaml` `cpu16` baselines, and verified kernel/memory bottlenecks |
-| [`src/wc_opti/`](src/wc_opti/) | Toggleable `<150 LoC` Apache-2.0 optimization overlay: Day-1 (`glu_combine.py`, `fused_head.py`, `frozen_bank_cache.py`, `silitok_pack.py`, `pack_parity.py`, `nvml_harness.py`, `halo_overlay.py`) + Day-2 synthesis (`arrow_tok_pack.py` `P1`, `frozen_bank_v2.py` `P2a`, `tiled_attnres.py` `P2b`, `grpo_tree_plan.py` `P3`) |
-| [`infra/`](infra/) | Cloud GPU waterfall launchers: [`modal_opti_bench.py`](infra/modal_opti_bench.py) (`H100`/`H200`/`B200`/`B300`, persistent `/vol` cache, frugal `timeout=600` guard) & [`nebius_run.sh`](infra/nebius_run.sh) |
-| [`lean/`](lean/) | Pure-`Init` Lean `4.36.0` equivalence certificates ([`OptiEquiv.lean`](lean/OptiEquiv.lean), [`VerifyAxioms.lean`](lean/VerifyAxioms.lean); `14/14` thms `<= [propext, Quot.sound]`, `0` Mathlib, `0` `Classical.choice`) |
-| [`results/`](results/) | Verified Day-1 CPU packing, parity & cache numbers ([`DAY1_CPU_PACK_AND_PARITY.md`](results/DAY1_CPU_PACK_AND_PARITY.md), [`day1_baseline_metrics.json`](results/day1_baseline_metrics.json)) + live H200 waterfall ([`DAY1_MODAL_GPU_BENCH.md`](results/DAY1_MODAL_GPU_BENCH.md), [`day1_modal_gpu_metrics.json`](results/day1_modal_gpu_metrics.json)) |
-| [`tests/`](tests/) | Deterministic `3x -I -B` unit, numerical parity, R5 negative-control, LoC budget (`<150 LoC`), and readiness suites ([`test_opti_v1.py`](tests/test_opti_v1.py), [`test_opti_synth_v2.py`](tests/test_opti_synth_v2.py)) |
+| [`src/wc_opti/`](src/wc_opti/) | Toggleable `<150 LoC` Apache-2.0 optimization overlay: Day-1 (`glu_combine.py`, `fused_head.py`, `frozen_bank_cache.py`, `silitok_pack.py`, `pack_parity.py`, `nvml_harness.py`, `halo_overlay.py`) + Day-2/3 convergence (`arrow_tok_pack.py` `P1`, `frozen_bank_v2.py` `P2a`, `frozen_bank_k128.py` `K=1152` cure, `quant_row0_audit.py` row-0 audit, `tiled_attnres.py` + `attnres_triton.py` `P2b`, `day2_hooks.py`, `grpo_tree_plan.py` `P3`) |
+| [`infra/`](infra/) | Cloud GPU waterfall launchers: [`modal_opti_bench.py`](infra/modal_opti_bench.py), [`modal_day2_bench.py`](infra/modal_day2_bench.py), [`modal_day2_suite.py`](infra/modal_day2_suite.py), [`modal_kernel_suite.py`](infra/modal_kernel_suite.py), & [`nebius_run.sh`](infra/nebius_run.sh) |
+| [`lean/`](lean/) | Pure-`Init` Lean `4.36.0` equivalence certificates ([`OptiEquiv.lean`](lean/OptiEquiv.lean), [`VerifyAxioms.lean`](lean/VerifyAxioms.lean); **`33/33` theorems** `<= [propext, Quot.sound]`, `18` strictly `0`-axiom incl. unnormalized $H_4$/$H_{16}$ & quotient/pack invariants, `0` Mathlib, `0` `Classical.choice`, `0` `sorryAx`) |
+| [`results/`](results/) | Verified Day-1/2 CPU & live H200 waterfall metrics ([`DAY1_CPU_PACK_AND_PARITY.md`](results/DAY1_CPU_PACK_AND_PARITY.md), [`DAY1_MODAL_GPU_BENCH.md`](results/DAY1_MODAL_GPU_BENCH.md), [`day1_modal_gpu_metrics.json`](results/day1_modal_gpu_metrics.json), [`day2_synth_cpu_metrics.json`](results/day2_synth_cpu_metrics.json)) |
+| [`tests/`](tests/) | Deterministic `3x -I -B` unit, numerical parity, R5 negative-control, LoC budget (`<150 LoC`), and readiness suites ([`test_opti_v1.py`](tests/test_opti_v1.py), [`test_opti_synth_v2.py`](tests/test_opti_synth_v2.py), [`test_opti_converge_v3.py`](tests/test_opti_converge_v3.py)) |
 | [`docs/BRAINSTORM_OPTI.md`](docs/BRAINSTORM_OPTI.md) | Concrete optimization directions (`GluCombine.softcapped_silu`, `halo#267` 1-GEMM `[gate\|up]`, `FrozenBank` cache, `silitok`-inspired `*-cpu16` tokenization/packing, `opt-gemma`, `opt-inkling`, `torch.compile`, and the verification "Whoa Factor") |
 | [`docs/PRIOR_WORK_AND_REFERENCES.md`](docs/PRIOR_WORK_AND_REFERENCES.md) | Verified public links to `whitecircle/halo` (`v1.3.0`), Moissanite Labs SiliStack (`silitok`, `siliquant`, `weft`, `silikernels`, `holosphere`, `transverse-interp`), `Foundation-0` Lean repos (`ground0`, `continuum`, `math0`, `aletheia`), and public `ahrazzle` Hugging Face artifacts |
 | [`docs/HARNESS_AND_BENCHMARK_PROTOCOL.md`](docs/HARNESS_AND_BENCHMARK_PROTOCOL.md) | Official `<30m` rerun compliance, `compare.py` parity gates, `<=50`-branch GitHub App hygiene, NVML energy protocol, and Pure-`Init` Lean × Collaborator Lean interface |
@@ -53,14 +55,18 @@ HALO ranks each `opt-*` submission **per GPU tier** (`H100`, `H200`, `B200`, `B3
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Peer-to-peer GitHub workflow, branch naming, zero-leak checklist, and PR expectations |
 | [`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/) | Templates for [`opt_proposal.md`](.github/ISSUE_TEMPLATE/opt_proposal.md) and [`ablation_report.md`](.github/ISSUE_TEMPLATE/ablation_report.md) |
 
-### Day-1 Local Verification Quickstart (CPU-Only + Lean 4.36.0)
+### Local Verification Quickstart (CPU-Only + Lean 4.36.0)
 
 ```bash
-# Deterministic 3-mode test suite (runs on bare stdlib Python 3.12+ or with NumPy/PyArrow/PyTorch-CPU)
+# Deterministic 3-mode test suites & experiment verifiers (0 GPU)
 CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 -I -B tests/test_opti_v1.py
+CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 -I -B tests/test_opti_synth_v2.py
+CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 -I -B tests/test_opti_converge_v3.py
+CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 -I -B experiments/round_01_day1_baseline/verify.py
+CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 -I -B experiments/round_02_modal_h200_day2_waterfall/verify.py
 
-# Pure-Init Lean 4.36.0 equivalence build & axiom audit (zero Mathlib)
-(cd lean && lake build && lake env lean VerifyAxioms.lean)
+# Pure-Init Lean 4.36.0 equivalence build, axiom audit & fresh kernel check (zero Mathlib)
+(cd lean && lake build && lake env lean VerifyAxioms.lean && lake env leanchecker --fresh OptiEquiv)
 
 # Cloud GPU waterfall dry-run (prints validated Modal / HALO v1.3.0 plan, zero GPU burn)
 PYTHONDONTWRITEBYTECODE=1 python3 -I -B infra/modal_opti_bench.py --dry-run --gpu H200

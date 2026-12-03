@@ -13,6 +13,13 @@ from wc_opti.arrow_tok_pack import (
     tokenize_and_pack_arrow,
 )
 from wc_opti.frozen_bank_cache import BankCacheKey, CacheStats, FrozenBankCache
+from wc_opti.frozen_bank_k128 import (
+    dequantize_bank_k128,
+    dequantize_bank_tiled_cpu,
+    maybe_patch_dequant_k128,
+    select_dequant_block_k,
+    supports_fused_dequant_k128,
+)
 from wc_opti.frozen_bank_v2 import TwoTierFrozenBankCache, TwoTierStats
 from wc_opti.glu_combine import (
     deinterleave_concat_gate_up,
@@ -34,6 +41,7 @@ from wc_opti.nvml_harness import (
     NvmlTelemetryHarness,
     e2e_geomean_speedup,
 )
+from wc_opti.quant_row0_audit import Row0AuditResult, audit_nvfp4_bank_row0, audit_quant_linear_row0
 from wc_opti.silitok_pack import (
     GEMMA4_CONTRACT,
     GPTOSS_CONTRACT,
@@ -94,27 +102,35 @@ __all__ = [
     "INKLING2_CONTRACT",
     "NvmlTelemetryHarness",
     "OptiFlags",
+    "Row0AuditResult",
     "TokenizerContract",
     "TwoTierFrozenBankCache",
     "TwoTierStats",
     "attnres_eager",
+    "audit_nvfp4_bank_row0",
+    "audit_quant_linear_row0",
     "build_causal_tree_mask",
     "build_grpo_tree_plan",
     "build_single_group_tree_plan",
     "deinterleave_concat_gate_up",
+    "dequantize_bank_k128",
+    "dequantize_bank_tiled_cpu",
     "e2e_geomean_speedup",
     "fused_msg_gate_combine",
     "geglu_tanh_packed",
     "gptoss_glu_packed",
     "halo_digest_rows",
+    "maybe_patch_dequant_k128",
     "msg_gate_combine_eager",
     "pack_bfd_arrow",
     "pack_bfd_reference",
     "pinned_worker_env",
     "reference_three_pass_tokenize_pack",
     "score_completion_logprobs_tree",
+    "select_dequant_block_k",
     "softcapped_silu_eager",
     "softcapped_silu_packed",
+    "supports_fused_dequant_k128",
     "tiled_attnres",
     "tokenize_and_pack_arrow",
     "tree_causal_attention",

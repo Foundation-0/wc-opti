@@ -6,6 +6,7 @@ import atexit, logging, os
 from typing import Any
 
 from wc_opti.frozen_bank_cache import BankCacheKey
+from wc_opti.frozen_bank_k128 import maybe_patch_dequant_k128
 from wc_opti.frozen_bank_v2 import TwoTierFrozenBankCache
 from wc_opti.tiled_attnres import fused_msg_gate_combine, tiled_attnres
 
@@ -82,6 +83,11 @@ def maybe_patch_frozen_bank_v2(mod: Any) -> bool:
 
     mod._FrozenBankGroupedMM = _TwoTierFrozenBankGroupedMM
     mod._wc_opti_cache_v2 = True
+    try:
+        import halo.kernels.lowp.dequant_triton as _dq_mod
+        maybe_patch_dequant_k128(_dq_mod, mod)
+    except ImportError:
+        pass
     DAY2_HOOK_STATS["frozen_v2"] += 1
     logger.info(f"[wc-opti] latched P2a TwoTierFrozenBankCache (tier1_mb={cache.tier1_budget_bytes >> 20}, tier0_slots={cache.tier0_slots})")
     atexit.register(lambda: print(f"[wc-opti] P2a stats: calls={cache.stats.total_calls} t1_hits={cache.stats.tier1_hits} t0_hits={cache.stats.tier0_hits} misses={cache.stats.misses} evict={cache.stats.tier1_evictions} t1_peak_mb={cache.stats.tier1_peak_bytes >> 20}", flush=True))

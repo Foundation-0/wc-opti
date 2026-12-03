@@ -101,7 +101,7 @@ if torch is not None:
             rows2d = gate_up.contiguous().view(-1, 2 * width)
             ctx.save_for_backward(rows2d)
             ctx.caps, ctx.shape = (gate_cap, up_cap), shape
-            if rows2d.is_cuda and triton is not None:
+            if rows2d.is_cuda and triton is not None and rows2d.shape[0] > 0:
                 n_rows, bm, rows = rows2d.shape[0], (1024 if width <= 1024 else 512), (4 if width <= 1024 else 8)
                 out = torch.empty((n_rows, width), device=rows2d.device, dtype=rows2d.dtype)
                 _softcapped_silu_fwd_kernel[(triton.cdiv(n_rows, rows), triton.cdiv(width, bm))](
@@ -114,7 +114,7 @@ if torch is not None:
             (rows2d,), (gate_cap, up_cap) = ctx.saved_tensors, ctx.caps
             n_rows, width = rows2d.shape[0], rows2d.shape[1] // 2
             dout2d = grad_out.contiguous().view(n_rows, width)
-            if rows2d.is_cuda and triton is not None:
+            if rows2d.is_cuda and triton is not None and n_rows > 0:
                 dgu, bm, rows = torch.empty_like(rows2d), (1024 if width <= 1024 else 512), (4 if width <= 1024 else 8)
                 _softcapped_silu_bwd_kernel[(triton.cdiv(n_rows, rows), triton.cdiv(width, bm))](
                     rows2d, dout2d, dgu, n_rows, width, rows2d.stride(0), gate_cap, up_cap, BLOCK_M=bm, ROWS=rows)

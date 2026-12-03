@@ -234,7 +234,7 @@ def frac_str(q: Fraction) -> str:
 
 
 def _open_nofollow_dir(dir_path: Path) -> int:
-    """Segment-by-segment O_DIRECTORY|O_NOFOLLOW ancestor walk from /."""
+    """Segment-by-segment lstat + O_DIRECTORY|O_NOFOLLOW + fstat ancestor walk from /."""
     abs_dir = dir_path if dir_path.is_absolute() else (Path.cwd() / dir_path)
     cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
@@ -243,18 +243,35 @@ def _open_nofollow_dir(dir_path: Path) -> int:
             if seg == ".":
                 continue
             try:
+                st_l = os.lstat(seg, dir_fd=cur_fd)
+            except OSError as exc:
+                raise VerifyError("IO_OPEN_FAILED", f"cannot lstat directory segment {seg}: {exc}") from exc
+            if stat.S_ISLNK(st_l.st_mode):
+                raise VerifyError("IO_SYMLINK_REJECTED", f"symlink ancestor rejected: {seg}")
+            if not stat.S_ISDIR(st_l.st_mode):
+                raise VerifyError("IO_OPEN_FAILED", f"non-directory ancestor segment {seg}")
+            try:
                 next_fd = os.open(
                     seg,
                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                     dir_fd=cur_fd,
                 )
             except OSError as exc:
-                is_sym = exc.errno == errno.ELOOP or (
-                    exc.errno == errno.ENOTDIR and stat.S_ISLNK(os.lstat(seg, dir_fd=cur_fd).st_mode)
-                )
-                if is_sym:
+                if exc.errno == errno.ELOOP:
                     raise VerifyError("IO_SYMLINK_REJECTED", f"symlink ancestor rejected: {seg}") from exc
                 raise VerifyError("IO_OPEN_FAILED", f"cannot open directory segment {seg}: {exc}") from exc
+            try:
+                st_f = os.fstat(next_fd)
+                if (
+                    stat.S_ISLNK(st_f.st_mode)
+                    or (not stat.S_ISDIR(st_f.st_mode))
+                    or st_f.st_dev != st_l.st_dev
+                    or st_f.st_ino != st_l.st_ino
+                ):
+                    raise VerifyError("IO_SYMLINK_REJECTED", f"symlink/inode mismatch on ancestor: {seg}")
+            except BaseException:
+                os.close(next_fd)
+                raise
             os.close(cur_fd)
             cur_fd = next_fd
         return cur_fd
@@ -264,10 +281,17 @@ def _open_nofollow_dir(dir_path: Path) -> int:
 
 
 def read_regular_bytes(path: Path) -> bytes:
-    """FIFO-safe, ancestor-and-leaf symlink-safe regular file read with pre/post fstat."""
+    """FIFO-safe, gVisor-safe ancestor-and-leaf symlink-safe regular file read with lstat/fstat parity."""
     dir_fd = _open_nofollow_dir(path.parent)
     fd = -1
     try:
+        try:
+            st_l = os.lstat(path.name, dir_fd=dir_fd)
+        except OSError as exc:
+            raise VerifyError("IO_OPEN_FAILED", f"cannot lstat {path.name}: {exc}") from exc
+        if stat.S_ISLNK(st_l.st_mode):
+            raise VerifyError("IO_SYMLINK_REJECTED", f"symlink rejected: {path.name}")
+        require(stat.S_ISREG(st_l.st_mode), "IO_NOT_REGULAR", f"{path.name} is not a regular file")
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
         try:
             fd = os.open(path.name, flags, dir_fd=dir_fd)
@@ -276,6 +300,8 @@ def read_regular_bytes(path: Path) -> bytes:
                 raise VerifyError("IO_SYMLINK_REJECTED", f"symlink rejected: {path.name}") from exc
             raise VerifyError("IO_OPEN_FAILED", f"cannot open {path.name}: {exc}") from exc
         st0 = os.fstat(fd)
+        if stat.S_ISLNK(st0.st_mode) or st0.st_dev != st_l.st_dev or st0.st_ino != st_l.st_ino:
+            raise VerifyError("IO_SYMLINK_REJECTED", f"symlink/inode mismatch on {path.name}")
         require(stat.S_ISREG(st0.st_mode), "IO_NOT_REGULAR", f"{path.name} is not a regular file")
         chunks: list[bytes] = []
         while True:

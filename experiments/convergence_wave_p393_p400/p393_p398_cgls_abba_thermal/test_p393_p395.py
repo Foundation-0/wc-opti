@@ -9,12 +9,14 @@ Zero bare asserts, zero floats, CPU-only, <1s execution for 100% `aletheia mutat
 from __future__ import annotations
 
 import contextlib
+import errno
 from fractions import Fraction
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -317,22 +319,117 @@ def test_io_and_manifest_guards() -> None:
         os.mkfifo(fifo)
         expect_code(lambda: v.read_regular_bytes(fifo), "IO_NOT_REGULAR", "fifo not regular")
 
-        # Leaf symlink & ancestor-directory symlink rejected via O_NOFOLLOW
+        # Leaf symlink & ancestor-directory symlink rejected BEFORE os.open (lstat pre-check)
         link = td / "sym.txt"
         link.symlink_to(f)
-        expect_code(lambda: v.read_regular_bytes(link), "IO_SYMLINK_REJECTED", "leaf symlink rejected")
         dir_link = td / "symdir"
         dir_link.symlink_to(sub)
         (sub / "inner.txt").write_text("ok\n", encoding="utf-8")
-        expect_code(lambda: v.read_regular_bytes(dir_link / "inner.txt"), "IO_SYMLINK_REJECTED", "ancestor symlink rejected")
+        orig_open = os.open
+        opened_segs: list[Any] = []
+
+        def spy_open(p: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            opened_segs.append(p)
+            if dir_fd is None:
+                return orig_open(p, flags, mode)
+            return orig_open(p, flags, mode, dir_fd=dir_fd)
+
+        try:
+            os.open = spy_open  # type: ignore[assignment]
+            expect_code(lambda: v.read_regular_bytes(link), "IO_SYMLINK_REJECTED", "leaf symlink rejected")
+            expect_code(lambda: v.read_regular_bytes(dir_link / "inner.txt"), "IO_SYMLINK_REJECTED", "ancestor symlink rejected")
+            expect_code(lambda: v.read_regular_bytes(f / "child.txt"), "IO_OPEN_FAILED", "non-dir ancestor")
+            expect_code(lambda: v.read_regular_bytes(td / "no_such_dir" / "x.txt"), "IO_OPEN_FAILED", "missing dir")
+            expect_code(lambda: v.read_regular_bytes(fifo), "IO_NOT_REGULAR", "fifo not regular pre-open")
+            expect_code(lambda: v.read_regular_bytes(sub), "IO_NOT_REGULAR", "dir not regular pre-open")
+        finally:
+            os.open = orig_open  # type: ignore[assignment]
+        for forbidden_open in ("sym.txt", "symdir", "good.txt", "no_such_dir", "pipe.fifo", "subdir"):
+            check(forbidden_open not in opened_segs, f"lstat must reject {forbidden_open} pre-open: {opened_segs}")
+
+        # Simulated gVisor VFS bypass (O_DIRECTORY|O_NOFOLLOW ignores O_NOFOLLOW) + TOCTOU fstat dev/ino parity
+        orig_lstat = os.lstat
+        orig_fstat = os.fstat
+        real_sub_st = orig_lstat(sub)
+        real_f_st = orig_lstat(f)
+
+        def gvisor_open(p: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            stripped = flags & ~getattr(os, "O_NOFOLLOW", 0)
+            if dir_fd is None:
+                return orig_open(p, stripped, mode)
+            return orig_open(p, stripped, mode, dir_fd=dir_fd)
+
+        class _StaleStat:
+            def __init__(self, base: Any, mode_override: int | None = None, ino_delta: int = 0, dev_delta: int = 0) -> None:
+                self.st_mode = base.st_mode if mode_override is None else mode_override
+                self.st_dev = base.st_dev + dev_delta
+                self.st_ino = base.st_ino + ino_delta
+
+        try:
+            os.open = gvisor_open  # type: ignore[assignment]
+            expect_code(lambda: v.read_regular_bytes(dir_link / "inner.txt"), "IO_SYMLINK_REJECTED", "gVisor ancestor symlink")
+            expect_code(lambda: v.read_regular_bytes(link), "IO_SYMLINK_REJECTED", "gVisor leaf symlink")
+
+            # Raced lstat returning stale S_ISDIR / S_ISREG stat still caught by fstat (st_dev, st_ino)
+            os.lstat = lambda p, dir_fd=None: _StaleStat(real_sub_st, ino_delta=777) if p == "symdir" else orig_lstat(p, dir_fd=dir_fd)  # type: ignore[assignment]
+            expect_code(lambda: v.read_regular_bytes(dir_link / "inner.txt"), "IO_SYMLINK_REJECTED", "gVisor raced dir ino")
+            os.lstat = lambda p, dir_fd=None: _StaleStat(real_sub_st, dev_delta=1) if p == "symdir" else orig_lstat(p, dir_fd=dir_fd)  # type: ignore[assignment]
+            expect_code(lambda: v.read_regular_bytes(dir_link / "inner.txt"), "IO_SYMLINK_REJECTED", "gVisor raced dir dev")
+            os.lstat = lambda p, dir_fd=None: _StaleStat(real_f_st, ino_delta=777) if p == "sym.txt" else orig_lstat(p, dir_fd=dir_fd)  # type: ignore[assignment]
+            expect_code(lambda: v.read_regular_bytes(link), "IO_SYMLINK_REJECTED", "gVisor raced leaf ino")
+            os.lstat = lambda p, dir_fd=None: _StaleStat(real_f_st, dev_delta=1) if p == "sym.txt" else orig_lstat(p, dir_fd=dir_fd)  # type: ignore[assignment]
+            expect_code(lambda: v.read_regular_bytes(link), "IO_SYMLINK_REJECTED", "gVisor raced leaf dev")
+        finally:
+            os.lstat = orig_lstat  # type: ignore[assignment]
+            os.open = orig_open  # type: ignore[assignment]
+
+        # Non-dir ancestor, ELOOP/EACCES during open, and fstat S_ISLNK/not-S_ISDIR/not-S_ISREG checks
+        expect_code(lambda: v.read_regular_bytes(f / "child.txt"), "IO_OPEN_FAILED", "non-dir ancestor")
+        try:
+            os.open = lambda p, fl, mode=0o777, dir_fd=None: (_ for _ in ()).throw(OSError(errno.ELOOP, "eloop")) if p == "subdir" else (orig_open(p, fl, mode) if dir_fd is None else orig_open(p, fl, mode, dir_fd=dir_fd))  # type: ignore[assignment]
+            expect_code(lambda: v.read_regular_bytes(sub / "inner.txt"), "IO_SYMLINK_REJECTED", "open dir ELOOP")
+            os.open = lambda p, fl, mode=0o777, dir_fd=None: (_ for _ in ()).throw(OSError(errno.EACCES, "eacces")) if p == "subdir" else (orig_open(p, fl, mode) if dir_fd is None else orig_open(p, fl, mode, dir_fd=dir_fd))  # type: ignore[assignment]
+            expect_code(lambda: v.read_regular_bytes(sub / "inner.txt"), "IO_OPEN_FAILED", "open dir EACCES")
+            os.open = lambda p, fl, mode=0o777, dir_fd=None: (_ for _ in ()).throw(OSError(errno.ELOOP, "eloop")) if p == "inner.txt" else (orig_open(p, fl, mode) if dir_fd is None else orig_open(p, fl, mode, dir_fd=dir_fd))  # type: ignore[assignment]
+            expect_code(lambda: v.read_regular_bytes(sub / "inner.txt"), "IO_SYMLINK_REJECTED", "open leaf ELOOP")
+            os.open = lambda p, fl, mode=0o777, dir_fd=None: (_ for _ in ()).throw(OSError(errno.EACCES, "eacces")) if p == "inner.txt" else (orig_open(p, fl, mode) if dir_fd is None else orig_open(p, fl, mode, dir_fd=dir_fd))  # type: ignore[assignment]
+            expect_code(lambda: v.read_regular_bytes(sub / "inner.txt"), "IO_OPEN_FAILED", "open leaf EACCES")
+        finally:
+            os.open = orig_open  # type: ignore[assignment]
+
+        dir_depth = len((sub / "inner.txt").parent.parts) - 1
+        for bad_mode in (stat.S_IFLNK | 0o777, stat.S_IFREG | 0o644):
+            dc = [0]
+
+            def bad_dir_fstat(fd: int, bm: int = bad_mode) -> Any:
+                dc[0] += 1
+                st = orig_fstat(fd)
+                return _StaleStat(st, mode_override=bm) if dc[0] == dir_depth else st
+
+            try:
+                os.fstat = bad_dir_fstat  # type: ignore[assignment]
+                expect_code(lambda: v.read_regular_bytes(sub / "inner.txt"), "IO_SYMLINK_REJECTED", "bad dir fstat mode")
+            finally:
+                os.fstat = orig_fstat  # type: ignore[assignment]
+
+        orig_read = os.read
+        for bad_lmode, exp_lcode in ((stat.S_IFLNK | 0o777, "IO_SYMLINK_REJECTED"), (stat.S_IFIFO | 0o600, "IO_NOT_REGULAR")):
+            read_calls: list[int] = []
+            try:
+                os.fstat = lambda fd, bm=bad_lmode: _StaleStat(orig_fstat(fd), mode_override=bm) if stat.S_ISREG(orig_fstat(fd).st_mode) else orig_fstat(fd)  # type: ignore[assignment]
+                os.read = lambda fd, n: (read_calls.append(fd), orig_read(fd, n))[1]  # type: ignore[assignment]
+                expect_code(lambda: v.read_regular_bytes(f), exp_lcode, "bad leaf fstat mode")
+            finally:
+                os.read = orig_read  # type: ignore[assignment]
+                os.fstat = orig_fstat  # type: ignore[assignment]
+            check(len(read_calls) == 0, f"os.read must not run on bad leaf fstat: {read_calls}")
 
         # Missing file / directory open failure
         expect_code(lambda: v.read_regular_bytes(td / "missing.txt"), "IO_OPEN_FAILED", "missing file")
         expect_code(lambda: v.read_regular_bytes(td / "no_such_dir" / "x.txt"), "IO_OPEN_FAILED", "missing dir")
 
         # Post-read fstat identity drift rejected
-        orig_fstat = os.fstat
-        fstat_calls = [0]
+        reg_fstat_calls = [0]
 
         class _FakeStat:
             def __init__(self, base: Any, ino_delta: int) -> None:
@@ -341,9 +438,12 @@ def test_io_and_manifest_guards() -> None:
                 self.st_ino = base.st_ino + ino_delta
 
         def drifting_fstat(fd: int) -> Any:
-            fstat_calls[0] += 1
             st = orig_fstat(fd)
-            return _FakeStat(st, 1 if fstat_calls[0] >= 2 else 0)
+            if stat.S_ISREG(st.st_mode):
+                reg_fstat_calls[0] += 1
+                if reg_fstat_calls[0] >= 2:
+                    return _FakeStat(st, 1)
+            return st
 
         try:
             os.fstat = drifting_fstat  # type: ignore[assignment]

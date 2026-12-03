@@ -38,7 +38,7 @@ HALO ranks each `opt-*` submission **per GPU tier** (`H100`, `H200`, `B200`, `B3
 
 | Path | Purpose |
 |---|---|
-| [`experiments/`](experiments/INDEX.md) | Self-verifying `weft-loom` experiment ledger (`3x -I -B` verified): `Round 01 (+11.53% / -17.01 GiB) -> Round 02 (+30.04% / -25.00 GiB) -> Round 03 (2.4836x NVFP4 / 1.2637x BF16, -32.07 to -79.70 GiB, 16/16 cpu16 bit-exact)` |
+| [`experiments/`](experiments/INDEX.md) | Self-verifying `weft-loom` experiment ledger (`3x -I -B` verified): `Round 01 (+11.53% / -17.01 GiB) -> Round 02 (+30.04% / -25.00 GiB) -> Round 03 (2.4836x NVFP4 / 1.2637x BF16, -32.074 to -79.695 GiB, 16/16 cpu16 bit-exact direct sweep)` |
 | [`docs/SYNTHESIS_ROADMAP.md`](docs/SYNTHESIS_ROADMAP.md) | Day-2 `HALO ⊗ SiliStack` synthesis roadmap (`P1/P2/P3`), live H200 waterfall, `NO_FORCED_BRIDGE` walls, and `<lead>/halo-private` 1:1 port checklist |
 | [`docs/CONVERGENCE_PR6_HADAMARD_GS.md`](docs/CONVERGENCE_PR6_HADAMARD_GS.md) | Unnormalized integer $H_4$/$H_{16}$ dyadic (`2^{-1}`, `2^{-2}`, `0.0` BF16 error) & fraction-free Gram-Schmidt conditioning convergence map |
 | [`simulated_submission/`](simulated_submission/) | Exact `whitecircle/halo@competition` `schema: 1` simulated submission manifests (`submission_opt_gpu.yaml`, `submission_opt_cpu16.yaml`, `SUBMISSION_TEMPLATE.md`) gated by [`scripts/check_submission_readiness.py`](scripts/check_submission_readiness.py) |

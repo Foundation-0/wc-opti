@@ -103,7 +103,7 @@ if modal is not None:
             print(
                 f"Wrote {out_json} (wall_s={rep.get('container_wall_s')}, est_usd={rep.get('estimated_cost_usd')}, "
                 f"direct_exact={rep.get('direct_p1_all16', {}).get('summary', {}).get('all_pinned_1t_bit_exact')}, "
-                f"live_rows={rep.get('live_halo_preparation_16t', {}).get('summary', {}).get('completed_rows')})"
+                f"geomean_1t={rep.get('direct_p1_all16', {}).get('summary', {}).get('geomean_pinned_1t_all16_x')})"
             )
         else:
             print(payload)

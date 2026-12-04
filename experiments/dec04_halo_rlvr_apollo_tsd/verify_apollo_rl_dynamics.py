@@ -30,6 +30,7 @@ Guardrails: CPU-only, 0 bare asserts, 0 secrets, 0 host paths, 3x -I parity clea
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import itertools
 import json
@@ -613,8 +614,9 @@ def part2b_detreduce_bitdrift_and_srht_bridge() -> dict[str, Any]:
 
     1. Simulates a token-level autoregressive policy pi (trainer) vs drifted sampler q (vLLM)
        where per-token log-prob discrepancy delta_ell ~ N(mu_tok, sigma_tok^2),
-       with sigma_tok = 0.01 (matching Tinkling C8 0.0099 & Apollo Fig G6!) and small
-       systematic shift correlated with trait length/tokens across L in {16, 128, 512, 1024}.
+       with sigma_tok = 0.015 across L in {16, 128, 512, 1024} and sigma_tok = 0.045 at
+       L = 2048 (matching Tinkling C8 / Apollo Fig G6 long-horizon drift) plus a small
+       systematic shift correlated with trait length/tokens.
     2. Computes TSD readout gradient error, ESS/G, cap-hit fraction, and spurious selection
        bias under:
          - No-IS (Apollo Runs 2 & 3)
@@ -628,7 +630,6 @@ def part2b_detreduce_bitdrift_and_srht_bridge() -> dict[str, Any]:
     g_ro = 128
     n_trials = 200
     d_param = 8
-    sigma_tok = 0.015  # realistic BF16/FP32 split-K / RoPE per-token logit drift
 
     # True parameter gradient direction u_true for a binary trait with p_pi = 0.30
     u_true = np.array([1.0, -0.5, 0.3, 0.2, -0.4, 0.6, -0.2, 0.1], dtype=np.float64)
@@ -1155,15 +1156,19 @@ def part2d_diversity_scaling_and_neg_s_ode() -> dict[str, Any]:
     }
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Independent CPU & exact-Q verification suite for Apollo RL Dynamics / HALO TSD."
+    )
+    parser.add_argument(
+        "--include-env",
+        action="store_true",
+        help="Include runtime environment metadata (e.g. python_optimize) in printed JSON.",
+    )
+    args = parser.parse_args(argv)
+
     report: dict[str, Any] = {
         "schema": "aletheia.p431_apollo_rl_dynamics_verify.v1",
-        "env": {
-            "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
-            "hf_hub_offline": os.environ.get("HF_HUB_OFFLINE", ""),
-            "python_optimize": sys.flags.optimize,
-            "isolated_mode": sys.flags.isolated,
-        },
         "part1_exact_Q": {
             "1A_sum_rule": part1a_exact_sum_rule(),
             "1B_finite_sample_enum": part1b_exact_finite_sample_enumeration(),
@@ -1177,11 +1182,17 @@ def main() -> int:
         },
         "overall_pass": True,
     }
-    # Hash the payload excluding runtime-flags metadata for exact 3x -I parity check
-    payload_for_hash = {k: v for k, v in report.items() if k != "env"}
-    canonical = json.dumps(payload_for_hash, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    # Hash the canonical payload (excluding optional runtime-flags metadata) for exact 3x -I parity
+    canonical = json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if args.include_env:
+        report["env"] = {
+            "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+            "hf_hub_offline": os.environ.get("HF_HUB_OFFLINE", ""),
+            "python_optimize": sys.flags.optimize,
+            "isolated_mode": sys.flags.isolated,
+        }
     report["canonical_payload_sha256"] = hashlib.sha256(canonical).hexdigest()
-    print(json.dumps(report, indent=2, sort_keys=True))
+    print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     return 0
 
 

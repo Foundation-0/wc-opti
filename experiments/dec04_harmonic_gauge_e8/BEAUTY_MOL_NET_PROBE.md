@@ -4,8 +4,8 @@
 - **Date:** 2026-12-04
 - **Compute & Governance:** `$0` CPU-only (`CUDA_VISIBLE_DEVICES=""`, `torch.cuda.is_available() == False`, `0` GPU touch `K-06`, `0` ledger edits). Both scripts audited under `python3 -I -B -W error` (`0` bare `assert`s, `0` warnings).
 - **Scripts & Verified JSON Artifacts:**
-  - `probe_mol_geom_oracle.py` (`sha256: a2f1f6e8566927a14a405e29013feb3d42d41f06b14a75a69c20e148c03cff2a`) → `mol_geom_oracle_results.json` (`sha256: d7a1996917590bf4b720516ca7f82281a7690db23f84beb82722677e6ff728e1`)
-  - `probe_aesthetic_net_shape.py` (`sha256: 6ebedd32b29185c9736830cdf71d3409d09ce26eacc68dfeb0439c0b2d5f9fe0`) → `aesthetic_net_shape_results.json` (`sha256: 594ab5831daca024723523bf22eb8c2ed1d005d23deb52fb341148783bc60136`)
+  - `probe_mol_geom_oracle.py` (`sha256: df85a9faf63ead5742c67d7cb1513ebe3fcd9ab52efd555b89c4004da618d6e7`) → `mol_geom_oracle_results.json` (`sha256: 746e34fdf929b24fdab54f89e95ca7acb23f6f36b51a61762f17e7eaf0a24f49`)
+  - `probe_aesthetic_net_shape.py` (`sha256: 607bde94056c0b4db7040b04aafd5a10d083925acabb9a3b2ad12abcea8db738`) → `aesthetic_net_shape_results.json` (`sha256: 594ab5831daca024723523bf22eb8c2ed1d005d23deb52fb341148783bc60136`)
 
 ---
 
@@ -27,7 +27,7 @@
 ## Objective 1 — `EXP-MOL-GEOM-ORACLE` (Exact Coordinate-Free Molecular Geometry & Kinetics)
 
 ### 1.1 Exact Methodology (Pure Python 3 Stdlib, Zero External APIs)
-Because RDKit is not installed in `$HOME/.venvs/aletheia-gpu`, `probe_mol_geom_oracle.py` implements an exact, self-contained SMILES-to-molecular-graph parser and topological invariant engine in pure Python 3 stdlib (verified byte-identical under system Python 3.14.8 and venv Python):
+Because RDKit is not installed in the local Python environment, `probe_mol_geom_oracle.py` implements an exact, self-contained SMILES-to-molecular-graph parser and topological invariant engine in pure Python 3 stdlib (verified byte-identical under system Python 3.14.8 and venv Python):
 1. **Exact Formula & Valence Verification:** Every parsed molecule's Hill formula (`C_a H_b N_c O_d S_e`) and explicit isomeric stereocenter count (`n_chiral`) is checked against chemical ground truth (`20/20` exact match).
 2. **Exact Minimum Cycle Basis (MCB) & Biconnected Block Topology:**
    - Exact MCB via Horton's shortest-path cycle generator + $\mathbb{F}_2$ Gaussian elimination (`len(MCB) == M - N + 1`).

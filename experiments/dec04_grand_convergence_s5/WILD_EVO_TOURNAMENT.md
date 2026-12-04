@@ -4,10 +4,9 @@
 - **Date:** 2026-12-04
 - **Execution Mode:** Strict CPU-only (`CUDA_VISIBLE_DEVICES=""`, 0 GPU, `K-06` compliant), `python3 -W error -I -B`, **0 bare asserts**, **0 ledger edits**, deterministic **5 held-out test seeds (`0..4`)** after disjoint hyperparameter calibration (`seeds 100, 101` for Arena 1 PI-parity; `seed 99` for Arenas 2–3).
 - **Artifacts:**
-  - Benchmark script: `scratch/probe_wild_evo_tournament.py` (`sha256: bdcf12ddcee7ace2d0278eba0edddabded403fb74283bd2313657a828a4cc814`)
-  - Raw 5-seed results JSON: `scratch/wild_evo_tournament_results.json` (`sha256: 23d5ae560859b2e6739e35ebe4db3b2c88b625a18f05e9ea28f4aed52b8305f8`, total wall `179.15 s`)
-  - Turn-0 Interposition JSON: `scratch/INTERPOSE_WILD_EVO.json` (`sha256: 26d1ec6a7bfda2e21516f3f9b64dcbafe413d3831bebab458bbe666014076ffb`, `5/7` pillars, `8/8` RAG hits)
-  - Sibling PI-Parity Cross-Check: `scratch/probe_bio_locomotion_opt.py` & `scratch/bio_locomotion_opt_results.json` (**bit-exact 6-decimal parity verified** on `L1_Rosenbrock_Rot_K1e4` & `L2_Noisy_Saddle_Plateau`).
+  - Benchmark script: `probe_wild_evo_tournament.py` (`sha256: 627594fee1c1c89bd147e19262916c5d51db5243e07bcf006040e8b6bd8c178e`)
+  - Raw 5-seed results JSON: `wild_evo_tournament_results.json` (`sha256: 23d5ae560859b2e6739e35ebe4db3b2c88b625a18f05e9ea28f4aed52b8305f8`, total wall `179.15 s`)
+  - Sibling PI-Parity Cross-Check (`probe_wild_evo_tournament.py --verify-bio-parity`): programmatically verifies **exact `0.00e+00` 5-seed parity** against `bio_locomotion_opt_results.json` on the identical baseline configs (`L1 Nesterov = 0.038736`, `L2 Nesterov = 0.015168`, `L2 AdamW wd=0.0 = 0.039593`). *(Honest provenance note: the `PI_Snake_SubRiem`, `PI_Purcell_Gauge`, and `PI_SharkFalconCheetah` Arena-1 rows in `wild_evo_tournament_results.json` were captured against pre-steelman `probe_bio_locomotion_opt.py` prior to `bio_locomotion`'s `1/sqrt(d)` LR-scale revision; `OpC` wins `L1` in both versions [`0.000013` vs `0.000037`].)*
 
 ---
 
@@ -85,28 +84,28 @@ Running `portal_ingest_interpose.py` on the stripped mathematical primitives (`s
 
 ### Arena 1 — Curved Ravine & Non-Convex Strict Saddles (PI's Home Turf + Exact PI Parity)
 
-Directly imports `make_l1_rosenbrock_rot`, `make_l2_noisy_saddle_plateau`, `run_op_a_snake_subriem`, `run_op_b_purcell_gauge`, `run_op_c_strouhal_spiral_cheetah`, `run_adamw`, and `run_nesterov` from `scratch/probe_bio_locomotion_opt.py`. Disjoint calibration on `seeds 100, 101`; locked evaluation on `seeds 0..4`. Every HVP call in `W3` is strictly billed 1-for-1 to `GradOracle`.
+Directly imports `make_l1_rosenbrock_rot`, `make_l2_noisy_saddle_plateau`, `run_op_a_snake_subriem`, `run_op_b_purcell_gauge`, `run_op_c_strouhal_spiral_cheetah`, `run_adamw`, and `run_nesterov` from `probe_bio_locomotion_opt.py`, and provides `--verify-bio-parity` to assert `<= 1e-12` 5-seed baseline parity against `bio_locomotion_opt_results.json`. Disjoint calibration on `seeds 100, 101`; locked evaluation on `seeds 0..4`. Every HVP call in `W3` is strictly billed 1-for-1 to `GradOracle`.
 
 #### Arena 1A: Exact PI `L1_Rosenbrock_Rot_K1e4` ($d=16, \kappa=10,008$, `2000` grad evals)
 
 | Optimizer | Tuned LR | Mean Clean Loss ± Std | Median | Win vs AdamW | Win vs Nest | Win vs PI Snake | Win vs PI Shark | Notes |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| **PI `OpC_SharkFalconCheetah`** | `0.003` | **`0.000013 ± 0.000006`** | `0.000013` | **5.0/5** | **5.0/5** | **5.0/5** | 2.5/5 | **WINNER** (exact parity w/ `bio_locomotion_opt_results.json`) |
-| **PI `OpA_Snake_SubRiem`** | `0.010` | `0.007500 ± 0.006446` | `0.006861` | 4.0/5 | **5.0/5** | 2.5/5 | 0.0/5 | Exact parity (`0.007500`) |
-| `Nesterov` | `0.001` | `0.038736 ± 0.001703` | `0.039351` | 2.0/5 | 2.5/5 | 0.0/5 | 0.0/5 | Exact parity (`0.038736`) |
+| **PI `OpC_SharkFalconCheetah`** | `0.003` | **`0.000013 ± 0.000006`** | `0.000013` | **5.0/5** | **5.0/5** | **5.0/5** | 2.5/5 | **WINNER** *(pre-steelman `OpC` snapshot; post-steelman `bio_locomotion`: `0.000037`)* |
+| **PI `OpA_Snake_SubRiem`** | `0.010` | `0.007500 ± 0.006446` | `0.006861` | 4.0/5 | **5.0/5** | 2.5/5 | 0.0/5 | Pre-steelman snapshot (`post-steelman: 0.000437`) |
+| `Nesterov` | `0.001` | `0.038736 ± 0.001703` | `0.039351` | 2.0/5 | 2.5/5 | 0.0/5 | 0.0/5 | **Bit-exact `0.00e+00` 5-seed parity w/ `bio_locomotion_opt_results.json`** |
 | `W3_Mantis_Lanczos_k5` | `0.001` | `0.088891 ± 0.006045` | `0.090327` | 2.0/5 | 0.0/5 | 0.0/5 | 0.0/5 | `1.2` latches (wasted HVP overhead on positive valley) |
 | `AdamW` (`wd=0.0`)* | `0.100` | `0.107871 ± 0.155349` | `0.007529` | 2.5/5 | 3.0/5 | 1.0/5 | 0.0/5 | *With `wd=1e-3` (`bio_locomotion`): `0.006473 ± 0.003166` (still **498×** behind PI `OpC`!) |
 | `W3_Mantis_Lanczos_k16` | `0.001` | `0.276125 ± 0.126137` | `0.215928` | 1.0/5 | 0.0/5 | 0.0/5 | 0.0/5 | `12.8` latches (hurts positive-curvature valley) |
-| PI `OpB_Purcell_Gauge` | `0.100` | `0.297653 ± 0.028918` | `0.287003` | 1.0/5 | 0.0/5 | 0.0/5 | 0.0/5 | Exact parity (`0.297653`) |
+| PI `OpB_Purcell_Gauge` | `0.100` | `0.297653 ± 0.028918` | `0.287003` | 1.0/5 | 0.0/5 | 0.0/5 | 0.0/5 | Pre-steelman snapshot (`post-steelman: 0.032787`) |
 | `W1_Sidewinder` | `0.100` | `0.534261 ± 0.455085` | `0.357259` | 0.0/5 | 0.0/5 | 0.0/5 | 0.0/5 | Rotated-block variance penalty without yield stress |
 
 #### Arena 1B: Exact PI `L2_Noisy_Saddle_Plateau` ($d=16, |\lambda_{\text{wall}}/\lambda_-|=10^4, \sigma=0.15$, `2000` grad evals)
 
 | Optimizer | Tuned LR | Mean Clean Loss ± Std | Median | Win vs AdamW | Win vs Nest | Win vs PI Snake | Win vs PI Shark | Notes |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| **`Nesterov`** | `0.030` | **`0.015168 ± 0.005569`** | `0.014124` | **5.0/5** | 2.5/5 | **5.0/5** | **5.0/5** | **WINNER** (exact parity; stochastic noise = free escape) |
-| `AdamW` | `0.100` | `0.039593 ± 0.017534` | `0.040803` | 2.5/5 | 0.0/5 | 4.0/5 | **5.0/5** | Exact parity (`0.039593`) |
-| PI `OpA_Snake_SubRiem` | `0.010` | `0.082422 ± 0.027483` | `0.094863` | 1.0/5 | 0.0/5 | 2.5/5 | **5.0/5** | Exact parity (`0.082422`) |
+| **`Nesterov`** | `0.030` | **`0.015168 ± 0.005569`** | `0.014124` | **5.0/5** | 2.5/5 | **5.0/5** | **5.0/5** | **WINNER** (**bit-exact `0.00e+00` 5-seed parity**; stochastic noise = free escape) |
+| `AdamW` | `0.100` | `0.039593 ± 0.017534` | `0.040803` | 2.5/5 | 0.0/5 | 4.0/5 | **5.0/5** | **Bit-exact `0.00e+00` 5-seed parity** (`0.039593`) |
+| PI `OpA_Snake_SubRiem` | `0.010` | `0.082422 ± 0.027483` | `0.094863` | 1.0/5 | 0.0/5 | 2.5/5 | **5.0/5** | Pre-steelman snapshot (`post-steelman: 0.028016`) |
 | `W3_Mantis_Lanczos_k16` | `0.030` | `0.093576 ± 0.072778` | `0.087801` | 1.0/5 | 0.0/5 | 2.0/5 | **5.0/5** | `52.2` noise-corrupted latches (FD-HVP $O(\sigma/\epsilon)$ blow-up) |
 | PI `OpB_Purcell_Gauge` | `0.300` | `0.147572 ± 0.062736` | `0.147176` | 0.0/5 | 0.0/5 | 1.0/5 | 4.0/5 | Exact parity (`0.147572`) |
 | `W3_Mantis_Lanczos_k5` | `0.030` | `0.172635 ± 0.081710` | `0.139402` | 0.0/5 | 0.0/5 | 1.0/5 | 4.0/5 | `74.0` spurious latches |
@@ -241,14 +240,13 @@ Trained identically on `T_train = 128` (`220` AdamW steps, identical mini-batche
 ## 6. Reproducibility & Hygiene Receipt
 
 ```bash
-# 1. Turn-0 Domain-Stripped Interposition (0 GPU, stdlib-only)
-CUDA_VISIBLE_DEVICES="" python3 -I -B "$HOME/Projects/expedition/tools/portal_ingest_interpose.py" \
-  --title "Wild Evolutionary Geometry (Sidewinder Quadrature, Falling Cat L=0, Mantis Saddle, Murray Law, Cataglyphis Ring)" \
-  --text "<domain-stripped primitives>" --json > "$HOME/Projects/expedition/scratch/INTERPOSE_WILD_EVO.json"
+# 1. Verify bit-exact 5-seed baseline parity against bio_locomotion_opt_results.json (0 GPU, -W error -I -B)
+CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 -W error -I -B \
+  experiments/dec04_grand_convergence_s5/probe_wild_evo_tournament.py --verify-bio-parity
 
 # 2. Full 4-Arena 5-Seed CPU Tournament + W6 Bonus Probe (0 GPU, -W error -I -B, 0 bare asserts)
-CUDA_VISIBLE_DEVICES="" "$HOME/.venvs/aletheia-gpu/bin/python3" -W error -I -B \
-  "$HOME/Projects/expedition/scratch/probe_wild_evo_tournament.py"
+CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 -W error -I -B \
+  experiments/dec04_grand_convergence_s5/probe_wild_evo_tournament.py
 ```
 
 - **Zero GPU (`K-06`):** Enforced via `CUDA_VISIBLE_DEVICES=""` before NumPy/PyTorch import and runtime `_require`.

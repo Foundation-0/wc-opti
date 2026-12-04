@@ -6,7 +6,7 @@
 - **Upstream Parent:** `https://huggingface.co/Qwen/Qwen4-35B-A3B` (pinned parent revision `c06f0c19d9411aba77f8d5948f69ae825c7161cb`; live Hub `HEAD = 849378c8db0d4537b7c6731738147378729d8920`, `createdAt = 2026-12-03T02:45:46Z`, `3,739` likes, `Apache-2.0`)
 - **Companion Codec Repo:** `https://github.com/Tsotchke-Corporation/GeoRefine` (`default_branch = release/v1.1.1`, `HEAD = 30738e973d`, `pushed_at = 2026-12-04T17:36:18Z`, `Apache-2.0`)
 - **Compliance & Artifacts:** `WEIGHTS=0` (strictly metadata/JSON/README/source inspection; zero `.safetensors`/`.bctx`/`.raw`/`.gguf` downloads), `0` local GPU (`K-06`), `0` secrets printed, `0` ledger edits (`frontier_portals.md`, `EXPERIMENTATION_QUEUE.md`, `AUDIT_LOG.md` untouched for atomic archivist Pass `#114`), full Laws `1–5` & `Protocol-9/10/16/18/19/22/23`.
-  - Turn-0 Interposition JSON (`Protocol-19` / `Gate-28`): `$HOME/Projects/expedition/scratch/INTERPOSE_SELENITE_QWEN4.json` (`5/7` pillars hit, `8/8` RAG hits Law-5 audited)
+  - Turn-0 Interposition JSON (`Protocol-19` / `Gate-28`): archived pre-staging receipt `INTERPOSE_SELENITE_QWEN4.json` (`5/7` pillars hit, `8/8` RAG hits Law-5 audited)
 
 ---
 

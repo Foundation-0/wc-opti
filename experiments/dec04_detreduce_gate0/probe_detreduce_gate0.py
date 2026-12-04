@@ -34,7 +34,6 @@ import hashlib
 import json
 import math
 import os
-import struct
 import time
 from pathlib import Path
 from typing import Any
@@ -81,12 +80,18 @@ _FP8_E4M3_MAX: float = 448.0
 _E2M1_POS: np.ndarray = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float64)
 _E2M1_MAX: float = 6.0
 _INT64_MAX: int = (1 << 63) - 1
-_INT64_SAFE_CAP: int = 1 << 62  # Strictly < 2^63 / 2 for guaranteed tree non-overflow
+
+
+def _require_finite_array(arr: np.ndarray, ctx: str) -> None:
+    if not bool(np.all(np.isfinite(arr))):
+        raise ValueError(f"{ctx} requires all finite values (NaN/Inf rejected)")
 
 
 def quantize_fp8_e4m3_pos_rtn(x: np.ndarray) -> np.ndarray:
     """Exact vectorized RTN (ties-to-even index) quantization to OCP FP8 E4M3 >= 0."""
-    xc = np.clip(np.asarray(x, dtype=np.float64), 0.0, _FP8_E4M3_MAX)
+    arr = np.asarray(x, dtype=np.float64)
+    _require_finite_array(arr, "quantize_fp8_e4m3_pos_rtn")
+    xc = np.clip(arr, 0.0, _FP8_E4M3_MAX)
     idx_hi = np.searchsorted(_FP8_E4M3_POS, xc, side="left")
     idx_hi = np.minimum(idx_hi, len(_FP8_E4M3_POS) - 1)
     idx_lo = np.maximum(idx_hi - 1, 0)
@@ -103,6 +108,7 @@ def quantize_fp8_e4m3_pos_rtn(x: np.ndarray) -> np.ndarray:
 def quantize_e2m1_rtn(x: np.ndarray) -> np.ndarray:
     """Exact vectorized RTN (ties-to-even) quantization to Blackwell NVFP4 E2M1."""
     arr = np.asarray(x, dtype=np.float64)
+    _require_finite_array(arr, "quantize_e2m1_rtn")
     sgn = np.where(arr < 0.0, -1.0, 1.0)
     ax = np.minimum(np.abs(arr), _E2M1_MAX)
     idx_hi = np.searchsorted(_E2M1_POS, ax, side="left")
@@ -120,7 +126,10 @@ def quantize_e2m1_rtn(x: np.ndarray) -> np.ndarray:
 
 def ceil_pow2(val: float) -> float:
     """Exact smallest power of 2 >= max(val, 2^-100), strictly associative/order-invariant."""
-    v = max(float(val), 2.0 ** -100)
+    v_raw = float(val)
+    if not math.isfinite(v_raw):
+        raise ValueError(f"ceil_pow2 requires finite input, got {val!r}")
+    v = max(v_raw, 2.0 ** -100)
     m, e = math.frexp(v)
     # frexp returns v = m * 2^e with 0.5 <= m < 1.0
     if m == 0.5:
@@ -143,8 +152,12 @@ def quantize_nvfp4_blocks16(
     Every dequantized value is s_glob * s_block_e4m3 * q_e2m1.
     """
     arr = np.asarray(x, dtype=np.float64)
-    _require(arr.shape[-1] % 16 == 0, f"Last dim {arr.shape[-1]} must be multiple of 16")
-    s_glob = _round_fp32_scalar(global_scale) if use_fp32_global else float(global_scale)
+    _require_finite_array(arr, "quantize_nvfp4_blocks16")
+    g_raw = float(global_scale)
+    if not math.isfinite(g_raw):
+        raise ValueError(f"quantize_nvfp4_blocks16 requires finite global_scale, got {global_scale!r}")
+    _require(arr.ndim >= 1 and arr.shape[-1] > 0 and arr.shape[-1] % 16 == 0, f"Last dim {arr.shape[-1] if arr.ndim >= 1 else 0} must be positive multiple of 16")
+    s_glob = _round_fp32_scalar(g_raw) if use_fp32_global else g_raw
     s_glob = max(s_glob, 2.0 ** -100)
     orig_shape = arr.shape
     blocks = arr.reshape(-1, 16)
@@ -168,7 +181,9 @@ def mufu_ex2_fp32(x_fp64: np.ndarray, perturb_ulp: int = 2) -> np.ndarray:
     Crucial property: MUFU.EX2 is NOT correctly rounded to 0.5 ULP (so exact-Q proofs MUST widen
     their error envelope by +-2 ULP!), yet it IS a deterministic pure function of its FP32 input!
     """
-    xf = np.asarray(x_fp64, dtype=np.float32)
+    arr = np.asarray(x_fp64, dtype=np.float64)
+    _require_finite_array(arr, "mufu_ex2_fp32")
+    xf = arr.astype(np.float32)
     exact = np.exp2(xf.astype(np.float64)).astype(np.float32)
     if perturb_ulp == 0:
         return exact.astype(np.float64)
@@ -195,8 +210,14 @@ def sha256_fp32_bytes(arr: np.ndarray) -> str:
 
 def max_ulp_diff_fp32(a: np.ndarray, b: np.ndarray) -> int:
     """Exact IEEE-754 float32 ULP distance between two finite arrays."""
-    a32 = np.asarray(a, dtype=np.float32).reshape(-1)
-    b32 = np.asarray(b, dtype=np.float32).reshape(-1)
+    a64 = np.asarray(a, dtype=np.float64).reshape(-1)
+    b64 = np.asarray(b, dtype=np.float64).reshape(-1)
+    _require_finite_array(a64, "max_ulp_diff_fp32(a)")
+    _require_finite_array(b64, "max_ulp_diff_fp32(b)")
+    a32 = a64.astype(np.float32)
+    b32 = b64.astype(np.float32)
+    _require_finite_array(a32, "max_ulp_diff_fp32(a32)")
+    _require_finite_array(b32, "max_ulp_diff_fp32(b32)")
     _require(a32.shape == b32.shape, "ULP diff shape mismatch")
     ua = a32.view(np.int32).astype(np.int64)
     ub = b32.view(np.int32).astype(np.int64)
@@ -214,15 +235,29 @@ def safe_radix_shift(max_term_abs: float, n_terms: int) -> int:
     """Compute exact largest integer radix shift Q such that n_terms * max_term_abs * 2^Q <= 2^62.
 
     Strictly guarantees zero signed int64 overflow for ANY summation order or split tree!
+    Fails closed with ValueError on non-finite/invalid inputs and OverflowError if
+    required Q < -60 (where clamping at -60 would violate the 2^62 overflow bound).
     """
-    n_eff = max(int(n_terms), 1)
+    if isinstance(n_terms, bool) or not isinstance(n_terms, (int, np.integer)) or int(n_terms) <= 0:
+        raise ValueError(f"safe_radix_shift requires integer n_terms > 0, got {n_terms!r}")
+    m_raw = float(max_term_abs)
+    if not math.isfinite(m_raw):
+        raise ValueError(f"safe_radix_shift requires finite max_term_abs, got {max_term_abs!r}")
+    if m_raw < 0.0:
+        raise ValueError(f"safe_radix_shift requires max_term_abs >= 0, got {max_term_abs!r}")
+    n_eff = int(n_terms)
     bits_n = (n_eff - 1).bit_length() if n_eff > 1 else 0
-    if max_term_abs <= 0.0:
+    if m_raw == 0.0:
         return 30
-    _, e_max = math.frexp(max_term_abs)  # max_term_abs < 2^e_max
-    # n_eff <= 2^bits_n, max_term_abs <= 2^e_max => sum <= 2^(bits_n + e_max + Q) <= 2^62
+    _, e_max = math.frexp(m_raw)  # m_raw < 2^e_max
+    # n_eff <= 2^bits_n, m_raw <= 2^e_max => sum <= 2^(bits_n + e_max + Q) <= 2^62
     q_safe = 62 - bits_n - e_max
-    return int(max(-60, min(52, q_safe)))
+    if q_safe < -60:
+        raise OverflowError(
+            f"safe_radix_shift overflow: required Q={q_safe} < -60 "
+            f"(n_terms={n_eff}, max_term_abs={m_raw!r}, bits_n={bits_n}, e_max={e_max})"
+        )
+    return int(min(52, q_safe))
 
 
 def int64_tree_sum_checked(
@@ -235,14 +270,27 @@ def int64_tree_sum_checked(
 
     Returns (result_fp64, max_l1_ratio_to_2p63, overflow_detected).
     Verifies overflow via exact L1 bound in float64/Python-int (never silently wraps!).
+    Fails closed with ValueError on non-finite terms, N <= 0 reduction axis, or invalid n_splits.
     """
-    arr = np.moveaxis(np.asarray(terms, dtype=np.float64), axis, -1)
+    if isinstance(n_splits, bool) or not isinstance(n_splits, (int, np.integer)) or int(n_splits) <= 0:
+        raise ValueError(f"int64_tree_sum_checked requires integer n_splits > 0, got {n_splits!r}")
+    if isinstance(q_shift, bool) or not isinstance(q_shift, (int, np.integer)):
+        raise ValueError(f"int64_tree_sum_checked requires integer q_shift, got {q_shift!r}")
+    raw = np.asarray(terms, dtype=np.float64)
+    if raw.ndim == 0:
+        raise ValueError("int64_tree_sum_checked requires at least a 1D array")
+    arr = np.moveaxis(raw, axis, -1)
     lead_shape = arr.shape[:-1]
     n = arr.shape[-1]
-    scale = math.ldexp(1.0, q_shift)
-    inv_scale = math.ldexp(1.0, -q_shift)
+    if n <= 0:
+        raise ValueError(f"int64_tree_sum_checked requires non-empty reduction axis (N > 0), got N={n}")
+    _require_finite_array(arr, "int64_tree_sum_checked")
+    scale = math.ldexp(1.0, int(q_shift))
+    inv_scale = math.ldexp(1.0, -int(q_shift))
 
     scaled = np.rint(arr * scale)
+    if not bool(np.all(np.isfinite(scaled))):
+        raise OverflowError("int64_tree_sum_checked scaled terms overflowed float64")
     # Check exact worst-case L1 sum across all permutations/trees against 2^63 - 1
     l1_sums = np.sum(np.abs(scaled), axis=-1)
     max_abs_elem = float(np.max(np.abs(scaled))) if scaled.size > 0 else 0.0
@@ -990,14 +1038,14 @@ def main() -> None:
         },
     }
 
-    det_bytes = json.dumps(payload, sort_keys=True, indent=2).encode("utf-8")
+    det_bytes = json.dumps(payload, sort_keys=True, indent=2, allow_nan=False).encode("utf-8")
     det_sha = hashlib.sha256(det_bytes).hexdigest()
     elapsed = time.perf_counter() - t0
     payload["deterministic_sha256"] = det_sha
     payload["wall_sec"] = round(elapsed, 3)
 
     out_path = Path(__file__).resolve().parent / "detreduce_gate0_results.json"
-    out_path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
     print(f"=== DAY-1 $0 CPU GATE 0 VERDICT: {gate0_verdict} ({elapsed:.2f}s) | det_sha256={det_sha[:16]} ===")
     print("\n--- Test 1: R1 Batch-Amax Leak (B in {1, 2_8x, 8_8x, 8_64x}, 5 seeds) ---")

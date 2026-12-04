@@ -8,7 +8,7 @@
   - Replacing mismatched `vLLM`/trainer dynamic quantization (`cap=10` IS: `-56.5%` bias, `8.47%` ESS at `L=2048`; `No-IS` `-75.7%`) with **`DetReduce-Core` Fix A `0`-ULP parity** cuts TSD bias **`117x–157x`**, cuts RMSE **`6.83x–8.47x`**, and restores **`100%` ESS**.
 - **HALO Dec-13 RLVR Stability Cure:**
   - **`Plant 2-Count+Ca2+` + `AdamW-JerkBrake`** eliminates **`100%`** of Tsallis `J_q`-GARL spike bursts (`0.01536 -> 0.00000`, cures **`10/10 -> 0/10`** collapses).
-  - **`gVisor Oracle-Lock`** eliminates steady direct-selection reward hacking (**`0.1651 -> 0.0032`**, **`-99.3%`** vs Raw GARL).
+  - **`gVisor Oracle-Lock`** suppresses steady direct-selection reward hacking (**`A3 -> A4`: `0.1651 -> 0.0032`, `-98.06%`**; **`A1 -> A4` steady hack vs Raw GARL: `0.7396 -> 0.0032`, `-99.57%`**; **`A1 -> A4` hack+bloat vs Raw GARL: `0.7786 -> 0.0052`, `-99.33%`**).
   - Multi-trait Hodge curl detects **`91.20%` conformal curl (`z=+2,952 sigma`)** and **`67.46%` OOD symplectic curl (`z=+2,230 sigma`)**, with exact Fisher gauge invariance (`<3e-16`).
 
 ## Local CPU Verification (`3x -I`)
@@ -18,4 +18,4 @@ CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 -I -O -B experiments/d
 CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 -I -B -W error experiments/dec04_halo_rlvr_apollo_tsd/verify_apollo_rl_dynamics.py
 ```
 
-*(Repo-hygiene provenance: `verify_apollo_rl_dynamics.py` is 100% bit-for-bit identical to canonical upstream `74d5c0ec91c7f68e09bb859fe98e2277c7978cda07527a2c23567df538aefd18`. Markdown reports had internal policy tags sanitized for `scripts/check_submission_readiness.py` compliance; exact digests are pinned in `SHA256SUMS`.)*
+*(Repo-hygiene provenance: `verify_apollo_rl_dynamics.py` (`cc7f73157ddf59ab3f50d071f7a2b516df89710b04ee62a12054e158f2b96569`) gates optional `"env"` runtime metadata behind `--include-env` so default `3x -I` runs produce bit-identical raw stdout (`e403963046d278ac...`) while preserving identical `canonical_payload_sha256` (`a3bcd24dcee42ac6eb1fb9e7cbc8ac4bc5e1b2abc9fcd2cbe4e19c4680f4c450`), and syncs the `part2b` docstring to `sigma_tok=0.015/0.045, L=2048`. Exact digests are pinned in `SHA256SUMS`.)*

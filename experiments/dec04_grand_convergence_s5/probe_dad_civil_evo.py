@@ -522,7 +522,7 @@ def run_part0_invariants() -> dict[str, Any]:
             "G_mc": round(g_mc, 8),
             "rel_err_pct": round(100.0 * rel_err, 4),
             "gain_vs_Z_pct": round(100.0 * (g_ex - 1.0 / 12.0) / (1.0 / 12.0), 3),
-            "gain_vs_Z_dB": round(-10.0 * math.log10(g_ex / (1.0 / 12.0)), 4),
+            "gain_vs_Z_dB": (lambda v: 0.0 if v == 0.0 else v)(round(-10.0 * math.log10(g_ex / (1.0 / 12.0)), 4)),
         }
 
     # T4: Anthill Dual-Scale Spectral Floor + Law-5 Positive vs Homeostatic Stigmergy Check
@@ -1765,7 +1765,7 @@ def main() -> None:
         "arena_c5_fusion": c5,
     }
     out_path = Path(__file__).resolve().parent / "dad_civil_evo_results.json"
-    out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     print(f"[dad-civil-evo] Wrote verified results to {out_path} (total {payload['total_elapsed_sec']}s)", flush=True)
 
 

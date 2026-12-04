@@ -180,8 +180,14 @@ def make_hadamard(n: int) -> np.ndarray:
 
 
 def make_bent4_matrix(n: int) -> np.ndarray:
-    """Exact orthogonal bent_4 Walsh-Hadamard matrix (entries strictly +-1/sqrt(n))."""
-    require(n in (16, 32, 64), f"Unsupported bent_4 dim {n}")
+    """Exact orthogonal flat Walsh-Hadamard matrix (entries strictly +-1/sqrt(n)).
+
+    For n=16 (4 even variables), uses the canonical Maiorana-McFarland RM(1,4)
+    bent function on F_2^4. For n=32 (5 odd variables, where no Boolean bent
+    function exists) and n=64, lifts signs16 to form an orthogonal flat
+    Walsh-Hadamard matrix with |B_ij| = 1/sqrt(n).
+    """
+    require(n in (16, 32, 64), f"Unsupported flat WHT dim {n}")
     h = make_hadamard(n)
     # Canonical Maiorana-McFarland bent function on F_2^4: f(x) = (x0&x1) ^ (x2&x3)
     signs16 = np.array(
@@ -191,18 +197,19 @@ def make_bent4_matrix(n: int) -> np.ndarray:
     if n == 16:
         signs = signs16
     elif n == 32:
-        # Exact bent-signed Walsh-Hadamard in R^32 (orthogonal, flat |B_ij| = 1/sqrt(32))
+        # Orthogonal flat Walsh-Hadamard matrix in R^32 (lifted from signs16;
+        # NOT a 5-variable Boolean bent function, as none exists for odd m=5).
         signs = np.concatenate([signs16, -signs16])
     else:
         signs = np.concatenate([signs16, -signs16, signs16, -signs16])
     b = h * signs[None, :]
     err = float(np.max(np.abs(b.T @ b - np.eye(n))))
-    require(err < 1e-14, f"bent_4 orthogonality check failed: {err}")
+    require(err < 1e-14, f"flat WHT orthogonality check failed: {err}")
     return b
 
 
 BENT4_16 = make_bent4_matrix(16)
-BENT4_32 = make_bent4_matrix(32)
+FLAT_WHT_32 = make_bent4_matrix(32)
 
 
 def random_haar_orthogonal(n: int, rng: np.random.Generator) -> np.ndarray:
@@ -729,7 +736,7 @@ def build_arm_c_harmonic(
     """Construct Arm C (Harmonic Minimum-Strain Beauty Gauge) or ablations strictly in G_free.
 
     When `cal_x_a` (Task A pretraining calibration batch, zero Task B data) is provided,
-    the global residual-stream orthogonal rotation Q* = B_bent4_32 @ U_act^T equalizes
+    the global residual-stream orthogonal rotation Q* = FLAT_WHT_32 @ U_act^T equalizes
     Task-A residual activation channel covariance across all 32 dimensions; otherwise
     it uses purely data-free aggregate weight covariance U_res.
     """
@@ -827,7 +834,7 @@ def build_arm_c_harmonic(
 
     # Step 3: Exact orthogonal bent_4 + eigenbasis equidistribution
     if do_orth_bent4:
-        # 3a. Global residual-stream orthogonal rotation Q* = B_bent4_32 @ U^T
+        # 3a. Global residual-stream orthogonal rotation Q* = FLAT_WHT_32 @ U^T
         if cal_x_a is not None:
             _, cache_a = forward_pass(p, cal_x_a)
             cov_res = np.zeros((D_MODEL, D_MODEL), dtype=np.float64)
@@ -838,7 +845,7 @@ def build_arm_c_harmonic(
         else:
             cov_res = _compute_residual_covariance(p)
         _, u_res = np.linalg.eigh(cov_res)
-        q_star = BENT4_32 @ u_res.T
+        q_star = FLAT_WHT_32 @ u_res.T
         _apply_global_residual_orthogonal(p, q_star)
 
         # 3b. Per-head QK and VO bent_4 + eigenbasis equidistribution
@@ -1482,15 +1489,15 @@ def run_adaptation(
 
     if diverged:
         return {
-            "final_val_b": float("nan"),
+            "final_val_b": None,
             "best_val_b": float(min(val_losses)),
             "steps_to_50pct": float(steps + 1),
             "steps_to_35pct": float(steps + 1),
-            "c2_roughness": float("nan"),
-            "max_loss_spike": float("nan"),
+            "c2_roughness": None,
+            "max_loss_spike": None,
             "grad_cond_0": grad_cond_0,
-            "median_lipschitz": float("nan"),
-            "forgetting_a": float("nan"),
+            "median_lipschitz": None,
+            "forgetting_a": None,
             "diverged": 1.0,
         }
 
@@ -1699,6 +1706,21 @@ def run_experiment(seeds: list[int], adapt_steps: int = 120) -> dict[str, Any]:
     }
 
 
+def _sanitize_json_value(obj: Any) -> Any:
+    """Normalize -0.0 -> 0.0 and non-finite floats -> None for strict RFC-8259 JSON."""
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            return None
+        if obj == 0.0:
+            return 0.0
+        return obj
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
+
+
 def main() -> int:
     seeds = [0, 1, 2, 3, 4]
     out_json = Path(__file__).resolve().parent / "harmonic_gauge_probe_results.json"
@@ -1706,8 +1728,8 @@ def main() -> int:
         seeds = [0]
         out_json = Path(__file__).resolve().parent / "harmonic_gauge_probe_dryrun.json"
 
-    results = run_experiment(seeds=seeds, adapt_steps=120)
-    out_json.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    results = _sanitize_json_value(run_experiment(seeds=seeds, adapt_steps=120))
+    out_json.write_text(json.dumps(results, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(f"[ok] Saved results to {out_json} in {results['meta']['total_seconds']:.1f}s", flush=True)
     return 0
 

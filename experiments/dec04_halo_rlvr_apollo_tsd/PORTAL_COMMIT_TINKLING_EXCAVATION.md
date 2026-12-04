@@ -3,9 +3,9 @@
 - **Role:** Portal Excavator & Tooling Integrator (`portal-commit-tinkling`, Swarm `#6303`)
 - **Date (UTC):** `2026-12-04`
 - **Execution & Governance:** Strict CPU-only (`CUDA_VISIBLE_DEVICES=""`, `0` GPU touch `K-06`), `0` secret leaks, `0` ledger edits (`frontier_portals.md`, `EXPERIMENTATION_QUEUE.md`, `AUDIT_LOG.md`, `COMPUTE_CREDITS.md` untouched for atomic archivist Pass `#114`), full `Protocol-9/10/16/18/19/22/23` & Laws `1–5` compliance.
-- **Companion Receipts:**
-  - Tavily 51K Setup Receipt: `scratch/TAVILY_SETUP_RECEIPT.md` + zero-secret client `tools/tavily_client.py` (`sha256: 5482907dbbe557c4d7f8f2bd04e61910f32bd6c3ea2794b90f00d0e50220f018`)
-  - Turn-0 Interposition JSON (`Protocol-19` / `Gate-28`): `scratch/INTERPOSE_COMMIT_TINKLING.json` (`sha256: 042bf0a7f1347abbef7806fe2540b524d7c14154c3d36936d8d2a002dbb577db`, `4/7` pillars hit, `8/8` RAG hits Law-5 audited)
+- **Companion Receipts (Archived Pre-Staging):**
+  - Tavily 51K Setup Receipt: `TAVILY_SETUP_RECEIPT.md` + zero-secret client `tavily_client.py` (`sha256: 5482907dbbe557c4d7f8f2bd04e61910f32bd6c3ea2794b90f00d0e50220f018`)
+  - Turn-0 Interposition JSON (`Protocol-19` / `Gate-28`): `INTERPOSE_COMMIT_TINKLING.json` (`sha256: 042bf0a7f1347abbef7806fe2540b524d7c14154c3d36936d8d2a002dbb577db`, `4/7` pillars hit, `8/8` RAG hits Law-5 audited)
 
 ---
 
@@ -162,7 +162,7 @@ Let $P_\theta \triangleq p_\theta(y^* \mid x^*) = \sum_z p_\theta(z \mid x^*) p_
 
 ## 3. Turn-0 Domain-Stripped Interposition Audit (`Protocol-19` / `Gate-28` + `Protocol-16`)
 
-Executed `python3 -I -B tools/portal_ingest_interpose.py` on strictly domain-stripped mathematical primitives -> `scratch/INTERPOSE_COMMIT_TINKLING.json` (`sha256: 042bf0a7...`, **`4/7` pillars hit**, **`8/8` `EXACT_OPERATOR_VERIFIED` RAG archive hits**).
+Executed `python3 -I -B portal_ingest_interpose.py` on strictly domain-stripped mathematical primitives -> archived receipt `INTERPOSE_COMMIT_TINKLING.json` (`sha256: 042bf0a7...`, **`4/7` pillars hit**, **`8/8` `EXACT_OPERATOR_VERIFIED` RAG archive hits**).
 
 ### 3.1 Pillar Matrix Triage (`4/7` Hit + `3/7` Manual Audits)
 - **TRUE EXACT-OPERATOR PILLARS (`3/4` Hit + `1` Manual):**

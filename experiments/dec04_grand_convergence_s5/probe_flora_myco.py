@@ -2019,14 +2019,14 @@ def main() -> int:
     det_payload = json.loads(json.dumps(payload, sort_keys=True))
     for k in ("part0_invariants", "arena_f1", "arena_f2", "arena_f3"):
         det_payload[k].pop("wall_sec", None)
-    det_bytes = json.dumps(det_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    det_bytes = json.dumps(det_payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     det_sha = hashlib.sha256(det_bytes).hexdigest()
 
     payload["deterministic_sha256"] = det_sha
     payload["total_wall_sec"] = round(time.perf_counter() - t_all, 3)
 
     out_path = Path(__file__).resolve().parent / "flora_myco_results.json"
-    out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
 
     print(f"=== FLORA & MYCORRHIZAL CAVE EXPEDITION COMPLETE ({payload['total_wall_sec']}s) ===")
     print(f"deterministic_sha256: {det_sha}")

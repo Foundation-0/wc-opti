@@ -9,9 +9,9 @@
   4. `https://github.com/ApolloResearch/rl-dynamics` (**`MIT` License verified first**, `HEAD 52f5aaf2b2b4080501f7f15cc1ea65ecb3613dae`)
 - **Execution & Governance:** Strict **`$0.00` CPU-only** (`CUDA_VISIBLE_DEVICES=""`, `HF_HUB_OFFLINE=1`, `PYTHONDONTWRITEBYTECODE=1`, `WEIGHTS=0`), **zero secrets accessed or logged**, **zero ledger edits**, **zero bare `assert`s**, **`3× -I` bit-identical parity** (`-I -B`, `-I -O -B`, `-I -B -W error`), Laws `1–5` & `Protocol-9/10/16/18/19/22/23` compliant.
 - **Companion Verification Artifacts:**
-  - Independent verifier: `scratch/verify_apollo_rl_dynamics.py` (`sha256: 74d5c0ec91c7f68e09bb859fe98e2277c7978cda07527a2c23567df538aefd18`, `0` bare asserts, `3× -I` canonical payload `sha256: a3bcd24dcee42ac6eb1fb9e7cbc8ac4bc5e1b2abc9fcd2cbe4e19c4680f4c450`)
-  - Turn-0 Interposition JSON: `scratch/INTERPOSE_APOLLO_RL_DYN.json` (`sha256: 9c44a72e3c9243e805892550384053a7107d078d195957cde7b0c517bf0d8091`, `2/7` pillars, `8/8` RAG)
-  - Exact-Operator Interposition JSON: `scratch/INTERPOSE_APOLLO_RL_DYN_EXACT.json` (`sha256: 9147b3e4ba08c18dde7d264218b582474f174d32ca68dc66727d337ba075a1ec`, `4/7` pillars, `8/8` RAG)
+  - Independent verifier: `experiments/dec04_halo_rlvr_apollo_tsd/verify_apollo_rl_dynamics.py` (`sha256: cc7f73157ddf59ab3f50d071f7a2b516df89710b04ee62a12054e158f2b96569`, `0` bare asserts, `3× -I` bit-identical raw stdout & canonical payload `sha256: a3bcd24dcee42ac6eb1fb9e7cbc8ac4bc5e1b2abc9fcd2cbe4e19c4680f4c450`)
+  - Archived pre-staging Turn-0 Interposition JSON: `INTERPOSE_APOLLO_RL_DYN.json` (`sha256: 9c44a72e3c9243e805892550384053a7107d078d195957cde7b0c517bf0d8091`, `2/7` pillars, `8/8` RAG)
+  - Archived pre-staging Exact-Operator Interposition JSON: `INTERPOSE_APOLLO_RL_DYN_EXACT.json` (`sha256: 9147b3e4ba08c18dde7d264218b582474f174d32ca68dc66727d337ba075a1ec`, `4/7` pillars, `8/8` RAG)
 
 ---
 
@@ -144,7 +144,7 @@ flowchart LR
 
 ## §4 Independent `$0` CPU Verification & Cross-Pollination Bridges (`Law 3` + `Protocol-22`)
 
-All results below were executed zero-shared-code in `$HOME/Projects/expedition/scratch/verify_apollo_rl_dynamics.py` (`74d5c0ec...`, `0` bare asserts, `CUDA_VISIBLE_DEVICES=""`, `HF_HUB_OFFLINE=1`) with **bit-identical `3× -I` parity** (`-I -B`, `-I -O -B`, `-I -B -W error` all yielding `canonical_payload_sha256 = a3bcd24dcee42ac6eb1fb9e7cbc8ac4bc5e1b2abc9fcd2cbe4e19c4680f4c450`).
+All results below were executed zero-shared-code in `experiments/dec04_halo_rlvr_apollo_tsd/verify_apollo_rl_dynamics.py` (`cc7f7315...`, `0` bare asserts, `CUDA_VISIBLE_DEVICES=""`, `HF_HUB_OFFLINE=1`) with **bit-identical `3× -I` raw stdout parity** (`-I -B`, `-I -O -B`, `-I -B -W error` all yielding `canonical_payload_sha256 = a3bcd24dcee42ac6eb1fb9e7cbc8ac4bc5e1b2abc9fcd2cbe4e19c4680f4c450`).
 
 ### 4.1 Part 1 — Exact-$\mathbb{Q}$ (`fractions.Fraction`, Zero Float) Algebraic & Enumerative Proofs
 
@@ -216,7 +216,7 @@ Quantifying exact rollout-trainer log-probability drift across `200` Monte Carlo
 
 ## §5 Verification & Hygiene Receipts
 
-- **Independent Script (`0` bare asserts, `0` host paths, `0` secrets):** `scratch/verify_apollo_rl_dynamics.py` (`sha256: 74d5c0ec91c7f68e09bb859fe98e2277c7978cda07527a2c23567df538aefd18`)
-- **`3× -I` Bit-Identical Parity (`-I -B`, `-I -O -B`, `-I -B -W error`):** `PASS` (`canonical_payload_sha256 = a3bcd24dcee42ac6eb1fb9e7cbc8ac4bc5e1b2abc9fcd2cbe4e19c4680f4c450` across all 3 runs, `CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1`)
-- **Interposition JSONs:** `scratch/INTERPOSE_APOLLO_RL_DYN.json` (`9c44a72e...`) | `scratch/INTERPOSE_APOLLO_RL_DYN_EXACT.json` (`9147b3e4...`)
-- **Audit-Check & Workspace Cleanliness:** Verified via `aletheia audit-check --safety-scan --include-host-hygiene` (`PASS`, `0` leaks, `0` host paths, `PYCACHE=0`, `/tmp/apollo_rl_dyn` removed post-audit).
+- **Independent Script (`0` bare asserts, `0` host paths, `0` secrets):** `experiments/dec04_halo_rlvr_apollo_tsd/verify_apollo_rl_dynamics.py` (`sha256: cc7f73157ddf59ab3f50d071f7a2b516df89710b04ee62a12054e158f2b96569`)
+- **`3× -I` Bit-Identical Parity (`-I -B`, `-I -O -B`, `-I -B -W error`):** `PASS` (raw stdout `sha256 = e403963046d278ac...`, `canonical_payload_sha256 = a3bcd24dcee42ac6eb1fb9e7cbc8ac4bc5e1b2abc9fcd2cbe4e19c4680f4c450` across all 3 runs, `CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1`)
+- **Archived Pre-Staging Interposition JSONs:** `INTERPOSE_APOLLO_RL_DYN.json` (`9c44a72e...`) | `INTERPOSE_APOLLO_RL_DYN_EXACT.json` (`9147b3e4...`)
+- **Audit-Check & Workspace Cleanliness:** Verified via `aletheia audit-check --safety-scan --include-host-hygiene` (`PASS`, `0` leaks, `0` host paths, `PYCACHE=0`, temporary audit checkout removed post-audit).

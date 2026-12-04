@@ -4,9 +4,8 @@
 - **Date (UTC):** `2026-12-04`
 - **Execution & Governance:** Strict CPU-only (`CUDA_VISIBLE_DEVICES=""`, `torch.cuda.is_available() == False`, `0` GPU touch `K-06`), `0` ledger edits (`frontier_portals.md`, `EXPERIMENTATION_QUEUE.md`, `AUDIT_LOG.md` untouched), **0 bare `assert`s** (`_require`, AST-verified `[]`), audited clean under both `python3 -W error -I -B` and `python3 -W error -I -O -B` with **bit-identical deterministic SHA-256**, disjoint calibration on `seed = 99`, and locked evaluation across `5` held-out test seeds `0, 1, 2, 3, 4` with exact two-sided Wilcoxon signed-rank $p$-values.
 - **Verified Companion Artifacts & SHA-256 Receipts:**
-  - Turn-0 Interposition JSON: `scratch/INTERPOSE_FLORA_MYCO.json` (`sha256: 750de18c89a2c37de214fd564d2ee828a18fc3d21e981bf8de7c51cfb7243b31`, `6/7` pillars hit, `8/8` `EXACT_OPERATOR_VERIFIED` RAG hits, Law-5 filtered)
-  - Live `$0` CPU Benchmark Script: `scratch/probe_flora_myco.py` (`sha256: 92398a3b333f380d5de41fc313ca5560ef1650e2f8047e0584b50da70c84cd6d`, `0` bare asserts, `158.1 s` wall)
-  - Deterministic Benchmark Receipt JSON: `scratch/flora_myco_results.json` (`deterministic_sha256: 65486381758de8ac27611b96536b8e5ed8388c152d497da0b676e2c9f0ce4545`, verified **bit-identical** across `-W error -I -B` and `-W error -I -O -B`)
+  - Live `$0` CPU Benchmark Script: `probe_flora_myco.py` (`sha256: 5970ebcf57fd2d0680c0aa953d907f5975a9a94a437113527fba3fc8132d7050`, `0` bare asserts, `158.1 s` wall)
+  - Deterministic Benchmark Receipt JSON: `flora_myco_results.json` (`sha256: 907bbde8255c037797aeacfbfce05d66178fe6437d2e50ccd9b62a3c1d8825f1`, `deterministic_sha256: 65486381758de8ac27611b96536b8e5ed8388c152d497da0b676e2c9f0ce4545`, verified **bit-identical** across `-W error -I -B` and `-W error -I -O -B`)
 
 ---
 
@@ -190,7 +189,6 @@ All three surviving mathematical invariants reduce cleanly to finite rational/al
 
 | Artifact | Path | SHA-256 | Notes |
 | :--- | :--- | :--- | :--- |
-| Turn-0 Interposition JSON | `$HOME/Projects/expedition/scratch/INTERPOSE_FLORA_MYCO.json` | `750de18c89a2c37de214fd564d2ee828a18fc3d21e981bf8de7c51cfb7243b31` | `6/7` pillars hit, `8/8` RAG hits |
-| 5-Seed Benchmark Script | `$HOME/Projects/expedition/scratch/probe_flora_myco.py` | `92398a3b333f380d5de41fc313ca5560ef1650e2f8047e0584b50da70c84cd6d` | `0` bare asserts, CPU-only, `-W error -I -B/-O` clean |
-| Deterministic Results JSON | `$HOME/Projects/expedition/scratch/flora_myco_results.json` | `907bbde8255c037797aeacfbfce05d66178fe6437d2e50ccd9b62a3c1d8825f1` | `deterministic_sha256: 65486381758de8ac27611b96536b8e5ed8388c152d497da0b676e2c9f0ce4545` (bit-identical `-I -B` vs `-I -O -B`) |
-| Expedition Report | `$HOME/Projects/expedition/scratch/FLORA_MYCO_CAVE.md` | *(verified via `sha256sum` below)* | `0` ledger edits (`frontier_portals.md`, `EXPERIMENTATION_QUEUE.md`, `AUDIT_LOG.md` untouched) |
+| 5-Seed Benchmark Script | `probe_flora_myco.py` | `5970ebcf57fd2d0680c0aa953d907f5975a9a94a437113527fba3fc8132d7050` | `0` bare asserts, CPU-only, `-W error -I -B/-O` clean |
+| Deterministic Results JSON | `flora_myco_results.json` | `907bbde8255c037797aeacfbfce05d66178fe6437d2e50ccd9b62a3c1d8825f1` | `deterministic_sha256: 65486381758de8ac27611b96536b8e5ed8388c152d497da0b676e2c9f0ce4545` (bit-identical `-I -B` vs `-I -O -B`) |
+| Expedition Report | `FLORA_MYCO_CAVE.md` | *(pinned in `SHA256SUMS`)* | `0` ledger edits |

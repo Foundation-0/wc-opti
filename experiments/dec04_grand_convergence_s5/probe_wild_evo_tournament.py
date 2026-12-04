@@ -95,7 +95,7 @@ def _random_orthogonal(dim: int, rng: np.random.Generator) -> np.ndarray:
 
 
 def _load_pi_bio_module() -> Any:
-    """Load scratch/probe_bio_locomotion_opt.py cleanly (safe under python3 -I)."""
+    """Load sibling probe_bio_locomotion_opt.py cleanly (safe under python3 -I)."""
     bio_path = Path(__file__).resolve().parent / "probe_bio_locomotion_opt.py"
     _require(bio_path.is_file(), f"Missing sibling PI benchmark: {bio_path}")
     spec = importlib.util.spec_from_file_location("probe_bio_locomotion_opt", str(bio_path))
@@ -109,6 +109,37 @@ def _load_pi_bio_module() -> Any:
 # =============================================================================
 # Budget-Enforcing Gradient Oracle & Common Optimizers
 # =============================================================================
+
+
+def verify_bio_baseline_parity(wild_arena1: dict[str, Any], bio_json_path: Path | None = None) -> dict[str, float]:
+    """Programmatically verify exact 5-seed baseline parity against bio_locomotion_opt_results.json."""
+    if bio_json_path is None:
+        bio_json_path = Path(__file__).resolve().parent / "bio_locomotion_opt_results.json"
+    _require(bio_json_path.is_file(), f"Missing bio parity receipt: {bio_json_path}")
+    bio = json.loads(bio_json_path.read_text(encoding="utf-8"))
+    by_name = {b["landscape"]: b["optimizers"] for b in bio["benchmarks"]}
+    checks = [
+        ("L1_Nesterov", "L1_Rosenbrock_Rot_K1e4", "Nesterov", "arena1a_pi_L1_rosenbrock_K1e4", "Nesterov"),
+        ("L2_Nesterov", "L2_Noisy_Saddle_Plateau", "Nesterov", "arena1b_pi_L2_noisy_saddle_K1e4", "Nesterov"),
+        ("L2_AdamW_wd0", "L2_Noisy_Saddle_Plateau", "AdamW", "arena1b_pi_L2_noisy_saddle_K1e4", "AdamW"),
+    ]
+    diffs: dict[str, float] = {}
+    for label, b_land, b_arm, w_land, w_arm in checks:
+        b_scores = [float(x) for x in by_name[b_land][b_arm]["test_scores"]]
+        w_scores = [float(x) for x in wild_arena1[w_land]["optimizers"][w_arm]["final_clean_seeds"]]
+        _require(len(b_scores) == len(w_scores) == 5, f"Parity length mismatch for {label}")
+        max_diff = max(abs(a - b) for a, b in zip(b_scores, w_scores))
+        _require(max_diff <= 1e-12, f"Baseline parity mismatch on {label}: max_diff={max_diff}")
+        diffs[label] = max_diff
+    return diffs
+
+
+def _check_existing_parity_cli() -> int:
+    here = Path(__file__).resolve().parent
+    wild = json.loads((here / "wild_evo_tournament_results.json").read_text(encoding="utf-8"))
+    diffs = verify_bio_baseline_parity(wild["arena1"], here / "bio_locomotion_opt_results.json")
+    print(json.dumps({"parity_passed": True, "max_diffs": diffs}, sort_keys=True))
+    return 0
 
 
 def _safe_finite(x: np.ndarray) -> bool:
@@ -1894,11 +1925,14 @@ def main() -> int:
     print(f"  Bonus W6 done in {time.perf_counter() - t6:.2f}s", flush=True)
 
     total_sec = time.perf_counter() - t0
+    bio_json = Path(__file__).resolve().parent / "bio_locomotion_opt_results.json"
+    baseline_parity = verify_bio_baseline_parity(a1, bio_json) if bio_json.is_file() else {}
     payload = {
         "schema": "aletheia.wild_evo_tournament.v2",
         "seeds": seeds,
         "cpu_only": True,
         "total_wall_sec": total_sec,
+        "bio_baseline_parity_max_diff": baseline_parity,
         "arena1": a1,
         "arena2": a2,
         "arena3": a3,
@@ -1907,10 +1941,12 @@ def main() -> int:
         "bonus_w6": w6,
     }
     out_path = Path(__file__).resolve().parent / "wild_evo_tournament_results.json"
-    out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     print(f"\nALL ARENAS COMPLETE in {total_sec:.2f}s -> {out_path}", flush=True)
     return 0
 
 
 if __name__ == "__main__":
+    if "--verify-bio-parity" in sys.argv:
+        raise SystemExit(_check_existing_parity_cli())
     raise SystemExit(main())

@@ -40,6 +40,8 @@ _E2M1_MAX: float = 6.0
 _FP8_E4M3_MAX: float = 448.0
 _INT64_RADIX_BITS: int = 30
 _INT64_SCALE: float = float(1 << _INT64_RADIX_BITS)
+_INT64_MIN: int = -(1 << 63)
+_INT64_MAX: int = (1 << 63) - 1
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -105,12 +107,16 @@ def round_bf16(x: float) -> float:
 
 
 def fp32_ulp_diff(a: float, b: float) -> int:
-    ia = struct.unpack("<i", struct.pack("<f", a))[0]
-    ib = struct.unpack("<i", struct.pack("<f", b))[0]
+    fa = float(a)
+    fb = float(b)
+    if not (math.isfinite(fa) and math.isfinite(fb)):
+        raise ValueError(f"fp32_ulp_diff requires finite inputs, got a={a!r}, b={b!r}")
+    ia = struct.unpack("<i", struct.pack("<f", fa))[0]
+    ib = struct.unpack("<i", struct.pack("<f", fb))[0]
     if ia < 0:
-        ia = 0x80000000 - ia
+        ia = -0x80000000 - ia
     if ib < 0:
-        ib = 0x80000000 - ib
+        ib = -0x80000000 - ib
     return abs(ia - ib)
 
 
@@ -265,22 +271,40 @@ def bent4_inv_rows(mat: Sequence[Sequence[float]]) -> list[list[float]]:
 # Exact int64 O(log|G|) Fixed-Point Tree Reduction (P415 + holoemit)
 # ---------------------------------------------------------------------------
 
+def _check_int64(val: int, ctx: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"{ctx} requires int, got {type(val).__name__}")
+    if val < _INT64_MIN or val > _INT64_MAX:
+        raise OverflowError(
+            f"{ctx} signed int64 overflow: {val} outside [{_INT64_MIN}, {_INT64_MAX}]"
+        )
+    return val
+
+
 def int64_tree_sum_exact(vals: Sequence[int]) -> int:
-    """Exact O(log2 N) pairwise binary-tree int64 reduction (0 ULP permutation variance)."""
-    cur = list(vals)
+    """Exact O(log2 N) pairwise binary-tree int64 reduction (0 ULP permutation variance).
+
+    Enforces explicit signed int64 [-2^63, 2^63 - 1] bounds on every input, intermediate
+    pairwise sum, and final result (raises OverflowError instead of using unbounded bigint).
+    """
+    cur = [_check_int64(v, "int64_tree_sum_exact input") for v in vals]
     if not cur:
         return 0
     while len(cur) > 1:
         n = len(cur)
-        nxt = [cur[i] + cur[i + 1] for i in range(0, n - 1, 2)]
+        nxt: list[int] = []
+        for i in range(0, n - 1, 2):
+            nxt.append(_check_int64(cur[i] + cur[i + 1], "int64_tree_sum_exact sum"))
         if n & 1:
             nxt.append(cur[-1])
         cur = nxt
-    return cur[0]
+    return _check_int64(cur[0], "int64_tree_sum_exact final")
 
 
 def int64_grad_reduce(per_sample_grads: Sequence[list[list[float]]]) -> list[list[float]]:
     b_sz = len(per_sample_grads)
+    if b_sz <= 0:
+        raise ValueError("int64_grad_reduce requires non-empty per_sample_grads")
     rows = len(per_sample_grads[0])
     cols = len(per_sample_grads[0][0])
     sc = _INT64_SCALE
@@ -291,7 +315,12 @@ def int64_grad_reduce(per_sample_grads: Sequence[list[list[float]]]) -> list[lis
         rows_b = [per_sample_grads[b][i] for b in range(b_sz)]
         for j in range(cols):
             # Exact O(log2 B) binary tree on int64 fixed-point values
-            q_vals = [int(round(rb[j] * sc)) for rb in rows_b]
+            q_vals: list[int] = []
+            for rb in rows_b:
+                val = float(rb[j])
+                if not math.isfinite(val):
+                    raise ValueError(f"int64_grad_reduce requires finite gradient, got {rb[j]!r}")
+                q_vals.append(_check_int64(int(round(val * sc)), "int64_grad_reduce term"))
             orow[j] = float(int64_tree_sum_exact(q_vals)) * inv_scale
     return out
 

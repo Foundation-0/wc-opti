@@ -4,9 +4,9 @@
 - **Date:** 2026-12-04
 - **Execution & Governance:** Strict CPU-only (`CUDA_VISIBLE_DEVICES=""`, `torch.cuda.is_available() == False`, `0` GPU touch `K-06`), `0` ledger edits (`frontier_portals.md`, `EXPERIMENTATION_QUEUE.md`, `AUDIT_LOG.md` untouched), **0 bare `assert`s** (`_require`), audited clean under `python3 -W error -I -B` and `-W error -I -O -B`, deterministic locked test seeds `0, 1, 2, 3, 4` (with disjoint calibration on `seed 99` in Arena C2).
 - **Verified Artifacts & SHA-256 Receipts:**
-  - Benchmark script: `scratch/probe_dad_civil_evo.py` (`sha256: 21069b1fcaf60161fa79eac47c37e3da73b1d72494958d70c917a64933e98f95`)
-  - Raw 5-seed results JSON: `scratch/dad_civil_evo_results.json` (`sha256: 978d21bd94c97e92d59d366db3a3ac5a18d6470c078954947ddb752327b17ba9`, total wall `356.85 s`)
-  - Turn-0 Interposition JSON: `scratch/INTERPOSE_DAD_CIVIL_EVO.json` (`sha256: 34ac39c742616b373a59496b1804b43c128d8758595cfa2b5176dfad4963e8c2`, **`7/7` active pillars**, `8/8` RAG hits)
+  - Benchmark script: `probe_dad_civil_evo.py` (`sha256: d75f659bf1e561b466cda87f9c97ab7412f811e54a424d1bbc314bac5ff9b51e`)
+  - Raw 5-seed results JSON: `dad_civil_evo_results.json` (`sha256: e8b5a8422e0c22d25503fba1561c41e3a55a52a77039a54c4597f57f7d3aa780`, total wall `356.85 s`)
+  - Turn-0 Interposition JSON: historical expedition intake (`7/7` active pillars, `8/8` RAG hits)
 
 ---
 
@@ -55,7 +55,7 @@ Running `python3 -I -B tools/portal_ingest_interpose.py` on the stripped structu
 4. **`Bayt al-Hikma` & Global Historical Corpora (`Protocol-16`, `tradition:T1_islamicate_golden_age`, `tradition:T2_andean_amazonian_nonprose`):**
    - **Islamicate (`T1`):** Jamshid al-Kashi's *Miftah al-Hisab* exact minimal-surface *muqarnas* vault polyhedra (honeycomb geometric tessellation preceding C3), Persian *badgir* passive windcatcher thermal-stack chimneys (architectural counterpart of C4), and Banu Musa / Al-Jazari negative-feedback hydraulic float-weir flow regulators (civil engineering counterpart of C2).
    - **Andean / Amazonian (`T2`):** Machu Picchu Froude hydraulic-jump stepped energy dissipation (multi-stage porous hydraulic weir = C2) & mortarless dry-stone interlocking seismic rocking stability (mortarless braided load-redistribution = C1!), plus Upano/Casarabe radial-ring floodplain canal percolation (Laplacian Schur conductance).
-5. **Cross-Check vs `EXP-AESTHETIC-NET-SHAPE` (`scratch/BEAUTY_MOL_NET_PROBE.md`):**
+5. **Cross-Check vs `EXP-AESTHETIC-NET-SHAPE` (`../dec04_harmonic_gauge_e8/BEAUTY_MOL_NET_PROBE.md`):**
    - `BEAUTY_MOL_NET_PROBE` exposed two exact trade-offs: (i) `Arm 3` (Cayley + `bent_4`) won clean generalization (`-36.1%`) yet failed relative 4-bit PTQ (`dINT4=+1.437`, `0/5`) on an un-skipped multiplicative trunk; (ii) `Arm 4` (arch tapering + Post-Norm E/I) swept stability (`0.000%` spikes, `C²=0.0091`) yet lost generalization (`+36.4%`) and rank (`0.542`) by contracting the residual highway.
    - Dad's tournament resolves BOTH findings empirically: **C1 Weaver + C3 Beehive `E_8`** protect an intact residual trunk against combined lesion + low-bit PTQ shock (`-85.5%` in C1; `-29.8%` `ΔTestLoss` in C3), while **C4 Anthill's falsification** confirms for the **third independent time** (alongside `BEAUTY` Arm 4 and Wild-Evo `W4 Murray`) that **fragmenting or tapering a uniform Pre-Norm residual highway degrades smoothness/capacity without helping clean generalization**.
 

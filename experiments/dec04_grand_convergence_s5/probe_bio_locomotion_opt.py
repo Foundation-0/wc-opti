@@ -904,6 +904,10 @@ def run_op_c_strouhal_spiral_cheetah(
     st_high: float = 0.40,
     tail_gain: float = 0.70,
     eps: float = 1e-8,
+    enable_tail: bool = True,
+    enable_morph: bool = True,
+    enable_strouhal: bool = True,
+    riblet_perp_scale: float | None = None,
 ) -> dict[str, Any]:
     """Op C: Shark Strouhal Thermostat (St = tan(psi) = V_perp / U in [0.2, 0.4])
     + Falcon Constant-Bearing Dive/Flare Morphing + Cheetah SO(d) Cayley Tail Counter-Torque.
@@ -941,7 +945,7 @@ def run_op_c_strouhal_spiral_cheetah(
         if v_norm > 1e-15 and g_norm > 1e-15:
             v_hat = v / v_norm
             cos_bear = float(np.clip(np.dot(v_hat, neg_g_hat), -1.0, 1.0))
-            if cos_bear < 0.70:
+            if enable_tail and cos_bear < 0.70:
                 w = neg_g_hat - cos_bear * v_hat
                 w_norm = float(np.linalg.norm(w))
                 if w_norm > 1e-12:
@@ -953,31 +957,40 @@ def run_op_c_strouhal_spiral_cheetah(
             cos_bear = 1.0
 
         # 2. Falcon Regime-Dependent Dive/Flare Morphing
-        morph = max(0.0, min(1.0, (cos_bear + 0.20) / 0.90))
-        beta_eff = beta_flare + morph * (beta_dive - beta_flare)
+        if enable_morph:
+            morph = max(0.0, min(1.0, (cos_bear + 0.20) / 0.90))
+            beta_eff = beta_flare + morph * (beta_dive - beta_flare)
+        else:
+            beta_eff = 0.90
 
         # 3. Trajectory Tangent & Step Update
         d_norm = float(np.linalg.norm(d_ema))
         u_hat = (d_ema / d_norm) if d_norm > 1e-15 else neg_g_hat
 
-        v = beta_eff * v - (lr * gain) * (g / r_rms)
+        g_eff = g
+        if riblet_perp_scale is not None:
+            g_par = float(np.dot(g, u_hat)) * u_hat
+            g_eff = g_par + float(riblet_perp_scale) * (g - g_par)
+
+        v = beta_eff * v - (lr * gain) * (g_eff / r_rms)
         x = x + v
         if not _safe_finite(x):
             return {"score": float("inf"), "final_clean": float("inf"), "grad_evals": t + 1, "diverged": True}
 
         # 4. Shark Strouhal Thermostat: dimension-free St = tan(psi) = V_perp / U in [0.2, 0.4]
-        step_par = abs(float(np.dot(v, u_hat)))
-        step_perp = float(np.linalg.norm(v - float(np.dot(v, u_hat)) * u_hat))
-        u_speed = 0.85 * u_speed + 0.15 * step_par
-        v_perp_speed = 0.85 * v_perp_speed + 0.15 * step_perp
-        st_val = v_perp_speed / (u_speed + 1e-12)
-        if t >= 10:
-            if st_val > st_high:
-                gain = max(0.25, gain * 0.985)
-            elif st_val < st_low:
-                gain = min(2.50, gain * 1.015)
-            else:
-                st_history_in_band += 1
+        if enable_strouhal:
+            step_par = abs(float(np.dot(v, u_hat)))
+            step_perp = float(np.linalg.norm(v - float(np.dot(v, u_hat)) * u_hat))
+            u_speed = 0.85 * u_speed + 0.15 * step_par
+            v_perp_speed = 0.85 * v_perp_speed + 0.15 * step_perp
+            st_val = v_perp_speed / (u_speed + 1e-12)
+            if t >= 10:
+                if st_val > st_high:
+                    gain = max(0.25, gain * 0.985)
+                elif st_val < st_low:
+                    gain = min(2.50, gain * 1.015)
+                else:
+                    st_history_in_band += 1
 
         d_ema = gamma_u * d_ema + (1.0 - gamma_u) * v
 
@@ -1087,9 +1100,11 @@ def dispatch_opt(opt_name: str, inst: LandscapeInstance, cfg: dict[str, Any]) ->
 
 
 def _json_safe(obj: Any) -> Any:
-    """Convert non-finite floats to None for strict RFC-8259 JSON compliance."""
+    """Convert non-finite floats to None and normalize -0.0 to 0.0 for strict RFC-8259 JSON."""
     if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
+        if not math.isfinite(obj):
+            return None
+        return 0.0 if obj == 0.0 else obj
     if isinstance(obj, dict):
         return {k: _json_safe(v) for k, v in obj.items()}
     if isinstance(obj, list):
@@ -1304,5 +1319,85 @@ def main() -> int:
     return 0
 
 
+def run_component_ablations(
+    cal_seeds: tuple[int, ...] = (100, 101),
+    test_seeds: tuple[int, ...] = (0, 1, 2, 3, 4),
+) -> dict[str, Any]:
+    """Reproducible 5-seed OpC component ablation suite (strictly calibrated on cal_seeds=(100,101))."""
+    norm_lrs = [3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0]
+    ablation_arms: dict[str, Callable[[LandscapeInstance, float], dict[str, Any]]] = {
+        "NormMom_Null": lambda inst, lr: run_norm_mom_null(inst, lr=lr),
+        "Only_Tail": lambda inst, lr: run_op_c_strouhal_spiral_cheetah(
+            inst, lr=lr, enable_tail=True, enable_morph=False, enable_strouhal=False
+        ),
+        "Only_Morph": lambda inst, lr: run_op_c_strouhal_spiral_cheetah(
+            inst, lr=lr, enable_tail=False, enable_morph=True, enable_strouhal=False
+        ),
+        "Only_Strouhal": lambda inst, lr: run_op_c_strouhal_spiral_cheetah(
+            inst, lr=lr, enable_tail=False, enable_morph=False, enable_strouhal=True
+        ),
+        "Only_Riblet": lambda inst, lr: run_op_c_strouhal_spiral_cheetah(
+            inst, lr=lr, enable_tail=False, enable_morph=False, enable_strouhal=False, riblet_perp_scale=0.6
+        ),
+        "Full_OpC": lambda inst, lr: run_op_c_strouhal_spiral_cheetah(
+            inst, lr=lr, enable_tail=True, enable_morph=True, enable_strouhal=True
+        ),
+    }
+    landscapes = [
+        ("L1_Rosenbrock_Rot_K1e4", lambda s: make_l1_rosenbrock_rot(s, dim=16, b=400.0, rotate=True)),
+        ("L2_Noisy_Saddle_Plateau", lambda s: make_l2_noisy_saddle_plateau(s, dim=16)),
+        ("L3A_Sharp_Corner_Shift", lambda s: make_l3a_sharp_corner_shift(s, dim=16)),
+        ("L3B_MiniMLP_Spiral", lambda s: make_l3b_minimlp_spiral(s)),
+    ]
+    out_landscapes: dict[str, Any] = {}
+    for lname, builder in landscapes:
+        cal_insts = [builder(s) for s in cal_seeds]
+        test_insts = [builder(s) for s in test_seeds]
+        arm_out: dict[str, Any] = {}
+        for aname, fn in ablation_arms.items():
+            best_lr = norm_lrs[0]
+            best_cal = float("inf")
+            for lr in norm_lrs:
+                c_scores = [float(fn(ci, lr)["score"]) for ci in cal_insts]
+                c_mean = float(np.mean(c_scores)) if all(math.isfinite(x) for x in c_scores) else float("inf")
+                if c_mean < best_cal:
+                    best_cal = c_mean
+                    best_lr = lr
+            t_runs = [fn(ti, best_lr) for ti in test_insts]
+            t_scores = [float(r["score"]) for r in t_runs]
+            fin = [s for s in t_scores if math.isfinite(s)]
+            entry: dict[str, Any] = {
+                "cal_lr": best_lr,
+                "cal_mean": best_cal,
+                "test_scores": t_scores,
+                "test_mean": float(np.mean(fin)) if len(fin) == len(t_scores) else float("inf"),
+                "test_std": float(np.std(fin, ddof=1)) if len(fin) == len(t_scores) and len(fin) > 1 else 0.0,
+                "test_median": float(np.median(fin)) if len(fin) == len(t_scores) else float("inf"),
+                "n_diverged": len(t_scores) - len(fin),
+            }
+            if all("extra" in r and "val_acc" in r["extra"] for r in t_runs):
+                entry["val_acc_mean"] = float(np.mean([float(r["extra"]["val_acc"]) for r in t_runs]))
+            arm_out[aname] = entry
+        out_landscapes[lname] = arm_out
+
+    payload = _json_safe(
+        {
+            "schema": "aletheia.bio_locomotion_ablations.v1",
+            "cal_seeds": list(cal_seeds),
+            "test_seeds": list(test_seeds),
+            "landscapes": out_landscapes,
+        }
+    )
+    det_bytes = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False).encode("utf-8")
+    payload["deterministic_sha256"] = hashlib.sha256(det_bytes).hexdigest()
+    out_path = Path(__file__).resolve().parent / "bio_locomotion_ablations_results.json"
+    out_path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    return payload
+
+
 if __name__ == "__main__":
+    if "--ablations-only" in sys.argv:
+        ab = run_component_ablations()
+        print(f"BIO_ABLATIONS_DONE det_sha256={ab['deterministic_sha256']}")
+        raise SystemExit(0)
     raise SystemExit(main())

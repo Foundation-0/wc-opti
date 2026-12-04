@@ -706,7 +706,7 @@ def compute_invariants(mol: MolGraph) -> dict[str, Any]:
     orbit_counts = Counter(orbits)
     h_orbit = -sum(
         (cnt / n) * math.log2(cnt / n) for cnt in orbit_counts.values()
-    )
+    ) + 0.0
     sym_ratio = 1.0 - (n_orbits / n)
     sym_skeleton = 1.0 - (n_orbits_skel / n)
 
@@ -738,7 +738,7 @@ def compute_invariants(mol: MolGraph) -> dict[str, Any]:
 
     # Degree Shannon entropy (branching entropy)
     deg_counts = Counter(degs)
-    h_deg = -sum((cnt / n) * math.log2(cnt / n) for cnt in deg_counts.values())
+    h_deg = -sum((cnt / n) * math.log2(cnt / n) for cnt in deg_counts.values()) + 0.0
 
     return {
         "formula": molecular_formula(mol),
@@ -1122,6 +1122,19 @@ def _run_topology_self_checks() -> None:
     _require(not naphthalene["is_bridged"] and not naphthalene["is_spiro"], "Naphthalene fused fail")
 
 
+def _sanitize_json_finite(obj: Any) -> Any:
+    """Normalize signed -0.0 -> 0.0 and reject non-finite floats before RFC-8259 serialization."""
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float in JSON output: {obj!r}")
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_finite(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_finite(v) for v in obj]
+    return obj
+
+
 def main() -> None:
     _run_topology_self_checks()
     records: list[dict[str, Any]] = []
@@ -1311,7 +1324,7 @@ def main() -> None:
     }
 
     out_path = Path(__file__).resolve().parent / "mol_geom_oracle_results.json"
-    out_bytes = (json.dumps(summary, indent=2) + "\n").encode("utf-8")
+    out_bytes = (json.dumps(_sanitize_json_finite(summary), indent=2, allow_nan=False) + "\n").encode("utf-8")
     out_path.write_bytes(out_bytes)
     sha = hashlib.sha256(out_bytes).hexdigest()
 

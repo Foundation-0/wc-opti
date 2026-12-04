@@ -8,7 +8,7 @@
 
 ## 1. Blinded 3-Architecture External Acquisition IC Panel & Provenance (`Protocol-11`, `H4` Compliant)
 
-Clean dossier `scratch/NEO_LAB_IC_DOSSIER.md` (`102L`, SHA-256 `a0d77d9059abb513d0e3146a580aca42f00049ae82ece101d8654ee92a0738df`, `0` model/vendor/CLI/internal-ID leaks, `aletheia audit-check` `0` findings) was reviewed read-only in an isolated snapshot by **3 distinct non-Gemini, non-Claude architectures** (`0` Claude per `H4`):
+Clean archived pre-audit dossier `NEO_LAB_IC_DOSSIER.md` (`102L`, SHA-256 `a0d77d9059abb513d0e3146a580aca42f00049ae82ece101d8654ee92a0738df`, `0` model/vendor/CLI/internal-ID leaks, `aletheia audit-check` `0` findings) was reviewed read-only in an isolated snapshot by **3 distinct non-Gemini, non-Claude architectures** (`0` Claude per `H4`):
 
 | Reviewer | CLI & Model (Outside Prompt) | Architecture Family | Status & Runtime | Report Path & SHA-256 |
 |---|---|---|---|---|

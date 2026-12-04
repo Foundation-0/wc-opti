@@ -4,8 +4,8 @@
 - **Date (UTC):** `2026-12-04`
 - **Compute / Hygiene:** `$0.00` strict CPU-only (`CUDA_VISIBLE_DEVICES=""`, `K-06` zero local GPU touch); both scripts are 100% pure Python 3 stdlib, verified with `python3 -W error -I -B` (`0` warnings, `0` bare `assert`s, `0` external deps, `0` host leaks).
 - **Executable Provenance (SHA-256):**
-  - Probe 1 script: `scratch/probe_l20_wm_dnu.py` (`82eea45ba2ab72736284a9e953ddb5ffe0ea04bdf27e5a7c94ad00f2772a7cd1`, `8,126` AST nodes, `0` bare asserts)
-  - Probe 2 script: `scratch/probe_fp4_cayley_bent4.py` (`a025c322574a26d8b36227b5f1efdb2bc7646b1db65dce0bd3853bdb51d779eb`, `11,948` AST nodes, `0` bare asserts)
+  - Probe 1 script: `experiments/dec04_detreduce_gate0/probe_l20_wm_dnu.py` (`31a6e6792cdbaeaee2499158a3bba730c26eb14f4c7989914b4a07670cab80c5`, `8,338` AST nodes, `0` bare asserts)
+  - Probe 2 script: `experiments/dec04_detreduce_gate0/probe_fp4_cayley_bent4.py` (`8900fc136887b72ffff5ee12b267036c84680d2accc4718655271e87595c2ee4`, `12,195` AST nodes, `0` bare asserts)
   - Frozen H200 inputs: `studies/halo_loom_creative_prime/data/h200_w2_truss_handoff.json` (`21bc1304b873a8f1ed3a2ef7df8361b198149054d10351f99ef39d33841ffeb6`), `studies/halo_loom_creative_prime/data/modal_h200_w2_receipt.json` (`77df3b29225b600bf720b8ba89c9d094cbe6e1542b4326214de76dd34d9814a7`)
 
 ## Executive Verdict Summary (Laws 2b, 3, 4, 5)

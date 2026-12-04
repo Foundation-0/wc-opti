@@ -2165,13 +2165,14 @@ def main() -> None:
         "synergy_2x2": synergy_matrix,
     }
 
-    det_sha = hashlib.sha256(json.dumps(payload, sort_keys=True, indent=2).encode("utf-8")).hexdigest()
+    payload = _sanitize_json_obj(payload)
+    det_sha = hashlib.sha256(json.dumps(payload, sort_keys=True, indent=2, allow_nan=False).encode("utf-8")).hexdigest()
     elapsed = time.perf_counter() - t0
     payload["deterministic_sha256"] = det_sha
     payload["wall_sec"] = round(elapsed, 2)
 
     out_path = Path(__file__).resolve().parent / "grand_convergence_fusion_results.json"
-    out_path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
     print(f"=== GRAND CONVERGENCE FUSION BENCHMARK COMPLETE ({elapsed:.1f}s) | det_sha256={det_sha[:16]} ===")
     print(f"Calibration (seed 99): lr_adam={lr_adam}, lr_bio={lr_bio} (Law-2b per_expert={use_law2b}: {v1_s99:.4f} -> {l2b_s99:.4f})")
@@ -2408,8 +2409,98 @@ def _run_law2b_kn_arm(args: tuple[str, str, int, float]) -> dict[str, Any]:
     }
 
 
+def _sanitize_json_obj(obj: Any) -> Any:
+    """Enforce finite floats and normalize signed -0.0 to +0.0 for RFC 8259 strict JSON."""
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
+        return obj
+    if isinstance(obj, float):
+        _require(math.isfinite(obj), f"Non-finite float in JSON payload: {obj!r}")
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_obj(v) for v in obj]
+    return obj
+
+
+def select_primary_winner_zero_peek(primary_arms: dict[str, dict[str, Any]]) -> str:
+    """Strict zero-peeking arm selection using ONLY primary_0_4 metrics.
+
+    Never accepts or inspects any holdout split (blind_10_14 or fresh_blind_20_24).
+    """
+    _require(len(primary_arms) > 0, "primary_arms must be non-empty")
+    return min(
+        sorted(primary_arms.keys()),
+        key=lambda an: (
+            float(primary_arms[an]["composite_gmean_vs_s0"]),
+            float(primary_arms[an]["ptq4"]),
+            an,
+        ),
+    )
+
+
+def _aggregate_law2b_split(
+    arm_names: list[str],
+    res_rows: list[dict[str, Any]],
+    s0_ref: dict[str, Any],
+) -> dict[str, Any]:
+    split_out: dict[str, Any] = {}
+    for an in arm_names:
+        rows = sorted([r for r in res_rows if r["arm"] == an], key=lambda x: x["seed"])
+        _require(len(rows) == 5, f"Expected 5 seeds for {an}, got {len(rows)}")
+        agg: dict[str, Any] = {
+            k: float(np.mean([r[k] for r in rows]))
+            for k in ("kn_df0", "macro", "rare", "nmi", "t400", "les25", "ptq4", "dptq4", "cat5", "spk", "rej", "rot", "det", "ulp")
+        }
+        for mk, s0k in [
+            ("macro", "macro_mse"),
+            ("rare", "rare_mse"),
+            ("t400", "traj_t400_rmse"),
+            ("cat5", "cat5_storm_mse"),
+            ("ptq4", "ptq4_mse"),
+            ("spk", "spike_jump_mean"),
+        ]:
+            va = [float(r[mk]) for r in rows]
+            vb = [float(x) for x in s0_ref[s0k]["vals"]]
+            agg["vals_" + mk] = va
+            agg[f"vs_s0_{mk}_wins"] = sum(1 for x, y in zip(va, vb) if x < y)
+            agg[f"vs_s0_{mk}_p"] = exact_wilcoxon_p(va, vb)
+        ratios = [
+            agg["macro"] / s0_ref["macro_mse"]["mean"],
+            agg["rare"] / s0_ref["rare_mse"]["mean"],
+            agg["t400"] / s0_ref["traj_t400_rmse"]["mean"],
+            agg["cat5"] / s0_ref["cat5_storm_mse"]["mean"],
+            max(agg["spk"], 1e-4) / max(s0_ref["spike_jump_mean"]["mean"], 1e-4),
+        ]
+        agg["composite_gmean_vs_s0"] = float(math.exp(sum(math.log(r) for r in ratios) / len(ratios)))
+        split_out[an] = agg
+    return split_out
+
+
+def _stage_agg_to_law2b_summary(stage_agg: dict[str, Any]) -> dict[str, Any]:
+    """Convert aggregate_runs() entry (S0 or S5_PerExpert) to compact Law-2b comparison schema."""
+    return {
+        "macro": float(stage_agg["macro_mse"]["mean"]),
+        "rare": float(stage_agg["rare_mse"]["mean"]),
+        "nmi": float(stage_agg["nmi"]["mean"]),
+        "t400": float(stage_agg["traj_t400_rmse"]["mean"]),
+        "les25": float(stage_agg["lesion25_mse"]["mean"]),
+        "ptq4": float(stage_agg["ptq4_mse"]["mean"]),
+        "dptq4": float(stage_agg["dptq4"]["mean"]),
+        "cat5": float(stage_agg["cat5_storm_mse"]["mean"]),
+        "spk": float(stage_agg["spike_jump_mean"]["mean"]),
+        "rej": float(stage_agg["spike_rej_rate"]["mean"]),
+        "rot": float(stage_agg["rot_rel_pred_drift"]["mean"]),
+        "det": float(stage_agg["det_digests_20"]["mean"]),
+        "ulp": float(stage_agg["det_max_ulp"]["mean"]),
+        "composite_gmean_vs_s0": float(stage_agg.get("composite_gmean_vs_s0", 1.0)),
+    }
+
+
 def run_law2b_rescue_suite(lr_bio: float = 0.008) -> dict[str, Any]:
-    """Run the 5-arm Law-2b Kempf-Ness gauge-transport rescue across seeds 0..4 and 10..14."""
+    """Run strict zero-peeking primary-only Law-2b selection (0..4), historical 10..14,
+    and fresh held-out truly blind 20..24 evaluation (including S0 & S5_PerExpert baselines).
+    """
     arms = [
         ("1_MidKN_Desync_lr008", "mid_desync"),
         ("2_NoKN_Control_lr008", "none"),
@@ -2417,54 +2508,133 @@ def run_law2b_rescue_suite(lr_bio: float = 0.008) -> dict[str, Any]:
         ("4_CovariantTrans_KN_lr008", "mid_covariant"),
         ("5_PostTrainPrePTQ_KN_lr008", "post_preptq"),
     ]
-    jobs = [(an, km, sd, lr_bio) for an, km in arms for sd in [0, 1, 2, 3, 4, 10, 11, 12, 13, 14]]
-    with ProcessPoolExecutor(max_workers=10) as ex:
-        res = list(ex.map(_run_law2b_kn_arm, jobs))
+    arm_names = [an for an, _ in arms]
 
     main_path = Path(__file__).resolve().parent / "grand_convergence_fusion_results.json"
     main_data = json.loads(main_path.read_text(encoding="utf-8"))
-    out: dict[str, Any] = {"lr_bio": lr_bio}
-    for split_name, sd_set in [("primary_0_4", {0, 1, 2, 3, 4}), ("blind_10_14", {10, 11, 12, 13, 14})]:
-        out[split_name] = {}
-        s0 = main_data[split_name]["S0_Standard_Baseline"]
-        for an, _ in arms:
-            rows = sorted([r for r in res if r["arm"] == an and r["seed"] in sd_set], key=lambda x: x["seed"])
-            agg: dict[str, Any] = {
-                k: float(np.mean([r[k] for r in rows]))
-                for k in ("kn_df0", "macro", "rare", "nmi", "t400", "les25", "ptq4", "dptq4", "cat5", "spk", "rej", "rot", "det")
-            }
-            for mk, s0k in [
-                ("macro", "macro_mse"),
-                ("rare", "rare_mse"),
-                ("t400", "traj_t400_rmse"),
-                ("cat5", "cat5_storm_mse"),
-                ("ptq4", "ptq4_mse"),
-                ("spk", "spike_jump_mean"),
-            ]:
-                va = [r[mk] for r in rows]
-                vb = s0[s0k]["vals"]
-                agg["vals_" + mk] = va
-                agg[f"vs_s0_{mk}_wins"] = sum(1 for x, y in zip(va, vb) if x < y)
-                agg[f"vs_s0_{mk}_p"] = exact_wilcoxon_p(va, vb)
-            ratios = [
-                agg["macro"] / s0["macro_mse"]["mean"],
-                agg["rare"] / s0["rare_mse"]["mean"],
-                agg["t400"] / s0["traj_t400_rmse"]["mean"],
-                agg["cat5"] / s0["cat5_storm_mse"]["mean"],
-                max(agg["spk"], 1e-4) / max(s0["spike_jump_mean"]["mean"], 1e-4),
-            ]
-            agg["composite_gmean_vs_s0"] = float(math.exp(sum(math.log(r) for r in ratios) / len(ratios)))
-            out[split_name][an] = agg
-    det_sha = hashlib.sha256(json.dumps(out, sort_keys=True, indent=2).encode("utf-8")).hexdigest()
+    lr_adam = float(main_data["calibration_seed99"]["lr_adam"])
+    lr_bio_per_expert = float(main_data["calibration_seed99"]["lr_bio_law2b"])
+
+    # Phase 1: Primary split (0..4) ONLY — lock winner before running ANY holdout seed!
+    jobs_primary = [(an, km, sd, lr_bio) for an, km in arms for sd in [0, 1, 2, 3, 4]]
+    with ProcessPoolExecutor(max_workers=10) as ex:
+        res_primary = list(ex.map(_run_law2b_kn_arm, jobs_primary))
+    primary_out = _aggregate_law2b_split(arm_names, res_primary, main_data["primary_0_4"]["S0_Standard_Baseline"])
+
+    selected_arm = select_primary_winner_zero_peek(primary_out)
+
+    # Phase 2: Historical R1 split (10..14) — transparently flagged as exposed in R1 design
+    jobs_hist = [(an, km, sd, lr_bio) for an, km in arms for sd in [10, 11, 12, 13, 14]]
+    with ProcessPoolExecutor(max_workers=10) as ex:
+        res_hist = list(ex.map(_run_law2b_kn_arm, jobs_hist))
+    hist_out = _aggregate_law2b_split(arm_names, res_hist, main_data["blind_10_14"]["S0_Standard_Baseline"])
+
+    # Phase 3: Fresh truly blind confirmatory holdout (seeds 20..24 — never touched during design!)
+    fresh_seeds = [20, 21, 22, 23, 24]
+    stages_pe = build_stages(law2b_per_expert=True)
+    s0_cfg = stages_pe[0]
+    s5_pe_cfg = stages_pe[-1]
+    base_jobs_20_24 = [
+        (s0_cfg, sd, lr_adam, lr_bio_per_expert, 30, 64, True, False) for sd in fresh_seeds
+    ] + [
+        (s5_pe_cfg, sd, lr_adam, lr_bio_per_expert, 30, 64, True, False) for sd in fresh_seeds
+    ]
+    with ProcessPoolExecutor(max_workers=10) as ex:
+        res_base_20_24 = list(ex.map(_worker_run, base_jobs_20_24))
+    s0_runs_20_24 = sorted([r for r in res_base_20_24 if r["stage"] == "S0_Standard_Baseline"], key=lambda x: x["seed"])
+    s5_pe_runs_20_24 = sorted([r for r in res_base_20_24 if r["stage"] == "S5_GRAND_CONVERGENCE_FULL"], key=lambda x: x["seed"])
+    s0_ref_20_24_means = {
+        m: float(np.mean([r[m] for r in s0_runs_20_24]))
+        for m in ("macro_mse", "rare_mse", "traj_t400_rmse", "cat5_storm_mse", "spike_jump_mean")
+    }
+    s0_agg_20_24 = aggregate_runs(s0_runs_20_24, ref_s0=s0_ref_20_24_means)
+    s5_pe_agg_20_24 = aggregate_runs(s5_pe_runs_20_24, ref_s0=s0_ref_20_24_means)
+
+    jobs_fresh = [(an, km, sd, lr_bio) for an, km in arms for sd in fresh_seeds]
+    with ProcessPoolExecutor(max_workers=10) as ex:
+        res_fresh = list(ex.map(_run_law2b_kn_arm, jobs_fresh))
+    fresh_out = _aggregate_law2b_split(arm_names, res_fresh, s0_agg_20_24)
+
+    # Build honest cross-split attribution table (NoKN vs Primary-Selected Arm3 vs PostTrain-Only Arm5)
+    def _split_attribution(
+        split_arms: dict[str, Any],
+        s0_agg: dict[str, Any],
+        s5_pe_agg: dict[str, Any],
+    ) -> dict[str, Any]:
+        nokn = split_arms["2_NoKN_Control_lr008"]
+        arm3 = split_arms["3_InitPrePTQ_KN_lr008"]
+        arm5 = split_arms["5_PostTrainPrePTQ_KN_lr008"]
+        sel = split_arms[selected_arm]
+        return {
+            "S0_Standard_Baseline": _stage_agg_to_law2b_summary(s0_agg),
+            "S5_PerExpert_PreRescue_lr015": _stage_agg_to_law2b_summary(s5_pe_agg),
+            "2_NoKN_Control_lr008": {k: nokn[k] for k in ("macro", "rare", "t400", "cat5", "ptq4", "dptq4", "rot", "det", "ulp", "composite_gmean_vs_s0")},
+            "3_InitPrePTQ_KN_lr008": {k: arm3[k] for k in ("macro", "rare", "t400", "cat5", "ptq4", "dptq4", "rot", "det", "ulp", "composite_gmean_vs_s0")},
+            "5_PostTrainPrePTQ_KN_lr008": {k: arm5[k] for k in ("macro", "rare", "t400", "cat5", "ptq4", "dptq4", "rot", "det", "ulp", "composite_gmean_vs_s0")},
+            "primary_selected_arm_gmean": float(sel["composite_gmean_vs_s0"]),
+            "nokn_vs_s5_per_expert_gmean_delta": float(nokn["composite_gmean_vs_s0"] - float(s5_pe_agg["composite_gmean_vs_s0"])),
+            "posttrain_kn_vs_nokn_gmean_delta": float(arm5["composite_gmean_vs_s0"] - nokn["composite_gmean_vs_s0"]),
+            "posttrain_kn_vs_nokn_dptq4_pct": float(100.0 * (arm5["dptq4"] - nokn["dptq4"]) / nokn["dptq4"]),
+            "posttrain_kn_vs_nokn_rot_ratio": float(nokn["rot"] / max(arm5["rot"], 1e-30)),
+            "arm3_vs_nokn_dptq4_pct": float(100.0 * (arm3["dptq4"] - nokn["dptq4"]) / nokn["dptq4"]),
+        }
+
+    out: dict[str, Any] = {
+        "schema": "wc_opti.grand_fusion_law2b_rescue.v2_zero_peek",
+        "lr_bio": lr_bio,
+        "selection_protocol": {
+            "zero_peeking_enforced": True,
+            "selection_split": "primary_0_4",
+            "selection_metric": "composite_gmean_vs_s0",
+            "selected_arm": selected_arm,
+            "selected_arm_primary_gmean": float(primary_out[selected_arm]["composite_gmean_vs_s0"]),
+            "blind_10_14_status": "historical_r1_exposed_post_selection",
+            "fresh_blind_20_24_status": "truly_blind_single_shot_confirmatory_holdout",
+            "fresh_blind_20_24_seeds": fresh_seeds,
+            "fresh_blind_20_24_selected_arm_gmean": float(fresh_out[selected_arm]["composite_gmean_vs_s0"]),
+        },
+        "primary_0_4": primary_out,
+        "blind_10_14": hist_out,
+        "fresh_blind_20_24": fresh_out,
+        "fresh_blind_20_24_baselines": {
+            "S0_Standard_Baseline": s0_agg_20_24,
+            "S5_GRAND_CONVERGENCE_FULL_PreRescue_PerExpert": s5_pe_agg_20_24,
+        },
+        "honest_attribution": {
+            "primary_0_4": _split_attribution(
+                primary_out,
+                main_data["primary_0_4"]["S0_Standard_Baseline"],
+                main_data["primary_0_4"]["S5_GRAND_CONVERGENCE_FULL"],
+            ),
+            "blind_10_14": _split_attribution(
+                hist_out,
+                main_data["blind_10_14"]["S0_Standard_Baseline"],
+                main_data["blind_10_14"]["S5_GRAND_CONVERGENCE_FULL"],
+            ),
+            "fresh_blind_20_24": _split_attribution(
+                fresh_out,
+                s0_agg_20_24,
+                s5_pe_agg_20_24,
+            ),
+        },
+    }
+    out = _sanitize_json_obj(out)
+    det_sha = hashlib.sha256(json.dumps(out, sort_keys=True, indent=2, allow_nan=False).encode("utf-8")).hexdigest()
     out["deterministic_sha256"] = det_sha
     out_path = Path(__file__).resolve().parent / "grand_fusion_law2b_rescue_results.json"
-    out_path.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(out, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     return out
 
 
 if __name__ == "__main__":
     if "--rescue-only" in sys.argv:
         r_out = run_law2b_rescue_suite(lr_bio=0.008)
-        print(f"LAW2B_RESCUE_DONE det_sha256={r_out['deterministic_sha256']}")
+        sp = r_out["selection_protocol"]
+        print(
+            f"LAW2B_RESCUE_DONE selected={sp['selected_arm']} "
+            f"primary_gmean={sp['selected_arm_primary_gmean']:.6f} "
+            f"fresh_20_24_gmean={sp['fresh_blind_20_24_selected_arm_gmean']:.6f} "
+            f"det_sha256={r_out['deterministic_sha256']}"
+        )
     else:
         main()

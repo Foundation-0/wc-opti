@@ -11,6 +11,7 @@ Tests three exact-math diagnostics on frozen H200 Gemma-4-31B-it L20 data
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
@@ -310,7 +311,7 @@ def numerical_range_diagnostics(
     m_mat: Sequence[Sequence[float]],
     coarse_angles: int = 36,
 ) -> dict[str, float]:
-    """Exact numerical range W(M) diagnostics + Crouzeix-Palencia C=1+sqrt(2) check."""
+    """Numerical range W(M) diagnostics (36-angle support-function grid + golden-section refinement) + Crouzeix-Palencia C=1+sqrt(2) check."""
     n = len(m_mat)
     _require(n > 0 and len(m_mat[0]) == n, "numerical_range requires square matrix")
     mt = mat_transpose(m_mat)
@@ -331,7 +332,7 @@ def numerical_range_diagnostics(
     thetas = [math.pi * k / coarse_angles for k in range(coarse_angles + 1)]
     vals = [_hermitian_angle_lambda_max(h_mat, s_mat, th) for th in thetas]
 
-    # Golden-section refinement around top-2 local maxima on [0, pi]
+    # Golden-section refinement around top-3 coarse maxima on [0, pi]
     phi = 0.5 * (math.sqrt(5.0) - 1.0)
     best_idx = sorted(range(len(vals)), key=lambda i: vals[i], reverse=True)[:3]
     w_num = max(vals)
@@ -631,12 +632,54 @@ def build_synthetic_positive_control() -> dict[str, object]:
     }
 
 
-def main() -> int:
-    study_dir = Path(os.path.expanduser("~/Projects/expedition/studies/halo_loom_creative_prime"))
-    handoff_path = study_dir / "data" / "h200_w2_truss_handoff.json"
-    receipt_path = study_dir / "data" / "modal_h200_w2_receipt.json"
-    _require(handoff_path.is_file(), f"missing {handoff_path}")
-    _require(receipt_path.is_file(), f"missing {receipt_path}")
+def _resolve_input_files(input_dir: Path) -> tuple[Path, Path]:
+    """Locate required H200 L20 study JSON files under input_dir (or input_dir/data)."""
+    required = ("h200_w2_truss_handoff.json", "modal_h200_w2_receipt.json")
+    found: list[Path] = []
+    missing: list[str] = []
+    for fname in required:
+        direct = input_dir / fname
+        nested = input_dir / "data" / fname
+        if direct.is_file():
+            found.append(direct)
+        elif nested.is_file():
+            found.append(nested)
+        else:
+            missing.append(fname)
+    if missing:
+        raise FileNotFoundError(
+            "Missing required frozen H200 L20 study input file(s) "
+            f"{', '.join(missing)} in '{input_dir}' (checked '{input_dir}' and '{input_dir / 'data'}'). "
+            "Provide the directory containing h200_w2_truss_handoff.json and "
+            "modal_h200_w2_receipt.json via --input-dir <PATH> or L20_INPUT_DIR=<PATH>."
+        )
+    return found[0], found[1]
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Probe 1: EXP-GAUGESHADOW-WM-DNU (frozen H200 L20 + synthetic non-normal controls)."
+    )
+    parser.add_argument(
+        "--input-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Directory containing h200_w2_truss_handoff.json and modal_h200_w2_receipt.json "
+            "(or a 'data/' subdirectory with those files). Overrides L20_INPUT_DIR env var; "
+            "defaults to this script's directory."
+        ),
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    env_dir = os.environ.get("L20_INPUT_DIR", "").strip()
+    if args.input_dir is not None:
+        study_dir = args.input_dir
+    elif env_dir:
+        study_dir = Path(env_dir)
+    else:
+        study_dir = Path(__file__).resolve().parent
+
+    handoff_path, receipt_path = _resolve_input_files(study_dir)
 
     handoff = json.loads(handoff_path.read_text(encoding="utf-8"))
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))

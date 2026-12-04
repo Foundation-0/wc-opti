@@ -2,9 +2,9 @@
 
 - **Role:** `harmonic-gauge-probe` (Gauge Geometry & Optimization Probe Engineer)
 - **Execution Date:** 2026-12-04 | **Compute Cost:** `$0` CPU-only (`CUDA_VISIBLE_DEVICES=""`, zero GPU touch, `K-06` compliant)
-- **Script:** `$HOME/Projects/expedition/scratch/probe_harmonic_gauge_fix.py` (`sha256: 397ef7c762ff32badf94e63fb579046c3f6a441921cc0034690bf0783fab7b3e`)
-- **Raw 5-Seed Data:** `$HOME/Projects/expedition/scratch/harmonic_gauge_probe_results.json` (`sha256: 5942699a3fb647e10c3fd40395b919839fb8e4b60cbf7956abb750626c48e2c8`)
-- **Invocation:** `CUDA_VISIBLE_DEVICES="" $HOME/.venvs/aletheia-gpu/bin/python3 -W error -I -B $HOME/Projects/expedition/scratch/probe_harmonic_gauge_fix.py` (`0` bare asserts, `0` warnings, FP64 deterministic single-threaded BLAS, total runtime `280.6s`)
+- **Script:** `experiments/dec04_harmonic_gauge_e8/probe_harmonic_gauge_fix.py` (`sha256: 85804618a13c99d2ba01a74ff621b7bf2255faf6f6142d0c72a13f4a3094f986`)
+- **Raw 5-Seed Data:** `experiments/dec04_harmonic_gauge_e8/harmonic_gauge_probe_results.json` (`sha256: 161e7cec4c5515114d137e470ba42173a3150fb23b0a910e557fbf021455993c`)
+- **Invocation:** `CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 -W error -I -B experiments/dec04_harmonic_gauge_e8/probe_harmonic_gauge_fix.py` (`0` bare asserts, `0` warnings, FP64 deterministic single-threaded BLAS, total runtime `280.6s`)
 - **Ledger Isolation:** Zero edits to `frontier_portals.md`, `EXPERIMENTATION_QUEUE.md`, or `AUDIT_LOG.md`.
 
 ---
@@ -25,7 +25,7 @@
 ## 1. Exact Mathematical Formulation & Experimental Setup
 
 ### 1.1 Architecture & Exact Forward-Pass Symmetry Group $G_{\text{free}}$
-We evaluate a **4-layer Pre-RMSNorm Residual Mini-Transformer** (`34,896` FP64 parameters: $L=4$, $d_{\text{in}} = d_{\text{model}} = 32$, $n_{\text{heads}} = 2$, $d_{\text{head}} = 16$, $d_{\text{ff}} = 64$, $d_{\text{out}} = 16$, sequence length $T=4$, ReLU FFN, RMSNorm $\varepsilon = 10^{-6}$). Every linear input dimension (`16, 32, 64`) is an exact multiple of the Blackwell NVFP4 block size (`16`) and a power of 2 for exact RM(1,4) `bent_4` Walsh-Hadamard transforms.
+We evaluate a **4-layer Pre-RMSNorm Residual Mini-Transformer** (`34,896` FP64 parameters: $L=4$, $d_{\text{in}} = d_{\text{model}} = 32$, $n_{\text{heads}} = 2$, $d_{\text{head}} = 16$, $d_{\text{ff}} = 64$, $d_{\text{out}} = 16$, sequence length $T=4$, ReLU FFN, RMSNorm $\varepsilon = 10^{-6}$). Every linear input dimension (`16, 32, 64`) is an exact multiple of the Blackwell NVFP4 block size (`16`) and a power of 2 for exact orthogonal flat Walsh-Hadamard transforms (`n=16` RM(1,4) `bent_4`, `n=32` lifted flat Walsh-Hadamard).
 
 The network's exact forward-pass invariance group $G_{\text{free}}$ (preserving $f_\theta(x)$ to FP64 machine epsilon, $< 10^{-14}$) factors into four exact, zero-approximation operators:
 1. **RMSNorm-Linear Positive Diagonal Scaling** ($s \in \mathbb{R}_{>0}^{32}$):
@@ -47,10 +47,10 @@ The network's exact forward-pass invariance group $G_{\text{free}}$ (preserving 
 - **Arm B (`B_ugly`, High-Strain Control):** Perturbed strictly within $G_{\text{free}}$ via coordinate-concentrating eigenbases, realistic LLM-like RMSNorm spikes (`max_gamma_ratio = 53.3`), log-normal QK/VO shear, and alternating-layer ReLU neuron shear (`mean = 8.85×`, `max = 814×`).
 - **Arm C (`C_harmonic`, Harmonic Beauty Gauge):**
   1. *Exact Alternating Kempf-Ness Minimization* (12 sweeps): strictly minimizes total Frobenius energy $\mathcal{E}(\theta) = \frac{1}{2}\sum_p \|p\|_F^2$ via closed-form Riemannian geometric means $S^* = P^{-1/2}(P^{1/2} K P^{1/2})^{1/2} P^{-1/2}$ on every $(W_Q, W_K)$ and $(W_V, W_O)$ head (enforcing $\tilde{W}_Q \tilde{W}_Q^T = \tilde{W}_K \tilde{W}_K^T$ and $\tilde{W}_V \tilde{W}_V^T = \tilde{W}_O^T \tilde{W}_O$), exact geometric-mean balancing on every ReLU neuron ($\sqrt{\|\tilde{W}_1[j,:]\|^2 + \tilde{b}_1[j]^2} = \|\tilde{W}_2[:,j]\|$), and scalar RMSNorm balancing ($\|\gamma_\ell\|_2 = \|W_{\text{next}}\|_F$).
-  2. *Exact `bent_4` Orthogonal Equidistribution*: Global residual rotation $Q^* = B_{\text{bent4}, 32} U_{\text{act}, A}^T$ calibrated strictly on **Task A** pretraining activations (`128` samples, **zero Task B leakage**) plus per-head $R_{QK}^* = B_{\text{bent4}, 16} U_{QK}^T$ and $R_{VO}^* = B_{\text{bent4}, 16} U_{VO}^T$, where $B_{\text{bent4}}$ is the exact Maiorana-McFarland RM(1,4) bent-signed Walsh-Hadamard orthogonal matrix ($|(B)_{ij}| = 1/\sqrt{n}$).
+  2. *Exact Flat Walsh-Hadamard / `bent_4` Orthogonal Equidistribution*: Global residual rotation $Q^* = B_{\text{WHT}, 32} U_{\text{act}, A}^T$ calibrated strictly on **Task A** pretraining activations (`128` samples, **zero Task B leakage**) plus per-head $R_{QK}^* = B_{\text{bent4}, 16} U_{QK}^T$ and $R_{VO}^* = B_{\text{bent4}, 16} U_{VO}^T$. Here $B_{\text{bent4}, 16}$ is the exact 4-variable Maiorana-McFarland RM(1,4) bent-signed Walsh-Hadamard orthogonal matrix ($|B_{ij}| = 1/4$), while $B_{\text{WHT}, 32}$ (`FLAT_WHT_32`) is an orthogonal flat Walsh-Hadamard matrix in $\mathbb{R}^{32}$ lifted via `concat(signs16, -signs16)` ($|B_{ij}| = 1/\sqrt{32}$; note that no Boolean bent function exists in 5 odd variables).
   3. *Exact $S_{64}$ Hidden-Neuron Grouping*: Sorts balanced ReLU neurons by energy so each 16-element NVFP4/INT4 block of $W_2$ has minimal within-block dynamic range.
 - **Arm D (`D_rand_null`, Matched Random Null):** Random Haar orthogonal rotations ($Q_{\text{rand}}, R_{QK,\text{rand}}, R_{VO,\text{rand}}$) plus random log-normal diagonal scalings whose per-component log-RMS displacement norm **matches** Arm C's exact displacement distance in $G_{\text{free}}$.
-- **4 Mechanistic Ablations:** `C_wt_only` (100% data-free weight-only $Q^* = B_{\text{bent4},32} U_{\text{wt}}^T$), `C_diag_only` (Kempf-Ness diagonal/GL balancing only, no orthogonal rotation), `C_orth_only` (RMSNorm absorption + Task-A `bent_4` only, no Kempf-Ness balancing), and `D_haar_only` (RMSNorm absorption + pure Haar orthogonal rotation, zero random diagonal shear).
+- **4 Mechanistic Ablations:** `C_wt_only` (100% data-free weight-only $Q^* = B_{\text{WHT},32} U_{\text{wt}}^T$), `C_diag_only` (Kempf-Ness diagonal/GL balancing only, no orthogonal rotation), `C_orth_only` (RMSNorm absorption + Task-A flat WHT/`bent_4` only, no Kempf-Ness balancing), and `D_haar_only` (RMSNorm absorption + pure Haar orthogonal rotation, zero random diagonal shear).
 
 ---
 

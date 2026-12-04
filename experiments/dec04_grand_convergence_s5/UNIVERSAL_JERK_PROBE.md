@@ -1,8 +1,9 @@
 # Universal Minimum-Jerk Principles Across Deep Learning: 5-Seed `$0` CPU Benchmark & Exact Conservation Report
 
 **Role:** Higher-Order Trajectory & Depth Geometry Engineer (`universal-jerk-probe`)  
-**Benchmark Script:** [`probe_universal_jerk.py`](file://$HOME/Projects/expedition/scratch/probe_universal_jerk.py)  
-**Raw 5-Seed Data:** [`universal_jerk_probe_results.json`](file://$HOME/Projects/expedition/scratch/universal_jerk_probe_results.json)  
+**Benchmark Script:** [`probe_universal_jerk.py`](probe_universal_jerk.py)  
+**Raw 5-Seed Data:** [`universal_jerk_probe_results.json`](universal_jerk_probe_results.json)  
+**Formal Lean Package:** [`../../lean/UniversalJerkConservation.lean`](../../lean/UniversalJerkConservation.lean)  
 **Governance:** Strict `$0` CPU-only (`CUDA_VISIBLE_DEVICES=""`, `cuda_available=False`, K-06 zero GPU touch), `0` bare `assert`s (AST-verified), clean under `python3 -W error -I -B` and `-W error -I -O -B`, `0` ledger edits (`frontier_portals.md`, `EXPERIMENTATION_QUEUE.md`, `AUDIT_LOG.md` untouched), disjoint calibration seed `99`, locked held-out test seeds `[0, 1, 2, 3, 4]`, exact two-sided paired Wilcoxon signed-rank `p`-values (`n=5`), total wall time `609.53s`.
 
 ---
@@ -200,91 +201,18 @@ All 8 exact identities were verified to double-precision machine accuracy inside
 | Euler–Maclaurin left-Euler error ($N=4, 8, 16$) | Cubic $=1/N^2$, Min-Jerk $=1/N^4$ (`16×, 64×, 256×`) | Exact to `< 1e-14` (`0.0625` vs `0.003906` at $N=4$) | `PASS` |
 
 ### 6.2 Triggered Pure-`Init` Lean `4.36.0` Theorem Package (`2/3` Empirical Mechanisms Passed!)
-Because **`2/3` empirical mechanisms passed** the strict kill gate (`M1a PreNorm Depth-Jerk` `5/5` + `M2 AdamW_JerkBrake` `5/5` across `2A & 2C`, plus `M1c Law-2b C2Vent` `5/5` and `M3` `5/5` on 4-step Euler), we specify and **machine-checked in local Lean `4.36.0`** (`0` Mathlib imports, `0` `sorry`, `0` custom axioms — only Lean's standard `[propext, Classical.choice, Quot.sound]` via Pure-`Init` `grind` and `[]` on `decide`) the cleanest exact 8-theorem Pure-`Init` package (`UniversalJerkConservation.lean`):
+Because **`2/3` empirical mechanisms passed** the strict kill gate (`M1a PreNorm Depth-Jerk` `5/5` + `M2 AdamW_JerkBrake` `5/5` across `2A & 2C`, plus `M1c Law-2b C2Vent` `5/5` and `M3` `5/5` on 4-step Euler), we formalized and **machine-checked in local Lean `4.36.0`** (`0` Mathlib imports, `0` `sorry`, `0` `axiom`, `0` `admit`, `0` `native_decide`, `0` `grind`, **`0` `Classical.choice`** — verified via `leanchecker --fresh RC=0` and `../../lean/VerifyUniversalJerkAxioms.lean`: `1` literal `[]` on `c1Kink_jerk_pos` + `7` `[propext, Quot.sound]`) the choice-free 8-theorem Pure-`Init` package shipped at [`../../lean/UniversalJerkConservation.lean`](../../lean/UniversalJerkConservation.lean) (`359` lines, `sha256: 1eb0640394b4433d7b4ca91e4b8be6dc075284f8ab860e0bf4ef06cf00b41975`):
 
-```lean
-namespace UniversalJerk
+- **1. `quad_d2_eq_two_a`** (`[propext, Quot.sound]`): `d2 (fun k => a * k * k + b * k + c) t = 2 * a` (explicit `Int` ring-shift + `omega`, zero `grind`).
+- **2. `quad_d3_zero`** (`[propext, Quot.sound]`): `d3 (fun k => a * k * k + b * k + c) t = 0`.
+- **3. `d3_zero_implies_quad`** (`[propext, Quot.sound]`): exact converse on `Nat` via strong induction (`Nat.strongRecOn`) + `quad_d3_zero` + `omega`.
+- **4. `c1Kink_jerk_pos`** (**literal `[]`**): `d3 c1Kink (-2)^2 + d3 c1Kink (-1)^2 = 2` (`by decide`).
+- **5. `sawtooth_amplification`** (`[propext, Quot.sound]`): `d1^2 = 4 ∧ d2^2 = 16 ∧ d3^2 = 64` for stride-2 `sawtooth` (proved via `t % 2` case split + `ite_true_eq`/`ite_false_eq`).
+- **6. `quintic_euler_lagrange_zero`** (`[propext, Quot.sound]`): `d6 (fun k => c0 + c1*k + ... + c5*k^5) t = 0` (proved via `d6_add`, `d6_mul_left`, `d6_pow2..5` explicit binomial shifts + `omega`).
+- **7. `discrete_euler_lagrange_impulse`** (`[propext, Quot.sound]`): exact summation-by-parts identity `∑ d3 u * d3 (deltaBasis k) = -d6 u (k - 3)`.
+- **8. `parseval_whitenoise_obstruction`** (`[propext, Quot.sound]`): cleared-denominator inequality `(q + p)*(q + p) > (q - p)*(q + 3*p)` for `0 < p` (note: algebraically holds for all `p > 0` regardless of `p < q`, representing `alpha = p/q > 0`).
 
-def d1 (u : Int → Int) (t : Int) : Int := u (t + 1) - u t
-def d2 (u : Int → Int) (t : Int) : Int := u (t + 2) - 2 * u (t + 1) + u t
-def d3 (u : Int → Int) (t : Int) : Int := u (t + 3) - 3 * u (t + 2) + 3 * u (t + 1) - u t
-def d6 (u : Int → Int) (t : Int) : Int :=
-  u (t + 6) - 6 * u (t + 5) + 15 * u (t + 4) - 20 * u (t + 3)
-  + 15 * u (t + 2) - 6 * u (t + 1) + u t
-
-/-- 1. Expressive curvature preservation: quadratics keep non-zero acceleration 2a. -/
-theorem quad_d2_eq_two_a (a b c t : Int) :
-    d2 (fun k => a * k * k + b * k + c) t = 2 * a := by
-  unfold d2; grind
-
-/-- 2. Forward kernel: every discrete parabola has exact zero 3rd-order jerk. -/
-theorem quad_d3_zero (a b c t : Int) :
-    d3 (fun k => a * k * k + b * k + c) t = 0 := by
-  unfold d3; grind
-
-/-- 3. Exact converse: Delta^3 u = 0 everywhere implies u is uniquely quadratic on Nat. -/
-theorem d3_zero_implies_quad (u : Int → Int) (h : ∀ t : Int, d3 u t = 0) :
-    ∀ n : Nat,
-      2 * u (Int.ofNat n) =
-        (u 2 - 2 * u 1 + u 0) * (Int.ofNat n) * (Int.ofNat n)
-        + (-u 2 + 4 * u 1 - 3 * u 0) * (Int.ofNat n)
-        + 2 * u 0 := by
-  intro n
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-    match n with
-    | 0 => grind
-    | 1 => grind
-    | 2 => grind
-    | k + 3 =>
-      have hk0 := ih k (by omega)
-      have hk1 := ih (k + 1) (by omega)
-      have hk2 := ih (k + 2) (by omega)
-      have hd := h (Int.ofNat k)
-      unfold d3 at hd
-      grind
-
-/-- 4. Non-vacuity witness: C^1 piecewise-quadratic kink has strictly positive jerk energy E3 = 2. -/
-def c1Kink (t : Int) : Int := if t ≤ 0 then 0 else t * t
-
-theorem c1Kink_jerk_pos :
-    d3 c1Kink (-2) * d3 c1Kink (-2) + d3 c1Kink (-1) * d3 c1Kink (-1) = 2 := by
-  decide
-
-/-- 5. Spectral kink targeting: stride-2 Anthill sawtooth (-1)^t has exact 64x jerk vs 16x acc / 4x vel. -/
-def sawtooth (t : Int) : Int := if t % 2 = 0 then 1 else -1
-
-theorem sawtooth_amplification (t : Int) :
-    d1 sawtooth t * d1 sawtooth t = 4 ∧
-    d2 sawtooth t * d2 sawtooth t = 16 ∧
-    d3 sawtooth t * d3 sawtooth t = 64 := by
-  unfold d1 d2 d3 sawtooth; grind
-
-/-- 6. Flash-Hogan quintic polynomials lie in the exact kernel of the 6th-order Euler-Lagrange operator -d6. -/
-theorem quintic_euler_lagrange_zero (c0 c1 c2 c3 c4 c5 t : Int) :
-    d6 (fun k => c0 + c1 * k + c2 * k^2 + c3 * k^3 + c4 * k^4 + c5 * k^5) t = 0 := by
-  unfold d6; grind
-
-/-- 7. Exact Discrete Euler-Lagrange Summation-by-Parts Identity on impulse test basis e_k. -/
-def deltaBasis (k t : Int) : Int := if t = k then 1 else 0
-
-theorem discrete_euler_lagrange_impulse (u : Int → Int) (k : Int) :
-    d3 u (k - 3) * d3 (deltaBasis k) (k - 3)
-    + d3 u (k - 2) * d3 (deltaBasis k) (k - 2)
-    + d3 u (k - 1) * d3 (deltaBasis k) (k - 1)
-    + d3 u k * d3 (deltaBasis k) k
-    = -d6 u (k - 3) := by
-  unfold d3 d6 deltaBasis; grind
-
-/-- 8. Parseval White-Noise Obstruction for Proximal AdamW-Jerk vs Acc-Damp (cleared denominators):
-    For any p > 0 and q > p (alpha = p/q in (0,1)), (1+alpha)/(1+3*alpha) > (1-alpha)/(1+alpha). -/
-theorem parseval_whitenoise_obstruction (p q : Int) (hp : 0 < p) (_hpq : p < q) :
-    (q + p) * (q + p) > (q - p) * (q + 3 * p) := by
-  have hpos : 0 < p * p := Int.mul_pos hp hp
-  grind
-
-end UniversalJerk
-```
+*(Full verified source: [`../../lean/UniversalJerkConservation.lean`](../../lean/UniversalJerkConservation.lean); live axiom audit: [`../../lean/VerifyUniversalJerkAxioms.lean`](../../lean/VerifyUniversalJerkAxioms.lean).)*
 
 ---
 

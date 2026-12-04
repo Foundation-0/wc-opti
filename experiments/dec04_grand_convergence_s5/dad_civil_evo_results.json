@@ -2509,7 +2509,7 @@
         "G_exact": 0.08333333,
         "G_mc": 0.08325104,
         "dim": 1,
-        "gain_vs_Z_dB": -0.0,
+        "gain_vs_Z_dB": 0.0,
         "gain_vs_Z_pct": 0.0,
         "rel_err_pct": 0.0987
       }

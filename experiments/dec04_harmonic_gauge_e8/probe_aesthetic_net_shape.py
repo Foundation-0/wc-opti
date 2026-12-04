@@ -816,6 +816,19 @@ def paired_stats(vals: list[float], base: list[float], lower_is_better: bool) ->
     }
 
 
+def _sanitize_json_finite(obj: Any) -> Any:
+    """Normalize signed -0.0 -> 0.0 and reject non-finite floats before RFC-8259 serialization."""
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float in JSON output: {obj!r}")
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_finite(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_finite(v) for v in obj]
+    return obj
+
+
 def main() -> None:
     _require(not torch.cuda.is_available(), "K-06 VIOLATION: CUDA must be disabled")
     torch.set_num_threads(4)
@@ -918,7 +931,7 @@ def main() -> None:
     }
 
     out_path = Path(__file__).resolve().parent / "aesthetic_net_shape_results.json"
-    out_bytes = (json.dumps(summary, indent=2) + "\n").encode("utf-8")
+    out_bytes = (json.dumps(_sanitize_json_finite(summary), indent=2, allow_nan=False) + "\n").encode("utf-8")
     out_path.write_bytes(out_bytes)
     sha = hashlib.sha256(out_bytes).hexdigest()
 

@@ -1,0 +1,21 @@
+# Dec-04 Third-Derivative (`D³`) Principle & Super-Convergence Forge (`T1`–`T3`)
+
+> **Status:** `[PRE-AUDIT / TEAM-OPEN]` — Strictly CPU-only (`$0.00`), `WEIGHTS=0`, `0` bare `assert`s, `3x -I` bit-exact (`-I -B`, `-I -O -B`, `-I -B -W error`), and zero-peeking (`0..4` primary selection ONLY -> `10..14` held-out blind & `20..24` fresh blind).
+
+## Key Verified Findings
+- **The Third-Derivative (`D³`) Principle (`D3_PRINCIPLE_EXPEDITION.md`, `probe_d3_principle.py`, `d3_principle_results.json`, `PAYLOAD_SHA256=29930c257bccad7775079d3d479149a6c29244f35c7adc29d5febc6a3f9e0802`):**
+  - **Analytical & Structural Duality:** `D²` objects (Hessian, Fisher metric, covariance, circular curvature, GVD `β₂`) are even, symmetric, and stationary; `D³` isolates asymmetry/skewness, curvature drift (`M₃ = |D³L|/(D²L)^{3/2}`), `G³` bend transitions, and projective/3D/cyclic obstructions before hitting `D⁴` Snap's exact `[1, 2, 6, 20, 70]` (`70/20 = 3.5x`) finite-difference noise variance wall & `4x` Nyquist power wall.
+  - **`J_q`-GARL Pre-Cliff Early Warning (`AUROC 0.9918` primary / `0.9976` blind, `+11.8/+12.3` steps lead)** vs blind `D¹`, `D²`, raw `Δ³θ`, and `D⁴` Snap (`lead <= 0.75`); **`P431` `-S`-only `D³_κ₃(T,T,A)`** `#1` (`AUROC 1.000`, `55.80/56.28` steps vs `D⁴ 44.52/48.24`); **spherical `3`-designs** (`D₄/E₈/BW₁₆` exact `0/1` cubic tensor vs `-512` `ℤ¹` `INT4`, `3.5–3.95x` total loss cut & `23–8,120x` lower cubic bias at `4.0 bpw`); **`OptiFab` `G³` bends** (`-6.25%` lower `κ_max` AND `+9.33 dB` peak / `+10.77 dB` mean cleaner vs `G²` clothoid, while `G⁴` pays `+16.7%` `κ_max` tax); **`4/4` honest boundaries** (`T≡0` null, raw `Δ³` `SNR=0.28` at `σ=0.01`, `ReLU` `7.66e7x` error vs `SiLU`, permanent cold-start braking `PARTIAL/FALSIFIED`).
+  - Companion Pure-`Init` Lean `4.36.0` package (`13/13` literal `[]` axioms, `leanchecker --fresh RC=0`) lives in `wc-spec/experiments/dec04_d3_principle_lean/`.
+- **Super-Convergence Forge `T1–T3` (`SUPER_CONVERGENCE_MAP_DEC04_V2.md`, `probe_super_convergences.py`, `super_convergences_results.json`, `canonical_payload_sha256=0bdf5380...` self-test / full JSON `sha256: 4c419cad99b350da...`):**
+  - **`T1` (`PARTIAL_PASS`):** `Hodge-Curl + D³ + DetReduce-TSD + Plant Ca²⁺/JerkBrake` (`A4`) cuts `-S`-only undetected surge `-94.7%` (`10..14`) / `-91.2%` (`20..24`), steady hack `-73.6%` / `-66.2%`, and cyclic oscillation `-32.6%` / `-20.5%` (`10/10` blind wins vs `A2,A3`) with `0.000` benign tax and `D³` `AUROC 1.000 / FPR 0.00` (`55.2/45.2` steps vs `D⁴` `0.800` on `20..24`), while proving clean RL alone (`A3`) raises proxy surge unless paired with `A4`/Oracle-Lock.
+  - **`T2` (`PARTIAL_PASS`):** Gauge-Respecting `PostTrain-KN` (`B2`) keeps `max|Δf₀| <= 1.65e-14` (`15/15`, curing tied `ln_f` & Snowflake/RoPE obstructions where naive `B1` hits `2.08–2.83`) and sweeps `B0`/`B1` `15/15` (`ΔPTQ4 -77.7%..-93.3%`, `wMSE -86%`), while `B3a/B3b` cut `wMSE` `-31%..-47%` yet target large-`d` heavy-tailed matrices (`T3`).
+  - **`T3` (`PASS_TOWER__HONEST_PARTIAL_50_TO_70PCT`):** Exact `int`/`Fraction` oracle (`100% PASS`) + `15/15` monotonic `4.000 bpw` tower `Z1 > Z1+H64 > D₄+H64 > E₈+H64 > BW16+H64` (`max_rt_err=0.0`, `>900x` cubic-skew cut); 4-lane `D₄+H64` (`uint16`) captures `64.61%` / `61.92%` of `E₈+H64` extra lattice gain (`98.5%` of total gain over `Z1` at `2.2x` cheaper decode, `0 B` LUT).
+
+## Local CPU Verification (`3x -I`)
+```bash
+CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 python3 -I -B experiments/dec04_d3_and_super_convergence/probe_d3_principle.py
+CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 /path/to/venv/bin/python3 -I -B experiments/dec04_d3_and_super_convergence/probe_super_convergences.py --self-test
+```
+
+*(Repo-hygiene provenance: `probe_d3_principle.py`, `d3_principle_results.json`, and `super_convergences_results.json` are bit-identical to pre-staging receipts `15edb443...`, `733616ad...`, and `4c419cad...`. `probe_super_convergences.py` has only its docstring line-4 internal policy tag scrubbed from `d2f37556...` -> `54461fe0...`, and `D3_PRINCIPLE_EXPEDITION.md` / `SUPER_CONVERGENCE_MAP_DEC04_V2.md` had internal path/tag nomenclature scrubbed for `check_submission_readiness.py` compliance. All file digests are pinned in `SHA256SUMS`.)*

@@ -1,0 +1,3 @@
+/usr/local/cuda-13.2/bin/ptxas
+/usr/local/cuda-13.2/bin/cuobjdump
+/usr/local/cuda-13.2/bin/ncu

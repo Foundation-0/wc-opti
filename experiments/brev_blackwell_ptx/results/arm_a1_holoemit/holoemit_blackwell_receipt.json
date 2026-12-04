@@ -1,0 +1,129 @@
+{
+  "hardware": {
+    "compute_cap": "12.0",
+    "cuobjdump_path": "/usr/local/cuda-13.2/bin/cuobjdump",
+    "driver_version": "595.112.07",
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "memory_total": "97887 MiB",
+    "ncu_path": "/usr/local/cuda-13.2/bin/ncu",
+    "ncu_version": "NVIDIA (R) Nsight Compute Command Line Profiler\nCopyright (c) 2018-2026 NVIDIA Corporation\nVersion 2026.1.0.0 (build 37166530) (public-release)",
+    "ptxas_path": "/usr/local/cuda-13.2/bin/ptxas",
+    "ptxas_version": "ptxas: NVIDIA (R) Ptx optimizing assembler\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Mon_Mar_02_09:52:23_PM_PST_2026\nCuda compilation tools, release 13.2, V13.2.51\nBuild cuda_13.2.r13.2/compiler.37434383_0",
+    "sm_arch": "sm_120"
+  },
+  "lean_body_sha256": {
+    "holo_a16_folded_parity": "890fcb516638d35898150168228515ad4ca1d3473fe5902bdcc42020c27c5a0f",
+    "holo_a16_secded_heal": "cd4dc003dbb84121204ff31cf210a5be486bfe595a8fb7ef4ff7596c896e9246",
+    "holo_a16_syndrome": "078eaa83ff55e188661d48cafb9e1442a7c2338d815ba287777ca452260c1194"
+  },
+  "live_execution": {
+    "bit_exact_parity": true,
+    "exhaustive_65536_mismatches": 0,
+    "exhaustive_65536_total_evals": 196608,
+    "fnv64_expected": "efff5bc400f37d25",
+    "fnv64_gpu": "efff5bc400f37d25",
+    "unmodified_mismatches": 0,
+    "unmodified_stratified_words_tested": 3072
+  },
+  "schema": "holoemit_blackwell_silicon.v1",
+  "throughput_16m_words": {
+    "holo_a16_folded_parity": {
+      "dram_gb_per_s": 2727.67,
+      "giga_words_per_s": 340.959,
+      "median_ms": 0.04921,
+      "n_elems": 16777216,
+      "rw_bytes": 134217728
+    },
+    "holo_a16_secded_heal": {
+      "dram_gb_per_s": 2662.65,
+      "giga_words_per_s": 332.832,
+      "median_ms": 0.05041,
+      "n_elems": 16777216,
+      "rw_bytes": 134217728
+    },
+    "holo_a16_syndrome": {
+      "dram_gb_per_s": 2735.12,
+      "giga_words_per_s": 341.89,
+      "median_ms": 0.04907,
+      "n_elems": 16777216,
+      "rw_bytes": 134217728
+    }
+  },
+  "unmodified_ptx_compile_and_sass": {
+    "cubin_sha256": "c510e4b1968bcdee70cb77278107ed51f017b5db1e3a4ba91d4f0d32397a0a40",
+    "entries": {
+      "holo_a16_folded_parity": {
+        "registers": 8,
+        "spill_loads_bytes": 0,
+        "spill_stores_bytes": 0,
+        "stack_bytes": 0
+      },
+      "holo_a16_secded_heal": {
+        "registers": 10,
+        "spill_loads_bytes": 0,
+        "spill_stores_bytes": 0,
+        "stack_bytes": 0
+      },
+      "holo_a16_syndrome": {
+        "registers": 8,
+        "spill_loads_bytes": 0,
+        "spill_stores_bytes": 0,
+        "stack_bytes": 0
+      }
+    },
+    "ok": true,
+    "ptx_sha256": "725bbc64eff05e9d0baa4a028752c4d4d00211be92b1ba26dabbf8c13d9395fc",
+    "ptxas_log": "ptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'holo_a16_secded_heal' for 'sm_120'\nptxas info    : Function properties for holo_a16_secded_heal\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 10 registers, used 0 barriers\nptxas info    : Compile time = 2.269 ms\nptxas info    : Compiling entry function 'holo_a16_syndrome' for 'sm_120'\nptxas info    : Function properties for holo_a16_syndrome\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 8 registers, used 0 barriers\nptxas info    : Compile time = 1.188 ms\nptxas info    : Compiling entry function 'holo_a16_folded_parity' for 'sm_120'\nptxas info    : Function properties for holo_a16_folded_parity\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 8 registers, used 0 barriers\nptxas info    : Compile time = 0.749 ms",
+    "returncode": 0,
+    "sass_stats": {
+      "LDL": 0,
+      "LOP3_LUT": 21,
+      "POPC": 6,
+      "STL": 0,
+      "ULOP3_LUT": 9,
+      "UPOPC": 4,
+      "sass_sha256": "d1db9e924e978b950c2eacb650d0d647f3f619c1efe2e23fd26b6f00c3b8b4a0",
+      "total_sass_insns": 120
+    },
+    "sm_arch": "sm_120"
+  },
+  "vectorized_exact_body_ptx_compile_and_sass": {
+    "cubin_sha256": "ef6b048d02cc4c5f29efa9e69bc3f344bcf60e524a1194bc92447b290edf4fd9",
+    "entries": {
+      "holo_a16_folded_parity_vec": {
+        "registers": 12,
+        "spill_loads_bytes": 0,
+        "spill_stores_bytes": 0,
+        "stack_bytes": 0
+      },
+      "holo_a16_secded_heal_vec": {
+        "registers": 12,
+        "spill_loads_bytes": 0,
+        "spill_stores_bytes": 0,
+        "stack_bytes": 0
+      },
+      "holo_a16_syndrome_vec": {
+        "registers": 14,
+        "spill_loads_bytes": 0,
+        "spill_stores_bytes": 0,
+        "stack_bytes": 0
+      }
+    },
+    "ok": true,
+    "ptx_sha256": "015118ef6f7503eb90673c83a196df160e7b457fdb88693007365a0ede95d2c5",
+    "ptx_version_used": "8.7",
+    "ptxas_log": "ptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'holo_a16_secded_heal_vec' for 'sm_120'\nptxas info    : Function properties for holo_a16_secded_heal_vec\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 12 registers, used 0 barriers\nptxas info    : Compile time = 2.299 ms\nptxas info    : Compiling entry function 'holo_a16_syndrome_vec' for 'sm_120'\nptxas info    : Function properties for holo_a16_syndrome_vec\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 14 registers, used 0 barriers\nptxas info    : Compile time = 1.542 ms\nptxas info    : Compiling entry function 'holo_a16_folded_parity_vec' for 'sm_120'\nptxas info    : Function properties for holo_a16_folded_parity_vec\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 12 registers, used 0 barriers\nptxas info    : Compile time = 1.118 ms",
+    "returncode": 0,
+    "sass_stats": {
+      "LDL": 0,
+      "LOP3_LUT": 30,
+      "POPC": 10,
+      "STL": 0,
+      "ULOP3_LUT": 0,
+      "UPOPC": 0,
+      "sass_sha256": "26a35886043f5a2c2344db61111c32b63444a4e78347f175e1233272dfe9f292",
+      "total_sass_insns": 144
+    },
+    "sm_arch": "sm_120"
+  }
+}

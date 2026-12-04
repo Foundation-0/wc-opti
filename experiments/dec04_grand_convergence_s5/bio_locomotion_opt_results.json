@@ -1,0 +1,1320 @@
+{
+  "benchmarks": [
+    {
+      "dim": 16,
+      "grad_budget": 2000,
+      "landscape": "L1_Rosenbrock_Rot_K1e4",
+      "metric": "final_clean_loss",
+      "optimizers": {
+        "AdamW": {
+          "cal_best_cfg": {
+            "lr": 0.1,
+            "wd": 0.001
+          },
+          "cal_mean_score": 0.008598316404324569,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.1,
+            "wd": 0.001
+          },
+          "oracle_test_mean": 0.0064732197870912556,
+          "test_clean_mean": 0.0064732197870912556,
+          "test_mean": 0.0064732197870912556,
+          "test_median": 0.005659549663743134,
+          "test_scores": [
+            0.006200154106685207,
+            0.011750135905612958,
+            0.0032109139336758442,
+            0.005659549663743134,
+            0.005545345325739139
+          ],
+          "test_std": 0.003165677579706162
+        },
+        "Nesterov": {
+          "cal_best_cfg": {
+            "lr": 0.001
+          },
+          "cal_mean_score": 0.0401557939106196,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.001
+          },
+          "oracle_test_mean": 0.03873573053470423,
+          "test_clean_mean": 0.03873573053470423,
+          "test_mean": 0.03873573053470423,
+          "test_median": 0.03935115414443464,
+          "test_scores": [
+            0.037783467723108914,
+            0.036344070822264846,
+            0.03943939847330878,
+            0.03935115414443464,
+            0.040760561510403935
+          ],
+          "test_std": 0.0017029882493604924
+        },
+        "NormMom_Null": {
+          "cal_best_cfg": {
+            "lr": 0.001
+          },
+          "cal_mean_score": 0.00014522120171365474,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.001
+          },
+          "oracle_test_mean": 0.00034262471592204965,
+          "test_clean_mean": 0.00034262471592204965,
+          "test_mean": 0.00034262471592204965,
+          "test_median": 0.00022666140859806304,
+          "test_scores": [
+            0.0005116029363982837,
+            0.00022666140859806304,
+            0.0002258848274980438,
+            0.00011449955073940317,
+            0.0006344748563764546
+          ],
+          "test_std": 0.00021957169937343192
+        },
+        "OpA_Snake_SubRiem": {
+          "cal_best_cfg": {
+            "lr": 0.001
+          },
+          "cal_mean_score": 0.00035536971299305605,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.001
+          },
+          "oracle_test_mean": 0.0004369862950699643,
+          "test_clean_mean": 0.0004369862950699643,
+          "test_mean": 0.0004369862950699643,
+          "test_median": 0.00031982721790018613,
+          "test_scores": [
+            0.00010916037550139123,
+            0.0009629108105232289,
+            0.00010111740159132453,
+            0.00031982721790018613,
+            0.0006919156698336904
+          ],
+          "test_std": 0.00037933810070404076
+        },
+        "OpB_Null_Scallop": {
+          "cal_best_cfg": {
+            "lr": 0.003
+          },
+          "cal_mean_score": 0.11442879312167742,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.003
+          },
+          "oracle_test_mean": 0.12642412315566673,
+          "test_clean_mean": 0.12642412315566673,
+          "test_mean": 0.12642412315566673,
+          "test_median": 0.1265962092777635,
+          "test_scores": [
+            0.1265962092777635,
+            0.13216981548326595,
+            0.12035512250039519,
+            0.12918568887973186,
+            0.12381377963717724
+          ],
+          "test_std": 0.0045911736365386105
+        },
+        "OpB_Purcell_Gauge": {
+          "cal_best_cfg": {
+            "lr": 0.01
+          },
+          "cal_mean_score": 0.022788308952158144,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.01
+          },
+          "oracle_test_mean": 0.03278678798639004,
+          "test_clean_mean": 0.03278678798639004,
+          "test_mean": 0.03278678798639004,
+          "test_median": 0.03025687839185573,
+          "test_scores": [
+            0.025576355411554966,
+            0.010521418269149273,
+            0.04125025243035792,
+            0.056329035429032295,
+            0.03025687839185573
+          ],
+          "test_std": 0.01717560125703818
+        },
+        "OpC_Strouhal_Spiral_Cheetah": {
+          "cal_best_cfg": {
+            "lr": 0.001
+          },
+          "cal_mean_score": 5.7511725306907225e-06,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.001
+          },
+          "oracle_test_mean": 3.674919413456739e-05,
+          "test_clean_mean": 3.674919413456739e-05,
+          "test_mean": 3.674919413456739e-05,
+          "test_median": 1.1959902601942144e-05,
+          "test_scores": [
+            1.058809485538798e-05,
+            1.1959902601942144e-05,
+            2.010527043184778e-05,
+            8.211281249720864e-07,
+            0.00014027157465868698
+          ],
+          "test_std": 5.827444011523614e-05
+        },
+        "SGD+Mom": {
+          "cal_best_cfg": {
+            "lr": 0.003
+          },
+          "cal_mean_score": 0.00023003584544920025,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 1,
+          "oracle_test_cfg": {
+            "lr": 0.001
+          },
+          "oracle_test_mean": 0.030628169728833234,
+          "test_clean_mean": null,
+          "test_mean": null,
+          "test_median": 0.0006746282100773271,
+          "test_scores": [
+            0.0002973511560064961,
+            0.0006174602323925806,
+            0.0007317961877620737,
+            null,
+            0.000914917845805623
+          ],
+          "test_std": null
+        }
+      },
+      "verdicts": {
+        "OpA_Snake_SubRiem": {
+          "beats_oracle_LR_AdamW_and_Nesterov": true,
+          "mean_ratio_vs_AdamW": 0.06750679096998873,
+          "mean_ratio_vs_Nesterov": 0.011281219923771884,
+          "mean_ratio_vs_NormMom_Null": 1.2754079748566147,
+          "verdict": "PASS",
+          "wins_vs_AdamW": "5/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "5/5",
+          "wins_vs_Nesterov": "5/5",
+          "wins_vs_NormMom_Null": "2/5",
+          "wins_vs_OpB_Null_Scallop": "5/5",
+          "wins_vs_SGD+Mom": "4/5"
+        },
+        "OpB_Purcell_Gauge": {
+          "beats_oracle_LR_AdamW_and_Nesterov": false,
+          "mean_ratio_vs_AdamW": 5.064989149877575,
+          "mean_ratio_vs_Nesterov": 0.8464223478892595,
+          "mean_ratio_vs_NormMom_Null": 95.6930030519145,
+          "verdict": "FALSIFIED",
+          "wins_vs_AdamW": "1/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "1/5",
+          "wins_vs_Nesterov": "3/5",
+          "wins_vs_NormMom_Null": "0/5",
+          "wins_vs_OpB_Null_Scallop": "5/5",
+          "wins_vs_SGD+Mom": "1/5"
+        },
+        "OpC_Strouhal_Spiral_Cheetah": {
+          "beats_oracle_LR_AdamW_and_Nesterov": true,
+          "mean_ratio_vs_AdamW": 0.005677112062199986,
+          "mean_ratio_vs_Nesterov": 0.0009487156593482327,
+          "mean_ratio_vs_NormMom_Null": 0.10725786093881266,
+          "verdict": "PASS",
+          "wins_vs_AdamW": "5/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "5/5",
+          "wins_vs_Nesterov": "5/5",
+          "wins_vs_NormMom_Null": "5/5",
+          "wins_vs_OpB_Null_Scallop": "5/5",
+          "wins_vs_SGD+Mom": "5/5"
+        }
+      }
+    },
+    {
+      "dim": 16,
+      "grad_budget": 2000,
+      "landscape": "L2_Noisy_Saddle_Plateau",
+      "metric": "final_clean_loss",
+      "optimizers": {
+        "AdamW": {
+          "cal_best_cfg": {
+            "lr": 0.1,
+            "wd": 0.0
+          },
+          "cal_mean_score": 0.038933821044311784,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.1,
+            "wd": 0.0
+          },
+          "oracle_test_mean": 0.03959275526997351,
+          "test_clean_mean": 0.03959275526997351,
+          "test_mean": 0.03959275526997351,
+          "test_median": 0.04080318305741837,
+          "test_scores": [
+            0.02117693117209791,
+            0.04080318305741837,
+            0.0245900611864761,
+            0.06422336506124479,
+            0.04717023587263039
+          ],
+          "test_std": 0.017534064655471592
+        },
+        "Nesterov": {
+          "cal_best_cfg": {
+            "lr": 0.03
+          },
+          "cal_mean_score": 0.017062891268097735,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.03
+          },
+          "oracle_test_mean": 0.015168406516829302,
+          "test_clean_mean": 0.015168406516829302,
+          "test_mean": 0.015168406516829302,
+          "test_median": 0.014123910426678009,
+          "test_scores": [
+            0.009221698811611952,
+            0.020939004129684795,
+            0.010603215817449024,
+            0.014123910426678009,
+            0.02095420339872274
+          ],
+          "test_std": 0.005569347203743053
+        },
+        "NormMom_Null": {
+          "cal_best_cfg": {
+            "lr": 0.01
+          },
+          "cal_mean_score": 0.04018841326204994,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.01
+          },
+          "oracle_test_mean": 0.03937435381852082,
+          "test_clean_mean": 0.03937435381852082,
+          "test_mean": 0.03937435381852082,
+          "test_median": 0.040976879465594446,
+          "test_scores": [
+            0.01779490391845585,
+            0.040976879465594446,
+            0.02117872294904253,
+            0.055298731821329064,
+            0.06162253093818219
+          ],
+          "test_std": 0.019671609803860745
+        },
+        "OpA_Snake_SubRiem": {
+          "cal_best_cfg": {
+            "lr": 0.003
+          },
+          "cal_mean_score": 0.023190801390032247,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.003
+          },
+          "oracle_test_mean": 0.02801632991186473,
+          "test_clean_mean": 0.02801632991186473,
+          "test_mean": 0.02801632991186473,
+          "test_median": 0.02505679669979864,
+          "test_scores": [
+            0.01634555129155611,
+            0.038917681102625584,
+            0.02505679669979864,
+            0.04715256165669298,
+            0.012609058808650313
+          ],
+          "test_std": 0.014725698085842965
+        },
+        "OpB_Null_Scallop": {
+          "cal_best_cfg": {
+            "lr": 0.01
+          },
+          "cal_mean_score": 0.02501615029963028,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.01
+          },
+          "oracle_test_mean": 0.02038971270880075,
+          "test_clean_mean": 0.02038971270880075,
+          "test_mean": 0.02038971270880075,
+          "test_median": 0.01731502301349481,
+          "test_scores": [
+            0.01731502301349481,
+            0.02175474213123757,
+            0.013891294209647409,
+            0.016505624859115067,
+            0.032481879330508896
+          ],
+          "test_std": 0.007328934047116021
+        },
+        "OpB_Purcell_Gauge": {
+          "cal_best_cfg": {
+            "lr": 0.01
+          },
+          "cal_mean_score": 0.022359602152582682,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.01
+          },
+          "oracle_test_mean": 0.016039702109319022,
+          "test_clean_mean": 0.016039702109319022,
+          "test_mean": 0.016039702109319022,
+          "test_median": 0.016201684088117885,
+          "test_scores": [
+            0.009289075934886348,
+            0.02191577971164431,
+            0.012560473250896913,
+            0.016201684088117885,
+            0.020231497561049645
+          ],
+          "test_std": 0.005239314422120674
+        },
+        "OpC_Strouhal_Spiral_Cheetah": {
+          "cal_best_cfg": {
+            "lr": 0.03
+          },
+          "cal_mean_score": 0.019158694568204293,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.03
+          },
+          "oracle_test_mean": 0.03577989250245704,
+          "test_clean_mean": 0.03577989250245704,
+          "test_mean": 0.03577989250245704,
+          "test_median": 0.03719959984230639,
+          "test_scores": [
+            0.015164287448510389,
+            0.017604864080761187,
+            0.03719959984230639,
+            0.052168051836316065,
+            0.05676265930439121
+          ],
+          "test_std": 0.019145486856024883
+        },
+        "SGD+Mom": {
+          "cal_best_cfg": {
+            "lr": 0.03
+          },
+          "cal_mean_score": 0.024479539034463732,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.03
+          },
+          "oracle_test_mean": 0.03647367817402718,
+          "test_clean_mean": 0.03647367817402718,
+          "test_mean": 0.03647367817402718,
+          "test_median": 0.031735193510756446,
+          "test_scores": [
+            0.02614069585511531,
+            0.04514135207015046,
+            0.024999103343524263,
+            0.05435204609058941,
+            0.031735193510756446
+          ],
+          "test_std": 0.01280287309725152
+        }
+      },
+      "verdicts": {
+        "OpA_Snake_SubRiem": {
+          "beats_oracle_LR_AdamW_and_Nesterov": false,
+          "mean_ratio_vs_AdamW": 0.7076125346879268,
+          "mean_ratio_vs_Nesterov": 1.8470186621634048,
+          "mean_ratio_vs_NormMom_Null": 0.7115375160439197,
+          "verdict": "PARTIAL",
+          "wins_vs_AdamW": "4/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "1/5",
+          "wins_vs_Nesterov": "1/5",
+          "wins_vs_NormMom_Null": "4/5",
+          "wins_vs_OpB_Null_Scallop": "2/5",
+          "wins_vs_SGD+Mom": "4/5"
+        },
+        "OpB_Purcell_Gauge": {
+          "beats_oracle_LR_AdamW_and_Nesterov": false,
+          "mean_ratio_vs_AdamW": 0.40511709781115607,
+          "mean_ratio_vs_Nesterov": 1.0574414716221523,
+          "mean_ratio_vs_NormMom_Null": 0.40736419912431177,
+          "verdict": "PARTIAL",
+          "wins_vs_AdamW": "5/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "1/5",
+          "wins_vs_Nesterov": "1/5",
+          "wins_vs_NormMom_Null": "5/5",
+          "wins_vs_OpB_Null_Scallop": "4/5",
+          "wins_vs_SGD+Mom": "5/5"
+        },
+        "OpC_Strouhal_Spiral_Cheetah": {
+          "beats_oracle_LR_AdamW_and_Nesterov": false,
+          "mean_ratio_vs_AdamW": 0.9036979684410072,
+          "mean_ratio_vs_Nesterov": 2.358843195741053,
+          "mean_ratio_vs_NormMom_Null": 0.908710595413682,
+          "verdict": "FALSIFIED",
+          "wins_vs_AdamW": "3/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "1/5",
+          "wins_vs_Nesterov": "1/5",
+          "wins_vs_NormMom_Null": "4/5",
+          "wins_vs_OpB_Null_Scallop": "2/5",
+          "wins_vs_SGD+Mom": "3/5"
+        }
+      }
+    },
+    {
+      "dim": 16,
+      "grad_budget": 2000,
+      "landscape": "L3A_Sharp_Corner_Shift",
+      "metric": "mean_cumulative_loss",
+      "optimizers": {
+        "AdamW": {
+          "cal_best_cfg": {
+            "lr": 0.3,
+            "wd": 0.001
+          },
+          "cal_mean_score": 0.42293437475727835,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.3,
+            "wd": 0.001
+          },
+          "oracle_test_mean": 0.324869956741148,
+          "test_clean_mean": 1.4615267611316064e-05,
+          "test_mean": 0.324869956741148,
+          "test_median": 0.3004022384264583,
+          "test_scores": [
+            0.21928611552068375,
+            0.20733892182356323,
+            0.3004022384264583,
+            0.5186234752954312,
+            0.3786990326396037
+          ],
+          "test_std": 0.12845053162544756
+        },
+        "Nesterov": {
+          "cal_best_cfg": {
+            "lr": 0.03
+          },
+          "cal_mean_score": 0.14657305772545212,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.03
+          },
+          "oracle_test_mean": 0.12418576234603074,
+          "test_clean_mean": 1.6517377595351867e-10,
+          "test_mean": 0.12418576234603074,
+          "test_median": 0.1420333521212546,
+          "test_scores": [
+            0.08463876620152586,
+            0.09173449325671053,
+            0.1469516144754603,
+            0.15557058567520243,
+            0.1420333521212546
+          ],
+          "test_std": 0.03331245033365153
+        },
+        "NormMom_Null": {
+          "cal_best_cfg": {
+            "lr": 0.03
+          },
+          "cal_mean_score": 0.5988156054511962,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.03
+          },
+          "oracle_test_mean": 0.4424867547994271,
+          "test_clean_mean": 0.0003644432529422001,
+          "test_mean": 0.4424867547994271,
+          "test_median": 0.4070368962930844,
+          "test_scores": [
+            0.28074805253983903,
+            0.2854093870869085,
+            0.4070368962930844,
+            0.6979269310804705,
+            0.5413125069968332
+          ],
+          "test_std": 0.17825937049710938
+        },
+        "OpA_Snake_SubRiem": {
+          "cal_best_cfg": {
+            "lr": 0.01
+          },
+          "cal_mean_score": 1.1662730727191408,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.01
+          },
+          "oracle_test_mean": 0.7957018514569794,
+          "test_clean_mean": 0.0005661438504449127,
+          "test_mean": 0.7957018514569794,
+          "test_median": 0.7708990171385337,
+          "test_scores": [
+            0.483035334168251,
+            0.5197690967772393,
+            0.7708990171385337,
+            1.2135145967739835,
+            0.9912912124268893
+          ],
+          "test_std": 0.3111820628678612
+        },
+        "OpB_Null_Scallop": {
+          "cal_best_cfg": {
+            "lr": 0.03
+          },
+          "cal_mean_score": 0.7441292277135042,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.03
+          },
+          "oracle_test_mean": 0.549278195555635,
+          "test_clean_mean": 0.04294515404600228,
+          "test_mean": 0.549278195555635,
+          "test_median": 0.5189079101812083,
+          "test_scores": [
+            0.3506602344012243,
+            0.35296094348543383,
+            0.5189079101812083,
+            0.8588578054786578,
+            0.6650040842316505
+          ],
+          "test_std": 0.21687780452203867
+        },
+        "OpB_Purcell_Gauge": {
+          "cal_best_cfg": {
+            "lr": 0.03
+          },
+          "cal_mean_score": 0.7837397462416258,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.03
+          },
+          "oracle_test_mean": 0.5484349632383877,
+          "test_clean_mean": 0.01028338164309058,
+          "test_mean": 0.5484349632383877,
+          "test_median": 0.5489733484349156,
+          "test_scores": [
+            0.34681945143368514,
+            0.3607957061039634,
+            0.5489733484349156,
+            0.8064860311541072,
+            0.6791002790652669
+          ],
+          "test_std": 0.1997006345066485
+        },
+        "OpC_Strouhal_Spiral_Cheetah": {
+          "cal_best_cfg": {
+            "lr": 0.1
+          },
+          "cal_mean_score": 0.27945610957753625,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.1
+          },
+          "oracle_test_mean": 0.2005693122004276,
+          "test_clean_mean": 0.01624330980753199,
+          "test_mean": 0.2005693122004276,
+          "test_median": 0.18887946710749148,
+          "test_scores": [
+            0.12906864433816193,
+            0.13385198750632232,
+            0.18887946710749148,
+            0.3123163239837833,
+            0.23873013806637894
+          ],
+          "test_std": 0.07688277224233404
+        },
+        "SGD+Mom": {
+          "cal_best_cfg": {
+            "lr": 0.01
+          },
+          "cal_mean_score": 0.48984538370519237,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.03
+          },
+          "oracle_test_mean": 0.36375044527970835,
+          "test_clean_mean": 8.975639452523847e-05,
+          "test_mean": 0.3715150947692095,
+          "test_median": 0.3558638000959258,
+          "test_scores": [
+            0.23740774297820275,
+            0.2512302912021517,
+            0.3558638000959258,
+            0.5654321589592036,
+            0.4476414806105639
+          ],
+          "test_std": 0.13792863481149006
+        }
+      },
+      "verdicts": {
+        "OpA_Snake_SubRiem": {
+          "beats_oracle_LR_AdamW_and_Nesterov": false,
+          "mean_ratio_vs_AdamW": 2.449293432482536,
+          "mean_ratio_vs_Nesterov": 6.407351667575537,
+          "mean_ratio_vs_NormMom_Null": 1.7982501008819114,
+          "verdict": "FALSIFIED",
+          "wins_vs_AdamW": "0/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "0/5",
+          "wins_vs_Nesterov": "0/5",
+          "wins_vs_NormMom_Null": "0/5",
+          "wins_vs_OpB_Null_Scallop": "0/5",
+          "wins_vs_SGD+Mom": "0/5"
+        },
+        "OpB_Purcell_Gauge": {
+          "beats_oracle_LR_AdamW_and_Nesterov": false,
+          "mean_ratio_vs_AdamW": 1.6881676863563388,
+          "mean_ratio_vs_Nesterov": 4.416246700730722,
+          "mean_ratio_vs_NormMom_Null": 1.239438146542907,
+          "verdict": "FALSIFIED",
+          "wins_vs_AdamW": "0/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "0/5",
+          "wins_vs_Nesterov": "0/5",
+          "wins_vs_NormMom_Null": "0/5",
+          "wins_vs_OpB_Null_Scallop": "2/5",
+          "wins_vs_SGD+Mom": "0/5"
+        },
+        "OpC_Strouhal_Spiral_Cheetah": {
+          "beats_oracle_LR_AdamW_and_Nesterov": false,
+          "mean_ratio_vs_AdamW": 0.6173833807606854,
+          "mean_ratio_vs_Nesterov": 1.6150749362198382,
+          "mean_ratio_vs_NormMom_Null": 0.4532775501751296,
+          "verdict": "PARTIAL",
+          "wins_vs_AdamW": "5/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "0/5",
+          "wins_vs_Nesterov": "0/5",
+          "wins_vs_NormMom_Null": "5/5",
+          "wins_vs_OpB_Null_Scallop": "5/5",
+          "wins_vs_SGD+Mom": "5/5"
+        }
+      }
+    },
+    {
+      "dim": 626,
+      "grad_budget": 800,
+      "landscape": "L3B_MiniMLP_Spiral",
+      "metric": "final_clean_loss",
+      "optimizers": {
+        "AdamW": {
+          "cal_best_cfg": {
+            "lr": 0.1,
+            "wd": 0.001
+          },
+          "cal_mean_score": 0.0869058131046381,
+          "extra_mean": {
+            "train_acc": 0.9291666666666668,
+            "train_loss": 0.15072380035307842,
+            "val_acc": 0.915625,
+            "val_loss": 0.2504308849610509
+          },
+          "grad_budget": 800,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.1,
+            "wd": 0.0
+          },
+          "oracle_test_mean": 0.11974450757892834,
+          "test_clean_mean": 0.2504308849610509,
+          "test_mean": 0.2504308849610509,
+          "test_median": 0.054031281430952816,
+          "test_scores": [
+            0.5036416074830147,
+            0.002205247132384928,
+            0.054031281430952816,
+            0.6556757450370844,
+            0.03660054372181772
+          ],
+          "test_std": 0.3058803904285356
+        },
+        "Nesterov": {
+          "cal_best_cfg": {
+            "lr": 0.03
+          },
+          "cal_mean_score": 0.6567615965378331,
+          "extra_mean": {
+            "train_acc": 0.584375,
+            "train_loss": 0.6356066215131683,
+            "val_acc": 0.5802083333333333,
+            "val_loss": 0.641162638078857
+          },
+          "grad_budget": 800,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.3
+          },
+          "oracle_test_mean": 0.4053210389086953,
+          "test_clean_mean": 0.641162638078857,
+          "test_mean": 0.641162638078857,
+          "test_median": 0.6368627354175612,
+          "test_scores": [
+            0.6229451509369696,
+            0.6368627354175612,
+            0.6543163585913699,
+            0.6272813044366058,
+            0.6644076410117786
+          ],
+          "test_std": 0.017722922649931267
+        },
+        "NormMom_Null": {
+          "cal_best_cfg": {
+            "lr": 0.01
+          },
+          "cal_mean_score": 0.273383228916219,
+          "extra_mean": {
+            "train_acc": 0.79375,
+            "train_loss": 0.37243742541748953,
+            "val_acc": 0.7854166666666667,
+            "val_loss": 0.3933627515866224
+          },
+          "grad_budget": 800,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.01
+          },
+          "oracle_test_mean": 0.3933627515866224,
+          "test_clean_mean": 0.3933627515866224,
+          "test_mean": 0.3933627515866224,
+          "test_median": 0.2958929765515172,
+          "test_scores": [
+            0.7008696663988037,
+            0.6683394661548853,
+            0.2958929765515172,
+            0.008727326560973265,
+            0.2929843222669325
+          ],
+          "test_std": 0.290556918913836
+        },
+        "OpA_Snake_SubRiem": {
+          "cal_best_cfg": {
+            "lr": 0.001
+          },
+          "cal_mean_score": 0.12946838675691483,
+          "extra_mean": {
+            "train_acc": 0.9520833333333334,
+            "train_loss": 0.1157002653834844,
+            "val_acc": 0.9322916666666666,
+            "val_loss": 0.20129166951455538
+          },
+          "grad_budget": 800,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.001
+          },
+          "oracle_test_mean": 0.20129166951455538,
+          "test_clean_mean": 0.20129166951455538,
+          "test_mean": 0.20129166951455538,
+          "test_median": 0.19353914318220436,
+          "test_scores": [
+            0.48181713810310467,
+            0.24705837764637031,
+            0.054514683630551765,
+            0.19353914318220436,
+            0.029529005010545843
+          ],
+          "test_std": 0.1815868444211279
+        },
+        "OpB_Null_Scallop": {
+          "cal_best_cfg": {
+            "lr": 0.0003
+          },
+          "cal_mean_score": 0.6573728777861915,
+          "extra_mean": {
+            "train_acc": 0.5791666666666667,
+            "train_loss": 0.6362475189464665,
+            "val_acc": 0.5927083333333333,
+            "val_loss": 0.640195254261388
+          },
+          "grad_budget": 800,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.0003
+          },
+          "oracle_test_mean": 0.640195254261388,
+          "test_clean_mean": 0.640195254261388,
+          "test_mean": 0.640195254261388,
+          "test_median": 0.6384224962167875,
+          "test_scores": [
+            0.6161523121148377,
+            0.6384224962167875,
+            0.6543059105729672,
+            0.6290478844046133,
+            0.6630476679977346
+          ],
+          "test_std": 0.018886589342649078
+        },
+        "OpB_Purcell_Gauge": {
+          "cal_best_cfg": {
+            "lr": 0.0003
+          },
+          "cal_mean_score": 0.6581281515151869,
+          "extra_mean": {
+            "train_acc": 0.5843749999999999,
+            "train_loss": 0.6393827959567907,
+            "val_acc": 0.596875,
+            "val_loss": 0.6432204343867454
+          },
+          "grad_budget": 800,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.0003
+          },
+          "oracle_test_mean": 0.6432204343867454,
+          "test_clean_mean": 0.6432204343867454,
+          "test_mean": 0.6432204343867454,
+          "test_median": 0.6432440951295958,
+          "test_scores": [
+            0.6224417378951276,
+            0.6432440951295958,
+            0.6561796147097129,
+            0.6305625883433333,
+            0.6636741358559575
+          ],
+          "test_std": 0.01716296967758698
+        },
+        "OpC_Strouhal_Spiral_Cheetah": {
+          "cal_best_cfg": {
+            "lr": 0.03
+          },
+          "cal_mean_score": 0.14277280830342645,
+          "extra_mean": {
+            "train_acc": 0.9197916666666668,
+            "train_loss": 0.13687555513121116,
+            "val_acc": 0.9114583333333333,
+            "val_loss": 0.15233976936014265
+          },
+          "grad_budget": 800,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.03
+          },
+          "oracle_test_mean": 0.15233976936014265,
+          "test_clean_mean": 0.15233976936014265,
+          "test_mean": 0.15233976936014265,
+          "test_median": 0.03282791178443644,
+          "test_scores": [
+            0.04709908728363412,
+            0.6793052638112663,
+            0.001028984045064796,
+            0.03282791178443644,
+            0.0014375998763115254
+          ],
+          "test_std": 0.295261636567822
+        },
+        "SGD+Mom": {
+          "cal_best_cfg": {
+            "lr": 0.01
+          },
+          "cal_mean_score": 0.6586034962245746,
+          "extra_mean": {
+            "train_acc": 0.621875,
+            "train_loss": 0.6580470948360669,
+            "val_acc": 0.6322916666666666,
+            "val_loss": 0.6587237264814537
+          },
+          "grad_budget": 800,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.1
+          },
+          "oracle_test_mean": 0.6199851565418013,
+          "test_clean_mean": 0.6587237264814537,
+          "test_mean": 0.6587237264814537,
+          "test_median": 0.6601584251345379,
+          "test_scores": [
+            0.6601584251345379,
+            0.658395614687301,
+            0.6635608543702226,
+            0.6488977069384471,
+            0.66260603127676
+          ],
+          "test_std": 0.00585633789944997
+        }
+      },
+      "verdicts": {
+        "OpA_Snake_SubRiem": {
+          "beats_oracle_LR_AdamW_and_Nesterov": false,
+          "mean_ratio_vs_AdamW": 0.803781328911815,
+          "mean_ratio_vs_Nesterov": 0.31394790893882124,
+          "mean_ratio_vs_NormMom_Null": 0.5117202091521087,
+          "verdict": "PARTIAL",
+          "wins_vs_AdamW": "3/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "3/5",
+          "wins_vs_Nesterov": "5/5",
+          "wins_vs_NormMom_Null": "4/5",
+          "wins_vs_OpB_Null_Scallop": "5/5",
+          "wins_vs_SGD+Mom": "5/5"
+        },
+        "OpB_Purcell_Gauge": {
+          "beats_oracle_LR_AdamW_and_Nesterov": false,
+          "mean_ratio_vs_AdamW": 2.5684549031833046,
+          "mean_ratio_vs_Nesterov": 1.0032094763257795,
+          "mean_ratio_vs_NormMom_Null": 1.635183890168365,
+          "verdict": "FALSIFIED",
+          "wins_vs_AdamW": "1/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "0/5",
+          "wins_vs_Nesterov": "2/5",
+          "wins_vs_NormMom_Null": "2/5",
+          "wins_vs_OpB_Null_Scallop": "0/5",
+          "wins_vs_SGD+Mom": "4/5"
+        },
+        "OpC_Strouhal_Spiral_Cheetah": {
+          "beats_oracle_LR_AdamW_and_Nesterov": false,
+          "mean_ratio_vs_AdamW": 0.6083106298324018,
+          "mean_ratio_vs_Nesterov": 0.23759926157987749,
+          "mean_ratio_vs_NormMom_Null": 0.3872755331959689,
+          "verdict": "PARTIAL_CAL_SENSITIVE",
+          "wins_vs_AdamW": "4/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "4/5",
+          "wins_vs_Nesterov": "4/5",
+          "wins_vs_NormMom_Null": "3/5",
+          "wins_vs_OpB_Null_Scallop": "4/5",
+          "wins_vs_SGD+Mom": "4/5"
+        }
+      }
+    },
+    {
+      "dim": 16,
+      "grad_budget": 2000,
+      "landscape": "L1_Diag_AxisAligned",
+      "metric": "final_clean_loss",
+      "optimizers": {
+        "AdamW": {
+          "cal_best_cfg": {
+            "lr": 0.1,
+            "wd": 0.0
+          },
+          "cal_mean_score": 0.001785698891141815,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.1,
+            "wd": 0.0
+          },
+          "oracle_test_mean": 0.0028499358830128647,
+          "test_clean_mean": 0.0028499358830128647,
+          "test_mean": 0.0028499358830128647,
+          "test_median": 0.0028312438033772755,
+          "test_scores": [
+            0.00045292475908590834,
+            0.0028312438033772755,
+            0.0019118767314221083,
+            0.0036081892308886467,
+            0.005445444890290386
+          ],
+          "test_std": 0.0018666535458124937
+        },
+        "Nesterov": {
+          "cal_best_cfg": {
+            "lr": 0.001
+          },
+          "cal_mean_score": 0.03838878243429866,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.001
+          },
+          "oracle_test_mean": 0.03853851813741477,
+          "test_clean_mean": 0.03853851813741477,
+          "test_mean": 0.03853851813741477,
+          "test_median": 0.03864176392388047,
+          "test_scores": [
+            0.03816509370905699,
+            0.04048610812808634,
+            0.03619969701197293,
+            0.03864176392388047,
+            0.0391999279140771
+          ],
+          "test_std": 0.0015692959741042223
+        },
+        "NormMom_Null": {
+          "cal_best_cfg": {
+            "lr": 0.001
+          },
+          "cal_mean_score": 8.1864698995334e-05,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.001
+          },
+          "oracle_test_mean": 0.00023429865476017804,
+          "test_clean_mean": 0.00023429865476017804,
+          "test_mean": 0.00023429865476017804,
+          "test_median": 0.0001250839515971211,
+          "test_scores": [
+            0.0001250839515971211,
+            0.0003271260383475291,
+            0.0004975824963007814,
+            0.00012133630804050373,
+            0.00010036447951495485
+          ],
+          "test_std": 0.00017361020334507953
+        },
+        "OpA_Snake_SubRiem": {
+          "cal_best_cfg": {
+            "lr": 0.001
+          },
+          "cal_mean_score": 9.553665475091921e-05,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.001
+          },
+          "oracle_test_mean": 0.000693742358463783,
+          "test_clean_mean": 0.000693742358463783,
+          "test_mean": 0.000693742358463783,
+          "test_median": 0.0006414114582918635,
+          "test_scores": [
+            0.00029755456341866725,
+            0.001460967845448016,
+            5.862110370636314e-05,
+            0.0010101568214540054,
+            0.0006414114582918635
+          ],
+          "test_std": 0.0005594272429386456
+        },
+        "OpB_Null_Scallop": {
+          "cal_best_cfg": {
+            "lr": 0.003
+          },
+          "cal_mean_score": 0.11926731137687653,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.003
+          },
+          "oracle_test_mean": 0.1220992862058948,
+          "test_clean_mean": 0.1220992862058948,
+          "test_mean": 0.1220992862058948,
+          "test_median": 0.1273336025922813,
+          "test_scores": [
+            0.11813375161796266,
+            0.12847537688924157,
+            0.12752523398052118,
+            0.1273336025922813,
+            0.10902846594946733
+          ],
+          "test_std": 0.008427118671763639
+        },
+        "OpB_Purcell_Gauge": {
+          "cal_best_cfg": {
+            "lr": 0.01
+          },
+          "cal_mean_score": 0.049933500960609126,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.01
+          },
+          "oracle_test_mean": 0.030890563827754403,
+          "test_clean_mean": 0.030890563827754403,
+          "test_mean": 0.030890563827754403,
+          "test_median": 0.028973355620018338,
+          "test_scores": [
+            0.03679615562529809,
+            0.010693658505070952,
+            0.05845254381736614,
+            0.028973355620018338,
+            0.01953710557101847
+          ],
+          "test_std": 0.018269034195460828
+        },
+        "OpC_Strouhal_Spiral_Cheetah": {
+          "cal_best_cfg": {
+            "lr": 0.001
+          },
+          "cal_mean_score": 6.021692759608529e-06,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.001
+          },
+          "oracle_test_mean": 1.2085272606663053e-05,
+          "test_clean_mean": 1.2085272606663053e-05,
+          "test_mean": 1.2085272606663053e-05,
+          "test_median": 1.1746328312081395e-05,
+          "test_scores": [
+            1.807700556110091e-05,
+            1.1746328312081395e-05,
+            1.889848248993442e-05,
+            8.71281638599951e-06,
+            2.991730284199028e-06
+          ],
+          "test_std": 6.6426942740948365e-06
+        },
+        "SGD+Mom": {
+          "cal_best_cfg": {
+            "lr": 0.003
+          },
+          "cal_mean_score": 0.0002361578085099751,
+          "extra_mean": {},
+          "grad_budget": 2000,
+          "n_diverged": 0,
+          "oracle_test_cfg": {
+            "lr": 0.003
+          },
+          "oracle_test_mean": 0.0004795420291831452,
+          "test_clean_mean": 0.0004795420291831452,
+          "test_mean": 0.0004795420291831452,
+          "test_median": 0.0002679127631233816,
+          "test_scores": [
+            0.0002238345378164252,
+            0.0002679127631233816,
+            0.00033388368663355176,
+            0.0013449426046154888,
+            0.00022713655372687876
+          ],
+          "test_std": 0.0004858025062068138
+        }
+      },
+      "verdicts": {
+        "OpA_Snake_SubRiem": {
+          "beats_oracle_LR_AdamW_and_Nesterov": true,
+          "mean_ratio_vs_AdamW": 0.24342384774298145,
+          "mean_ratio_vs_Nesterov": 0.018001272285305375,
+          "mean_ratio_vs_NormMom_Null": 2.9609318891475476,
+          "verdict": "PASS",
+          "wins_vs_AdamW": "5/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "5/5",
+          "wins_vs_Nesterov": "5/5",
+          "wins_vs_NormMom_Null": "1/5",
+          "wins_vs_OpB_Null_Scallop": "5/5",
+          "wins_vs_SGD+Mom": "2/5"
+        },
+        "OpB_Purcell_Gauge": {
+          "beats_oracle_LR_AdamW_and_Nesterov": false,
+          "mean_ratio_vs_AdamW": 10.839038173412465,
+          "mean_ratio_vs_Nesterov": 0.8015503792234445,
+          "mean_ratio_vs_NormMom_Null": 131.84268539387548,
+          "verdict": "PARTIAL",
+          "wins_vs_AdamW": "0/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "0/5",
+          "wins_vs_Nesterov": "4/5",
+          "wins_vs_NormMom_Null": "0/5",
+          "wins_vs_OpB_Null_Scallop": "5/5",
+          "wins_vs_SGD+Mom": "0/5"
+        },
+        "OpC_Strouhal_Spiral_Cheetah": {
+          "beats_oracle_LR_AdamW_and_Nesterov": true,
+          "mean_ratio_vs_AdamW": 0.004240541928924687,
+          "mean_ratio_vs_Nesterov": 0.0003135894474087258,
+          "mean_ratio_vs_NormMom_Null": 0.051580631647387055,
+          "verdict": "PASS",
+          "wins_vs_AdamW": "5/5",
+          "wins_vs_BOTH_AdamW_and_Nesterov": "5/5",
+          "wins_vs_Nesterov": "5/5",
+          "wins_vs_NormMom_Null": "5/5",
+          "wins_vs_OpB_Null_Scallop": "5/5",
+          "wins_vs_SGD+Mom": "5/5"
+        }
+      }
+    }
+  ],
+  "cuda_visible_devices": "",
+  "exact_invariants": {
+    "T1_purcell_scallop_holonomy": {
+      "abelian_1dof_reciprocal_disp": 0.0,
+      "abelian_2dof_exact_2pi_a2": 0.7696902001294992,
+      "abelian_2dof_nonreciprocal_disp": 0.7696898258240583,
+      "abelian_rel_err": 4.863066215491622e-07,
+      "nonabelian_so3_1dof_cayley_timewarp_o3_defect": 2.210307227872826e-08,
+      "nonabelian_so3_1dof_exp_err": 2.2581213013988987e-15,
+      "nonabelian_so3_2dof_holonomy_frob": 0.5254634322801002,
+      "nonabelian_so3_orth_err": 2.1949759294921263e-14,
+      "orientation_reversal_sum": 0.0,
+      "status": "PASS"
+    },
+    "T2_snake_anisotropic_propulsion": {
+      "exact_amgm_bound": 1.875,
+      "isotropic_null_vx": 0.0,
+      "max_grid_excess_over_bound": -1.610155520026524e-08,
+      "mu_par": 1.0,
+      "mu_perp": 16.0,
+      "status": "PASS",
+      "theta_star_rad": 0.24497866312686414,
+      "vx_at_theta_star": 1.875
+    },
+    "T3_al_tusi_holonomic_obstruction": {
+      "holonomic_cycle_net_drift": 0.0,
+      "max_abs_y_rectilinear": 0.0,
+      "nonholonomic_rectified_drift": 6.512361402681179,
+      "status": "PASS"
+    },
+    "T4_cheetah_cayley_norm_preservation": {
+      "max_norm_err": 1.7763568394002505e-15,
+      "status": "PASS"
+    },
+    "T5_od_equivariance": {
+      "AdamW": {
+        "equivariant_at_1e-10": false,
+        "traj_equivariance_l2_err": 1.1729238623136846
+      },
+      "NormMom_Null": {
+        "equivariant_at_1e-10": true,
+        "traj_equivariance_l2_err": 3.4721374406359676e-16
+      },
+      "OpA_Snake_SubRiem": {
+        "equivariant_at_1e-10": true,
+        "traj_equivariance_l2_err": 4.0225623530816017e-14
+      },
+      "OpB_Purcell_Gauge": {
+        "equivariant_at_1e-10": true,
+        "traj_equivariance_l2_err": 3.3536776861815374e-15
+      },
+      "OpC_Strouhal_Spiral_Cheetah": {
+        "equivariant_at_1e-10": true,
+        "traj_equivariance_l2_err": 1.6575462093980716e-16
+      },
+      "status": "PASS"
+    }
+  },
+  "numpy": "2.5.5",
+  "python": "3.12.16",
+  "schema": "aletheia.bio_locomotion_opt_probe.v2"
+}

@@ -1,9 +1,15 @@
 name = "wc-opti-lean"
 version = "0.1.0"
-defaultTargets = ["OptiEquiv", "VerifyAxioms"]
+defaultTargets = ["OptiEquiv", "VerifyAxioms", "UniversalJerkConservation", "VerifyUniversalJerkAxioms"]
 
 [[lean_lib]]
 name = "OptiEquiv"
 
 [[lean_lib]]
 name = "VerifyAxioms"
+
+[[lean_lib]]
+name = "UniversalJerkConservation"
+
+[[lean_lib]]
+name = "VerifyUniversalJerkAxioms"

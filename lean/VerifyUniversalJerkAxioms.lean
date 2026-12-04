@@ -1,0 +1,10 @@
+import UniversalJerkConservation
+
+#print axioms UniversalJerk.quad_d2_eq_two_a
+#print axioms UniversalJerk.quad_d3_zero
+#print axioms UniversalJerk.d3_zero_implies_quad
+#print axioms UniversalJerk.c1Kink_jerk_pos
+#print axioms UniversalJerk.sawtooth_amplification
+#print axioms UniversalJerk.quintic_euler_lagrange_zero
+#print axioms UniversalJerk.discrete_euler_lagrange_impulse
+#print axioms UniversalJerk.parseval_whitenoise_obstruction

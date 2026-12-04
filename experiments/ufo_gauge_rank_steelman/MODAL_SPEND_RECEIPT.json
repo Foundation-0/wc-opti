@@ -1,0 +1,23 @@
+{
+  "active_containers_post_teardown": 0,
+  "client_wall_s": 699.604,
+  "conservative_rate_usd_per_hr": 4.5,
+  "conservative_usd": 4.9698,
+  "estimated_usd": 4.3623,
+  "gpu_name": "NVIDIA H100 80GB HBM3",
+  "gpu_type": "H100",
+  "hard_cap_usd": 5.0,
+  "modal_profile": "ahraz-arifuddin",
+  "peak_vram_mib": 2876.6,
+  "prereg_sha256": "e636fe24aefe382b639c8d75c665ec6b37929feb3c2aae6ff2c6cbc5136a593f",
+  "prior_bench_gpu_s": 3282.0,
+  "rate_usd_per_hr": 3.95,
+  "raw_results_sha256": "891310028cc637024275a89c95665cca1e3b44a3459ee70a1869d41343b0bbec",
+  "schema": "modal_spend_receipt.v1",
+  "sweep_gpu_s": 693.812,
+  "teardown_check_cmd": "modal container list --json -> []",
+  "teardown_verified_zero": true,
+  "timeout_cap_s": 900,
+  "total_gpu_s": 3975.812,
+  "within_hard_cap": true
+}

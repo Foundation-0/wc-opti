@@ -1,0 +1,1034 @@
+{
+  "dl_s": 0.18,
+  "docs_400_sha256": "9a52914352523e8d2769ead107e95d811178466204d479df996b130e1fd0db10",
+  "expected_gauge_regime": "ReLU2_deg2_and_GL_dh",
+  "hf_id": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+  "load_s": 33.14,
+  "model_key": "nemotron_3p5_lightning_30b",
+  "n_layers": 52,
+  "part_2a_fp64_free_gauge": {
+    "gqa_vo_gl128_gauge_max_err": 5.8e-15,
+    "invariance_pass": true,
+    "mamba2_ssm_gl_obstruction_err": 0.19577687,
+    "model_key": "nemotron_3p5_lightning_30b",
+    "obstruction_pass": true,
+    "relu2_degree2_gauge_max_err": 7.1e-15,
+    "relu2_wrong_degree1_obstruction_err": 6.8305877
+  },
+  "part_2b_stratified_packed_sqnr": {
+    "int4_had163_actgram_ef_beats_u64_count": 5,
+    "int4_had163_actgram_ef_beats_u64_frac": 0.5,
+    "nvfp4_had163_vs_u64_median_abs_diff_db": 0.124,
+    "pack_bit_mismatches_total": 0,
+    "projections": {
+      "L0_mixer.in_proj": {
+        "int4_g64": {
+          "packed_dstar_bent4_u64_db": 26.3387,
+          "packed_dstar_had163_db": 26.2509,
+          "packed_dstar_u64_db": 26.345,
+          "packed_had163_actgram_ef_db": 26.0693,
+          "packed_id_db": 24.9288,
+          "packed_sih_col_k4_net_db": 26.3533,
+          "packed_sih_col_k4_raw_db": 26.4967,
+          "packed_sinkhorn_jvp_u64_db": 26.3477,
+          "packed_u64_actgram_ef_db": 26.1709,
+          "sih_col_k4_bpw": 4.273811
+        },
+        "nvfp4_g16": {
+          "packed_dstar_bent4_u64_db": 27.2327,
+          "packed_dstar_had163_db": 27.1033,
+          "packed_dstar_u64_db": 27.2496,
+          "packed_had163_actgram_ef_db": 27.04,
+          "packed_id_db": 26.2874,
+          "packed_sih_col_k4_net_db": 27.3199,
+          "packed_sih_col_k4_raw_db": 27.4633,
+          "packed_sinkhorn_jvp_u64_db": 27.2442,
+          "packed_u64_actgram_ef_db": 27.0555,
+          "sih_col_k4_bpw": 4.523811
+        },
+        "shape": [
+          10304,
+          2688
+        ],
+        "sinkhorn_meta": {
+          "conv_diff": 0.0,
+          "iters": 20,
+          "max_dev_l_from_1": 0.273878,
+          "max_dev_r_from_1": 3.4287,
+          "non_identity": true
+        }
+      },
+      "L0_mixer.out_proj": {
+        "int4_g64": {
+          "packed_dstar_bent4_u64_db": 26.8304,
+          "packed_dstar_had163_db": 26.5489,
+          "packed_dstar_u64_db": 26.7617,
+          "packed_had163_actgram_ef_db": 26.3906,
+          "packed_id_db": 23.3389,
+          "packed_sih_col_k4_net_db": 26.8251,
+          "packed_sih_col_k4_raw_db": 26.9192,
+          "packed_sinkhorn_jvp_u64_db": 26.7878,
+          "packed_u64_actgram_ef_db": 26.5398,
+          "sih_col_k4_bpw": 4.265629
+        },
+        "nvfp4_g16": {
+          "packed_dstar_bent4_u64_db": 27.6918,
+          "packed_dstar_had163_db": 27.5725,
+          "packed_dstar_u64_db": 27.6329,
+          "packed_had163_actgram_ef_db": 27.3984,
+          "packed_id_db": 26.2385,
+          "packed_sih_col_k4_net_db": 27.7026,
+          "packed_sih_col_k4_raw_db": 27.7967,
+          "packed_sinkhorn_jvp_u64_db": 27.6526,
+          "packed_u64_actgram_ef_db": 27.4971,
+          "sih_col_k4_bpw": 4.515629
+        },
+        "shape": [
+          2688,
+          4096
+        ],
+        "sinkhorn_meta": {
+          "conv_diff": 0.0,
+          "iters": 20,
+          "max_dev_l_from_1": 0.172792,
+          "max_dev_r_from_1": 7.078187,
+          "non_identity": true
+        }
+      },
+      "L10_mixer.shared_experts.down_proj": {
+        "int4_g64": {
+          "packed_dstar_bent4_u64_db": 23.2834,
+          "packed_dstar_had163_db": 22.9523,
+          "packed_dstar_u64_db": 23.2772,
+          "packed_had163_actgram_ef_db": 20.8592,
+          "packed_id_db": 19.7458,
+          "packed_sih_col_k4_net_db": 23.2905,
+          "packed_sih_col_k4_raw_db": 23.3943,
+          "packed_sinkhorn_jvp_u64_db": 23.1691,
+          "packed_u64_actgram_ef_db": 20.3874,
+          "sih_col_k4_bpw": 4.267246
+        },
+        "nvfp4_g16": {
+          "packed_dstar_bent4_u64_db": 24.0086,
+          "packed_dstar_had163_db": 23.4393,
+          "packed_dstar_u64_db": 23.9626,
+          "packed_had163_actgram_ef_db": 22.4436,
+          "packed_id_db": 22.6996,
+          "packed_sih_col_k4_net_db": 24.0886,
+          "packed_sih_col_k4_raw_db": 24.1924,
+          "packed_sinkhorn_jvp_u64_db": 23.7992,
+          "packed_u64_actgram_ef_db": 21.3144,
+          "sih_col_k4_bpw": 4.517246
+        },
+        "shape": [
+          2688,
+          3712
+        ],
+        "sinkhorn_meta": {
+          "conv_diff": 0.0,
+          "iters": 20,
+          "max_dev_l_from_1": 0.406853,
+          "max_dev_r_from_1": 15.0,
+          "non_identity": true
+        }
+      },
+      "L10_mixer.shared_experts.up_proj": {
+        "int4_g64": {
+          "packed_dstar_bent4_u64_db": 26.6934,
+          "packed_dstar_had163_db": 26.6449,
+          "packed_dstar_u64_db": 26.6667,
+          "packed_had163_actgram_ef_db": 26.1048,
+          "packed_id_db": 24.4244,
+          "packed_sih_col_k4_net_db": 26.6317,
+          "packed_sih_col_k4_raw_db": 26.7751,
+          "packed_sinkhorn_jvp_u64_db": 26.6743,
+          "packed_u64_actgram_ef_db": 26.1681,
+          "sih_col_k4_bpw": 4.273814
+        },
+        "nvfp4_g16": {
+          "packed_dstar_bent4_u64_db": 27.6571,
+          "packed_dstar_had163_db": 27.6208,
+          "packed_dstar_u64_db": 27.6372,
+          "packed_had163_actgram_ef_db": 27.0165,
+          "packed_id_db": 27.297,
+          "packed_sih_col_k4_net_db": 27.6075,
+          "packed_sih_col_k4_raw_db": 27.7509,
+          "packed_sinkhorn_jvp_u64_db": 27.6511,
+          "packed_u64_actgram_ef_db": 27.05,
+          "sih_col_k4_bpw": 4.523814
+        },
+        "shape": [
+          3712,
+          2688
+        ],
+        "sinkhorn_meta": {
+          "conv_diff": 0.0,
+          "iters": 20,
+          "max_dev_l_from_1": 0.146271,
+          "max_dev_r_from_1": 1.12663,
+          "non_identity": true
+        }
+      },
+      "L19_mixer.k_proj": {
+        "int4_g64": {
+          "packed_dstar_bent4_u64_db": 26.2002,
+          "packed_dstar_had163_db": 26.0397,
+          "packed_dstar_u64_db": 26.4466,
+          "packed_had163_actgram_ef_db": 28.008,
+          "packed_id_db": 23.5942,
+          "packed_sih_col_k4_net_db": 26.632,
+          "packed_sih_col_k4_raw_db": 26.7758,
+          "packed_sinkhorn_jvp_u64_db": 26.5168,
+          "packed_u64_actgram_ef_db": 28.2104,
+          "sih_col_k4_bpw": 4.273879
+        },
+        "nvfp4_g16": {
+          "packed_dstar_bent4_u64_db": 27.0053,
+          "packed_dstar_had163_db": 26.1196,
+          "packed_dstar_u64_db": 27.0253,
+          "packed_had163_actgram_ef_db": 28.7302,
+          "packed_id_db": 25.254,
+          "packed_sih_col_k4_net_db": 27.2968,
+          "packed_sih_col_k4_raw_db": 27.4406,
+          "packed_sinkhorn_jvp_u64_db": 27.0472,
+          "packed_u64_actgram_ef_db": 28.7747,
+          "sih_col_k4_bpw": 4.523879
+        },
+        "shape": [
+          256,
+          2688
+        ],
+        "sinkhorn_meta": {
+          "conv_diff": 0.0,
+          "iters": 20,
+          "max_dev_l_from_1": 0.098983,
+          "max_dev_r_from_1": 3.066999,
+          "non_identity": true
+        }
+      },
+      "L19_mixer.o_proj": {
+        "int4_g64": {
+          "packed_dstar_bent4_u64_db": 17.3586,
+          "packed_dstar_had163_db": 17.3073,
+          "packed_dstar_u64_db": 17.3034,
+          "packed_had163_actgram_ef_db": 21.2438,
+          "packed_id_db": 14.6178,
+          "packed_sih_col_k4_net_db": 17.3185,
+          "packed_sih_col_k4_raw_db": 17.4126,
+          "packed_sinkhorn_jvp_u64_db": 17.237,
+          "packed_u64_actgram_ef_db": 21.3095,
+          "sih_col_k4_bpw": 4.265629
+        },
+        "nvfp4_g16": {
+          "packed_dstar_bent4_u64_db": 18.217,
+          "packed_dstar_had163_db": 18.1405,
+          "packed_dstar_u64_db": 18.2612,
+          "packed_had163_actgram_ef_db": 22.1852,
+          "packed_id_db": 16.5791,
+          "packed_sih_col_k4_net_db": 18.2678,
+          "packed_sih_col_k4_raw_db": 18.3619,
+          "packed_sinkhorn_jvp_u64_db": 18.3095,
+          "packed_u64_actgram_ef_db": 22.2619,
+          "sih_col_k4_bpw": 4.515629
+        },
+        "shape": [
+          2688,
+          4096
+        ],
+        "sinkhorn_meta": {
+          "conv_diff": 0.0,
+          "iters": 20,
+          "max_dev_l_from_1": 0.157639,
+          "max_dev_r_from_1": 3.475431,
+          "non_identity": true
+        }
+      },
+      "L19_mixer.q_proj": {
+        "int4_g64": {
+          "packed_dstar_bent4_u64_db": 24.4598,
+          "packed_dstar_had163_db": 24.4244,
+          "packed_dstar_u64_db": 24.4862,
+          "packed_had163_actgram_ef_db": 25.4236,
+          "packed_id_db": 21.5941,
+          "packed_sih_col_k4_net_db": 24.478,
+          "packed_sih_col_k4_raw_db": 24.6214,
+          "packed_sinkhorn_jvp_u64_db": 24.4697,
+          "packed_u64_actgram_ef_db": 25.5266,
+          "sih_col_k4_bpw": 4.273814
+        },
+        "nvfp4_g16": {
+          "packed_dstar_bent4_u64_db": 25.4217,
+          "packed_dstar_had163_db": 25.318,
+          "packed_dstar_u64_db": 25.4184,
+          "packed_had163_actgram_ef_db": 26.3618,
+          "packed_id_db": 23.7214,
+          "packed_sih_col_k4_net_db": 25.4255,
+          "packed_sih_col_k4_raw_db": 25.5689,
+          "packed_sinkhorn_jvp_u64_db": 25.4259,
+          "packed_u64_actgram_ef_db": 26.4038,
+          "sih_col_k4_bpw": 4.523814
+        },
+        "shape": [
+          4096,
+          2688
+        ],
+        "sinkhorn_meta": {
+          "conv_diff": 0.0,
+          "iters": 20,
+          "max_dev_l_from_1": 0.103429,
+          "max_dev_r_from_1": 6.73259,
+          "non_identity": true
+        }
+      },
+      "L19_mixer.v_proj": {
+        "int4_g64": {
+          "packed_dstar_bent4_u64_db": 23.3442,
+          "packed_dstar_had163_db": 23.59,
+          "packed_dstar_u64_db": 23.3991,
+          "packed_had163_actgram_ef_db": 24.3977,
+          "packed_id_db": 20.8879,
+          "packed_sih_col_k4_net_db": 23.3204,
+          "packed_sih_col_k4_raw_db": 23.4642,
+          "packed_sinkhorn_jvp_u64_db": 23.469,
+          "packed_u64_actgram_ef_db": 24.5191,
+          "sih_col_k4_bpw": 4.273879
+        },
+        "nvfp4_g16": {
+          "packed_dstar_bent4_u64_db": 24.5878,
+          "packed_dstar_had163_db": 24.2927,
+          "packed_dstar_u64_db": 24.42,
+          "packed_had163_actgram_ef_db": 25.3965,
+          "packed_id_db": 23.1671,
+          "packed_sih_col_k4_net_db": 24.4801,
+          "packed_sih_col_k4_raw_db": 24.6239,
+          "packed_sinkhorn_jvp_u64_db": 24.4919,
+          "packed_u64_actgram_ef_db": 25.3847,
+          "sih_col_k4_bpw": 4.523879
+        },
+        "shape": [
+          256,
+          2688
+        ],
+        "sinkhorn_meta": {
+          "conv_diff": 0.0,
+          "iters": 20,
+          "max_dev_l_from_1": 0.241326,
+          "max_dev_r_from_1": 12.945792,
+          "non_identity": true
+        }
+      },
+      "L51_mixer.shared_experts.down_proj": {
+        "int4_g64": {
+          "packed_dstar_bent4_u64_db": 13.9084,
+          "packed_dstar_had163_db": 13.8463,
+          "packed_dstar_u64_db": 13.814,
+          "packed_had163_actgram_ef_db": 13.0539,
+          "packed_id_db": 20.2708,
+          "packed_sih_col_k4_net_db": 13.8978,
+          "packed_sih_col_k4_raw_db": 14.0016,
+          "packed_sinkhorn_jvp_u64_db": 13.7998,
+          "packed_u64_actgram_ef_db": 13.3198,
+          "sih_col_k4_bpw": 4.267246
+        },
+        "nvfp4_g16": {
+          "packed_dstar_bent4_u64_db": 14.9036,
+          "packed_dstar_had163_db": 14.6118,
+          "packed_dstar_u64_db": 14.8863,
+          "packed_had163_actgram_ef_db": 13.7419,
+          "packed_id_db": 25.0811,
+          "packed_sih_col_k4_net_db": 14.8878,
+          "packed_sih_col_k4_raw_db": 14.9916,
+          "packed_sinkhorn_jvp_u64_db": 14.8744,
+          "packed_u64_actgram_ef_db": 14.3947,
+          "sih_col_k4_bpw": 4.517246
+        },
+        "shape": [
+          2688,
+          3712
+        ],
+        "sinkhorn_meta": {
+          "conv_diff": 0.0,
+          "iters": 20,
+          "max_dev_l_from_1": 0.428859,
+          "max_dev_r_from_1": 15.0,
+          "non_identity": true
+        }
+      },
+      "L51_mixer.shared_experts.up_proj": {
+        "int4_g64": {
+          "packed_dstar_bent4_u64_db": 28.8371,
+          "packed_dstar_had163_db": 28.797,
+          "packed_dstar_u64_db": 28.8431,
+          "packed_had163_actgram_ef_db": 29.01,
+          "packed_id_db": 27.029,
+          "packed_sih_col_k4_net_db": 28.7677,
+          "packed_sih_col_k4_raw_db": 28.9111,
+          "packed_sinkhorn_jvp_u64_db": 28.8443,
+          "packed_u64_actgram_ef_db": 29.0843,
+          "sih_col_k4_bpw": 4.273814
+        },
+        "nvfp4_g16": {
+          "packed_dstar_bent4_u64_db": 29.7565,
+          "packed_dstar_had163_db": 29.7322,
+          "packed_dstar_u64_db": 29.7782,
+          "packed_had163_actgram_ef_db": 29.823,
+          "packed_id_db": 29.1285,
+          "packed_sih_col_k4_net_db": 29.7936,
+          "packed_sih_col_k4_raw_db": 29.937,
+          "packed_sinkhorn_jvp_u64_db": 29.7677,
+          "packed_u64_actgram_ef_db": 29.8389,
+          "sih_col_k4_bpw": 4.523814
+        },
+        "shape": [
+          3712,
+          2688
+        ],
+        "sinkhorn_meta": {
+          "conv_diff": 0.0,
+          "iters": 20,
+          "max_dev_l_from_1": 0.068706,
+          "max_dev_r_from_1": 7.661748,
+          "non_identity": true
+        }
+      }
+    },
+    "sinkhorn_calls_total": 10,
+    "total_projections": 10
+  },
+  "part_2c_full_model_wikitext2": {
+    "bf16_reference": {
+      "eval_wall_s": 1.9768,
+      "mean_nll": 2.098375,
+      "n_tokens": 16352,
+      "nvml": {
+        "disclaimer": "Energy readings are not guaranteed to be consistent due to uncontrollable variables (thermal state, ambient temperature, fan curve, and dynamic power limits).",
+        "effective_poll_hz": 20.28,
+        "energy_j_per_tok": 0.045429205,
+        "energy_j_run": 835.7157,
+        "energy_tok_per_j": 22.0123,
+        "energy_wh_run": 0.232143,
+        "gb_per_j": 0.0,
+        "gb_per_s": 0.0,
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "max_mem_used_gib": 63.744,
+        "nvml_avg_power_w": 376.553,
+        "peak_temp_c": 40.0,
+        "poll_fail": 0,
+        "poll_ok": 45,
+        "sample_count": 45,
+        "steps": 18,
+        "telemetry_complete": true,
+        "temp_mean_c": 39.36,
+        "thr_fail": 0,
+        "thr_ok": 45,
+        "throttle_mask_or": 0,
+        "tok_per_s": 8288.78,
+        "total_gb": 0.0,
+        "total_tokens": 18396,
+        "wall_s": 2.2194
+      },
+      "ppl": 8.1529,
+      "tok_per_s": 8272.06
+    },
+    "int4_g64__packed_bent4_u64": {
+      "delta_nll_vs_bf16": 0.025136,
+      "delta_ppl_vs_bf16": 0.2075,
+      "eval_wall_s": 1.9698,
+      "mean_nll": 2.123511,
+      "n_tokens": 16352,
+      "ppl": 8.3604,
+      "quant_meta": {
+        "effective_model_bpw": 4.25,
+        "gauge_up_down_layers": 0,
+        "gauge_vo_layers": 0,
+        "pack_bit_mismatches": 0,
+        "pack_max_dequant_diff": 0.0,
+        "pack_roundtrip_calls": 162,
+        "quant_time_s": 3.525,
+        "routed_experts_quantized": 2944,
+        "sih_col_layers_applied": 0,
+        "sinkhorn_calls": 0,
+        "sinkhorn_max_dev_from_1": 0.0
+      },
+      "restore_s": 5.933,
+      "tok_per_s": 8301.51
+    },
+    "int4_g64__packed_dstar_u64": {
+      "delta_nll_vs_bf16": 0.035506,
+      "delta_ppl_vs_bf16": 0.2947,
+      "eval_wall_s": 1.9698,
+      "mean_nll": 2.133881,
+      "n_tokens": 16352,
+      "nvml": {
+        "disclaimer": "Energy readings are not guaranteed to be consistent due to uncontrollable variables (thermal state, ambient temperature, fan curve, and dynamic power limits).",
+        "effective_poll_hz": 20.33,
+        "energy_j_per_tok": 0.046012427,
+        "energy_j_run": 846.4446,
+        "energy_tok_per_j": 21.7333,
+        "energy_wh_run": 0.235124,
+        "gb_per_j": 0.0,
+        "gb_per_s": 0.0,
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "max_mem_used_gib": 88.722,
+        "nvml_avg_power_w": 382.452,
+        "peak_temp_c": 44.0,
+        "poll_fail": 0,
+        "poll_ok": 45,
+        "sample_count": 45,
+        "steps": 18,
+        "telemetry_complete": true,
+        "temp_mean_c": 42.42,
+        "thr_fail": 0,
+        "thr_ok": 45,
+        "throttle_mask_or": 0,
+        "tok_per_s": 8311.93,
+        "total_gb": 0.0,
+        "total_tokens": 18396,
+        "wall_s": 2.2132
+      },
+      "ppl": 8.4476,
+      "quant_meta": {
+        "effective_model_bpw": 4.25,
+        "gauge_up_down_layers": 0,
+        "gauge_vo_layers": 0,
+        "pack_bit_mismatches": 0,
+        "pack_max_dequant_diff": 0.0,
+        "pack_roundtrip_calls": 162,
+        "quant_time_s": 3.526,
+        "routed_experts_quantized": 2944,
+        "sih_col_layers_applied": 0,
+        "sinkhorn_calls": 0,
+        "sinkhorn_max_dev_from_1": 0.0
+      },
+      "restore_s": 5.957,
+      "tok_per_s": 8301.17
+    },
+    "int4_g64__packed_freegauge_sinkhorn_sihcol": {
+      "delta_nll_vs_bf16": 0.0328,
+      "delta_ppl_vs_bf16": 0.2719,
+      "eval_wall_s": 1.9671,
+      "mean_nll": 2.131175,
+      "n_tokens": 16352,
+      "nvml": {
+        "disclaimer": "Energy readings are not guaranteed to be consistent due to uncontrollable variables (thermal state, ambient temperature, fan curve, and dynamic power limits).",
+        "effective_poll_hz": 20.37,
+        "energy_j_per_tok": 0.046248192,
+        "energy_j_run": 850.7817,
+        "energy_tok_per_j": 21.6225,
+        "energy_wh_run": 0.236328,
+        "gb_per_j": 0.0,
+        "gb_per_s": 0.0,
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "max_mem_used_gib": 88.722,
+        "nvml_avg_power_w": 385.04,
+        "peak_temp_c": 47.0,
+        "poll_fail": 0,
+        "poll_ok": 45,
+        "sample_count": 45,
+        "steps": 18,
+        "telemetry_complete": true,
+        "temp_mean_c": 43.82,
+        "thr_fail": 0,
+        "thr_ok": 45,
+        "throttle_mask_or": 0,
+        "tok_per_s": 8325.52,
+        "total_gb": 0.0,
+        "total_tokens": 18396,
+        "wall_s": 2.2096
+      },
+      "ppl": 8.4248,
+      "quant_meta": {
+        "effective_model_bpw": 4.250017,
+        "gauge_up_down_layers": 23,
+        "gauge_vo_layers": 6,
+        "pack_bit_mismatches": 0,
+        "pack_max_dequant_diff": 0.0,
+        "pack_roundtrip_calls": 162,
+        "quant_time_s": 3.604,
+        "routed_experts_quantized": 2944,
+        "sih_col_layers_applied": 3,
+        "sinkhorn_calls": 23,
+        "sinkhorn_max_dev_from_1": 3.0
+      },
+      "restore_s": 5.934,
+      "tok_per_s": 8312.86
+    },
+    "int4_g64__packed_id": {
+      "delta_nll_vs_bf16": 0.10464,
+      "delta_ppl_vs_bf16": 0.8994,
+      "eval_wall_s": 1.9708,
+      "mean_nll": 2.203015,
+      "n_tokens": 16352,
+      "nvml": {
+        "disclaimer": "Energy readings are not guaranteed to be consistent due to uncontrollable variables (thermal state, ambient temperature, fan curve, and dynamic power limits).",
+        "effective_poll_hz": 20.33,
+        "energy_j_per_tok": 0.045049917,
+        "energy_j_run": 828.7383,
+        "energy_tok_per_j": 22.1976,
+        "energy_wh_run": 0.230205,
+        "gb_per_j": 0.0,
+        "gb_per_s": 0.0,
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "max_mem_used_gib": 83.964,
+        "nvml_avg_power_w": 374.414,
+        "peak_temp_c": 42.0,
+        "poll_fail": 0,
+        "poll_ok": 45,
+        "sample_count": 45,
+        "steps": 18,
+        "telemetry_complete": true,
+        "temp_mean_c": 40.96,
+        "thr_fail": 0,
+        "thr_ok": 45,
+        "throttle_mask_or": 0,
+        "tok_per_s": 8311.1,
+        "total_gb": 0.0,
+        "total_tokens": 18396,
+        "wall_s": 2.2134
+      },
+      "ppl": 9.0523,
+      "quant_meta": {
+        "effective_model_bpw": 4.25,
+        "gauge_up_down_layers": 0,
+        "gauge_vo_layers": 0,
+        "pack_bit_mismatches": 0,
+        "pack_max_dequant_diff": 0.0,
+        "pack_roundtrip_calls": 162,
+        "quant_time_s": 3.164,
+        "routed_experts_quantized": 2944,
+        "sih_col_layers_applied": 0,
+        "sinkhorn_calls": 0,
+        "sinkhorn_max_dev_from_1": 0.0
+      },
+      "restore_s": 6.001,
+      "tok_per_s": 8297.3
+    },
+    "nvfp4_g16__packed_dstar_u64": {
+      "delta_nll_vs_bf16": 0.038117,
+      "delta_ppl_vs_bf16": 0.3168,
+      "eval_wall_s": 1.94,
+      "mean_nll": 2.136492,
+      "n_tokens": 16352,
+      "nvml": {
+        "disclaimer": "Energy readings are not guaranteed to be consistent due to uncontrollable variables (thermal state, ambient temperature, fan curve, and dynamic power limits).",
+        "effective_poll_hz": 20.04,
+        "energy_j_per_tok": 0.04331893,
+        "energy_j_run": 841.167,
+        "energy_tok_per_j": 23.0846,
+        "energy_wh_run": 0.233657,
+        "gb_per_j": 0.0,
+        "gb_per_s": 0.0,
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "max_mem_used_gib": 88.724,
+        "nvml_avg_power_w": 366.394,
+        "peak_temp_c": 45.0,
+        "poll_fail": 0,
+        "poll_ok": 46,
+        "sample_count": 46,
+        "steps": 19,
+        "telemetry_complete": true,
+        "temp_mean_c": 44.07,
+        "thr_fail": 0,
+        "thr_ok": 46,
+        "throttle_mask_or": 0,
+        "tok_per_s": 8458.05,
+        "total_gb": 0.0,
+        "total_tokens": 19418,
+        "wall_s": 2.2958
+      },
+      "ppl": 8.4697,
+      "quant_meta": {
+        "effective_model_bpw": 4.5,
+        "gauge_up_down_layers": 0,
+        "gauge_vo_layers": 0,
+        "pack_bit_mismatches": 0,
+        "pack_max_dequant_diff": 0.0,
+        "pack_roundtrip_calls": 162,
+        "quant_time_s": 5.853,
+        "routed_experts_quantized": 2944,
+        "sih_col_layers_applied": 0,
+        "sinkhorn_calls": 0,
+        "sinkhorn_max_dev_from_1": 0.0
+      },
+      "restore_s": 5.934,
+      "tok_per_s": 8428.76
+    },
+    "nvfp4_g16__packed_freegauge_sinkhorn_sihcol": {
+      "delta_nll_vs_bf16": 0.042974,
+      "delta_ppl_vs_bf16": 0.358,
+      "eval_wall_s": 1.9307,
+      "mean_nll": 2.141349,
+      "n_tokens": 16352,
+      "nvml": {
+        "disclaimer": "Energy readings are not guaranteed to be consistent due to uncontrollable variables (thermal state, ambient temperature, fan curve, and dynamic power limits).",
+        "effective_poll_hz": 20.13,
+        "energy_j_per_tok": 0.04255861,
+        "energy_j_run": 826.4031,
+        "energy_tok_per_j": 23.497,
+        "energy_wh_run": 0.229556,
+        "gb_per_j": 0.0,
+        "gb_per_s": 0.0,
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "max_mem_used_gib": 88.724,
+        "nvml_avg_power_w": 361.602,
+        "peak_temp_c": 45.0,
+        "poll_fail": 0,
+        "poll_ok": 46,
+        "sample_count": 46,
+        "steps": 19,
+        "telemetry_complete": true,
+        "temp_mean_c": 44.04,
+        "thr_fail": 0,
+        "thr_ok": 46,
+        "throttle_mask_or": 0,
+        "tok_per_s": 8496.56,
+        "total_gb": 0.0,
+        "total_tokens": 19418,
+        "wall_s": 2.2854
+      },
+      "ppl": 8.5109,
+      "quant_meta": {
+        "effective_model_bpw": 4.500017,
+        "gauge_up_down_layers": 23,
+        "gauge_vo_layers": 6,
+        "pack_bit_mismatches": 0,
+        "pack_max_dequant_diff": 0.0,
+        "pack_roundtrip_calls": 162,
+        "quant_time_s": 5.932,
+        "routed_experts_quantized": 2944,
+        "sih_col_layers_applied": 3,
+        "sinkhorn_calls": 23,
+        "sinkhorn_max_dev_from_1": 3.0
+      },
+      "restore_s": 5.936,
+      "tok_per_s": 8469.36
+    },
+    "nvfp4_g16__packed_id": {
+      "delta_nll_vs_bf16": 0.051446,
+      "delta_ppl_vs_bf16": 0.4304,
+      "eval_wall_s": 1.9601,
+      "mean_nll": 2.149821,
+      "n_tokens": 16352,
+      "nvml": {
+        "disclaimer": "Energy readings are not guaranteed to be consistent due to uncontrollable variables (thermal state, ambient temperature, fan curve, and dynamic power limits).",
+        "effective_poll_hz": 20.27,
+        "energy_j_per_tok": 0.044535436,
+        "energy_j_run": 864.7891,
+        "energy_tok_per_j": 22.454,
+        "energy_wh_run": 0.240219,
+        "gb_per_j": 0.0,
+        "gb_per_s": 0.0,
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "max_mem_used_gib": 88.724,
+        "nvml_avg_power_w": 372.889,
+        "peak_temp_c": 45.0,
+        "poll_fail": 0,
+        "poll_ok": 47,
+        "sample_count": 47,
+        "steps": 19,
+        "telemetry_complete": true,
+        "temp_mean_c": 43.98,
+        "thr_fail": 0,
+        "thr_ok": 47,
+        "throttle_mask_or": 0,
+        "tok_per_s": 8372.87,
+        "total_gb": 0.0,
+        "total_tokens": 19418,
+        "wall_s": 2.3192
+      },
+      "ppl": 8.5833,
+      "quant_meta": {
+        "effective_model_bpw": 4.5,
+        "gauge_up_down_layers": 0,
+        "gauge_vo_layers": 0,
+        "pack_bit_mismatches": 0,
+        "pack_max_dequant_diff": 0.0,
+        "pack_roundtrip_calls": 162,
+        "quant_time_s": 5.491,
+        "routed_experts_quantized": 2944,
+        "sih_col_layers_applied": 0,
+        "sinkhorn_calls": 0,
+        "sinkhorn_max_dev_from_1": 0.0
+      },
+      "restore_s": 5.935,
+      "tok_per_s": 8342.6
+    },
+    "nvfp4_g16__r5_shuffled_cal": {
+      "delta_nll_vs_bf16": 2.201572,
+      "delta_ppl_vs_bf16": 65.543,
+      "eval_wall_s": 1.9027,
+      "mean_nll": 4.299947,
+      "n_tokens": 16352,
+      "ppl": 73.6959,
+      "quant_meta": {
+        "effective_model_bpw": 4.5,
+        "gauge_up_down_layers": 0,
+        "gauge_vo_layers": 0,
+        "pack_bit_mismatches": 0,
+        "pack_max_dequant_diff": 0.0,
+        "pack_roundtrip_calls": 162,
+        "quant_time_s": 5.857,
+        "routed_experts_quantized": 2944,
+        "sih_col_layers_applied": 0,
+        "sinkhorn_calls": 0,
+        "sinkhorn_max_dev_from_1": 0.0
+      },
+      "restore_s": 6.015,
+      "tok_per_s": 8594.08
+    },
+    "nvfp4_g16__r5_wrong_inv": {
+      "delta_nll_vs_bf16": 16.071861,
+      "delta_ppl_vs_bf16": 77845460.4562,
+      "eval_wall_s": 1.8817,
+      "mean_nll": 18.170236,
+      "n_tokens": 16352,
+      "ppl": 77845468.6091,
+      "quant_meta": {
+        "effective_model_bpw": 4.5,
+        "gauge_up_down_layers": 0,
+        "gauge_vo_layers": 0,
+        "pack_bit_mismatches": 0,
+        "pack_max_dequant_diff": 0.0,
+        "pack_roundtrip_calls": 162,
+        "quant_time_s": 5.853,
+        "routed_experts_quantized": 2944,
+        "sih_col_layers_applied": 0,
+        "sinkhorn_calls": 0,
+        "sinkhorn_max_dev_from_1": 0.0
+      },
+      "restore_s": 6.004,
+      "tok_per_s": 8690.19
+    }
+  },
+  "part_2d_within_model_xt08_bf16": {
+    "apply_gauge_orbit": "diag_orbit",
+    "bootstrap_p_freegauge_ot_vs_mismatched": 0.0,
+    "bootstrap_p_freegauge_ot_vs_raw_od": 0.0,
+    "bootstrap_p_matched_wp50_vs_wp35": 0.002,
+    "d_proj": 192,
+    "matched_gauge_mode": "diag",
+    "methods": {
+      "constellation_wp_a035_g005": {
+        "mean_cosine": 0.481957,
+        "med_rank": 1.0,
+        "n_test": 100,
+        "r1": 0.59,
+        "r10": 0.9,
+        "r5": 0.85
+      },
+      "freegauge_matched_wp_a050": {
+        "mean_cosine": 0.734122,
+        "med_rank": 1.0,
+        "n_test": 100,
+        "r1": 0.95,
+        "r10": 0.99,
+        "r5": 0.99
+      },
+      "freegauge_sinkhorn_jvp_ot": {
+        "mean_cosine": 0.734104,
+        "med_rank": 1.0,
+        "n_test": 100,
+        "r1": 0.95,
+        "r10": 0.99,
+        "r5": 0.99,
+        "sinkhorn_ot": {
+          "diag_mass": 0.174172,
+          "frob_dev_from_id": 0.047914,
+          "jvp_envelope": -0.167246,
+          "marginal_err": 0.0,
+          "non_identity_verified": true,
+          "ot_cost": 0.832688,
+          "ot_w2": 0.912517
+        }
+      },
+      "null_mismatched_gauge": {
+        "mean_cosine": 0.384292,
+        "med_rank": 2.5,
+        "n_test": 100,
+        "r1": 0.4,
+        "r10": 0.76,
+        "r5": 0.67
+      },
+      "null_random_orth": {
+        "mean_cosine": 0.008147,
+        "med_rank": 45.0,
+        "n_test": 100,
+        "r1": 0.0,
+        "r10": 0.13,
+        "r5": 0.07
+      },
+      "null_shuffled_pairs": {
+        "mean_cosine": 0.000363,
+        "med_rank": 55.0,
+        "n_test": 100,
+        "r1": 0.0,
+        "r10": 0.06,
+        "r5": 0.04
+      },
+      "optimized_lenses_herded_100": {
+        "mean_cosine": 0.453321,
+        "med_rank": 2.0,
+        "n_fit_docs": 100,
+        "n_test": 100,
+        "r1": 0.46,
+        "r10": 0.79,
+        "r5": 0.73
+      },
+      "random_subset_100": {
+        "mean_cosine": 0.251999,
+        "med_rank": 8.5,
+        "n_fit_docs": 100,
+        "n_test": 100,
+        "r1": 0.2,
+        "r10": 0.53,
+        "r5": 0.44
+      },
+      "raw_procrustes_od": {
+        "mean_cosine": 0.384292,
+        "med_rank": 2.5,
+        "n_test": 100,
+        "r1": 0.4,
+        "r10": 0.76,
+        "r5": 0.67
+      },
+      "variance_matched_ridge": {
+        "mean_cosine": 0.668603,
+        "med_rank": 1.0,
+        "n_test": 100,
+        "r1": 0.83,
+        "r10": 1.0,
+        "r5": 0.96
+      },
+      "variational_wp_a050_g005": {
+        "mean_cosine": 0.535976,
+        "med_rank": 1.0,
+        "n_test": 100,
+        "r1": 0.7,
+        "r10": 0.97,
+        "r5": 0.89
+      }
+    },
+    "mismatched_gauge_mode": "raw_od",
+    "n_fit": 300,
+    "n_test": 100,
+    "pair_name": "nemotron_3p5_lightning_30b_gauge_to_hub_bf16"
+  },
+  "part_2d_within_model_xt08_nvfp4": {
+    "apply_gauge_orbit": "diag_orbit",
+    "bootstrap_p_freegauge_ot_vs_mismatched": 0.0025,
+    "bootstrap_p_freegauge_ot_vs_raw_od": 0.0025,
+    "bootstrap_p_matched_wp50_vs_wp35": 0.137,
+    "d_proj": 192,
+    "matched_gauge_mode": "diag",
+    "methods": {
+      "constellation_wp_a035_g005": {
+        "mean_cosine": 0.433469,
+        "med_rank": 1.0,
+        "n_test": 100,
+        "r1": 0.66,
+        "r10": 0.96,
+        "r5": 0.9
+      },
+      "freegauge_matched_wp_a050": {
+        "mean_cosine": 0.730827,
+        "med_rank": 1.0,
+        "n_test": 100,
+        "r1": 0.93,
+        "r10": 0.99,
+        "r5": 0.99
+      },
+      "freegauge_sinkhorn_jvp_ot": {
+        "mean_cosine": 0.730817,
+        "med_rank": 1.0,
+        "n_test": 100,
+        "r1": 0.93,
+        "r10": 0.99,
+        "r5": 0.99,
+        "sinkhorn_ot": {
+          "diag_mass": 0.17349,
+          "frob_dev_from_id": 0.047955,
+          "jvp_envelope": -0.166647,
+          "marginal_err": 0.0,
+          "non_identity_verified": true,
+          "ot_cost": 0.833287,
+          "ot_w2": 0.912846
+        }
+      },
+      "null_mismatched_gauge": {
+        "mean_cosine": 0.359119,
+        "med_rank": 1.0,
+        "n_test": 100,
+        "r1": 0.51,
+        "r10": 0.91,
+        "r5": 0.84
+      },
+      "null_random_orth": {
+        "mean_cosine": 0.020615,
+        "med_rank": 43.0,
+        "n_test": 100,
+        "r1": 0.01,
+        "r10": 0.07,
+        "r5": 0.04
+      },
+      "null_shuffled_pairs": {
+        "mean_cosine": 0.04628,
+        "med_rank": 38.5,
+        "n_test": 100,
+        "r1": 0.02,
+        "r10": 0.19,
+        "r5": 0.1
+      },
+      "optimized_lenses_herded_100": {
+        "mean_cosine": 0.362925,
+        "med_rank": 2.5,
+        "n_fit_docs": 100,
+        "n_test": 100,
+        "r1": 0.35,
+        "r10": 0.69,
+        "r5": 0.6
+      },
+      "random_subset_100": {
+        "mean_cosine": 0.440244,
+        "med_rank": 2.0,
+        "n_fit_docs": 100,
+        "n_test": 100,
+        "r1": 0.39,
+        "r10": 0.84,
+        "r5": 0.75
+      },
+      "raw_procrustes_od": {
+        "mean_cosine": 0.359119,
+        "med_rank": 1.0,
+        "n_test": 100,
+        "r1": 0.51,
+        "r10": 0.91,
+        "r5": 0.84
+      },
+      "variance_matched_ridge": {
+        "mean_cosine": 0.528164,
+        "med_rank": 1.0,
+        "n_test": 100,
+        "r1": 0.64,
+        "r10": 0.95,
+        "r5": 0.86
+      },
+      "variational_wp_a050_g005": {
+        "mean_cosine": 0.471969,
+        "med_rank": 1.0,
+        "n_test": 100,
+        "r1": 0.68,
+        "r10": 0.97,
+        "r5": 0.92
+      }
+    },
+    "mismatched_gauge_mode": "raw_od",
+    "n_fit": 300,
+    "n_test": 100,
+    "pair_name": "nemotron_3p5_lightning_30b_gauge_to_hub_nvfp4_packed"
+  },
+  "schema": "brev_polymerized_sm120.arm2_model.v1",
+  "teardown_vram_mib": 4247.24,
+  "vram_bf16_gib": 58.852,
+  "wikitext2_cal_sha256": "456332d8655ce98a7f84f13d26b6162a2c46ad471924a51ea06c8156827d9fca",
+  "wikitext2_test_sha256": "b4c051ccf9e98abe7bb6fb836359853f84702e1487fcf3c1e851624c8619e0c8"
+}

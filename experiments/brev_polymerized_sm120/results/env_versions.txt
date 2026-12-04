@@ -1,0 +1,1 @@
+torch= 2.11.0+cu128 cuda= 12.8 triton= 3.6.0 transformers= 5.26.0 gpu= NVIDIA RTX PRO 6000 Blackwell Server Edition cc= (12, 0)

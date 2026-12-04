@@ -1,0 +1,146 @@
+{
+  "collinearity_and_smw": {
+    "biruni_stereographic_sphere_err": 4e-16,
+    "cayley_max_det_err": 1.1e-15,
+    "cayley_max_ortho_err": 1.3e-15,
+    "cayley_nan_count": 0,
+    "cofactor_det_identity_err": 1e-15,
+    "cofactor_transport_nan_count": 0,
+    "gram_schmidt_finite_max_ortho_err": 1.732018969295,
+    "gram_schmidt_nan_count": 139,
+    "n_collinear_near_collinear": 1000,
+    "n_triples_total": 10000,
+    "smw_rank6_logdet_err": 2e-15
+  },
+  "device": "cuda:0",
+  "integrator_and_ot_w2": {
+    "bch_deterministic_sweep": [
+      {
+        "euler_mean_abs_dH": 0.24673682,
+        "euler_ortho_err": 0.617779455307,
+        "steps": 400,
+        "strang_cayley_mean_abs_dH": 6.751e-05,
+        "strang_cayley_ortho_err": 4.46e-14,
+        "tau": 0.01,
+        "trotter_mean_abs_dH": 0.01398731,
+        "trotter_ortho_err": 2.97e-14
+      },
+      {
+        "euler_mean_abs_dH": 0.49540003,
+        "euler_ortho_err": 1.483394721834,
+        "steps": 200,
+        "strang_cayley_mean_abs_dH": 0.00026981,
+        "strang_cayley_ortho_err": 1.94e-14,
+        "tau": 0.02,
+        "trotter_mean_abs_dH": 0.0275314,
+        "trotter_ortho_err": 1.87e-14
+      },
+      {
+        "euler_mean_abs_dH": 1.00253123,
+        "euler_ortho_err": 4.387624962288,
+        "steps": 100,
+        "strang_cayley_mean_abs_dH": 0.0010762,
+        "strang_cayley_ortho_err": 1.48e-14,
+        "tau": 0.04,
+        "trotter_mean_abs_dH": 0.05547953,
+        "trotter_ortho_err": 1.4e-14
+      },
+      {
+        "euler_mean_abs_dH": 2.06202275,
+        "euler_ortho_err": 23.095196510122,
+        "steps": 50,
+        "strang_cayley_mean_abs_dH": 0.00437442,
+        "strang_cayley_ortho_err": 1.21e-14,
+        "tau": 0.08,
+        "trotter_mean_abs_dH": 0.10844098,
+        "trotter_ortho_err": 9.2e-15
+      }
+    ],
+    "cayley_palindromic_strang_bch": {
+      "final_max_ortho_err": 3.29e-14,
+      "mean_mh_accept_prob": 0.99307,
+      "sinkhorn_jvp_energy_w2": {
+        "diag_mass": 0.003763,
+        "frob_dev_from_id": 0.062957,
+        "jvp_envelope": -2.909568,
+        "marginal_err": 1.1e-09,
+        "non_identity_verified": true,
+        "raw_ot_w2": 0.486391,
+        "sinkhorn_div_sq": 0.1277545,
+        "sinkhorn_w2": 0.357428
+      },
+      "sinkhorn_jvp_torus_w2": {
+        "diag_mass": 0.003268,
+        "frob_dev_from_id": 0.063332,
+        "jvp_envelope": -1.570842,
+        "marginal_err": 1.8033e-06,
+        "non_identity_verified": true,
+        "raw_ot_w2": 0.7339,
+        "sinkhorn_div_sq": 0.41559088,
+        "sinkhorn_w2": 0.644663
+      }
+    },
+    "energy_w2_reduction_pct": 99.062,
+    "langevin_n_traj": 256,
+    "langevin_steps": 600,
+    "langevin_tau": 0.18,
+    "nvml_gpu_benchmark": {
+      "disclaimer": "Energy readings are not guaranteed to be consistent due to uncontrollable variables (thermal state, ambient temperature, fan curve, and dynamic power limits).",
+      "effective_poll_hz": 20.38,
+      "energy_j_per_tok": 5.1988e-05,
+      "energy_j_run": 238.4966,
+      "energy_tok_per_j": 19235.1618,
+      "energy_wh_run": 0.066249,
+      "gb_per_j": 0.0,
+      "gb_per_s": 0.0,
+      "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "max_mem_used_gib": 1.392,
+      "nvml_avg_power_w": 108.001,
+      "peak_temp_c": 29.0,
+      "poll_fail": 0,
+      "poll_ok": 45,
+      "sample_count": 45,
+      "steps": 1120,
+      "telemetry_complete": true,
+      "temp_mean_c": 29.0,
+      "thr_fail": 0,
+      "thr_ok": 45,
+      "throttle_mask_or": 0,
+      "tok_per_s": 2077424.83,
+      "token_def": "trajectory_steps_4096_batch",
+      "total_gb": 0.0,
+      "total_tokens": 4587520,
+      "wall_s": 2.2083
+    },
+    "onesided_euler_redraw": {
+      "final_max_ortho_err": 202995.193422,
+      "mean_mh_accept_prob": 0.078826,
+      "redraw_filter_drops": 134805,
+      "sinkhorn_jvp_energy_w2": {
+        "diag_mass": 0.003847,
+        "frob_dev_from_id": 0.062386,
+        "jvp_envelope": -11.122044,
+        "marginal_err": 9e-10,
+        "non_identity_verified": true,
+        "raw_ot_w2": 38.307664,
+        "sinkhorn_div_sq": 1451.91151441,
+        "sinkhorn_w2": 38.103957
+      },
+      "sinkhorn_jvp_torus_w2": {
+        "diag_mass": 0.003813,
+        "frob_dev_from_id": 0.062514,
+        "jvp_envelope": -2.496645,
+        "marginal_err": 2.0276e-06,
+        "non_identity_verified": true,
+        "raw_ot_w2": 4.402426,
+        "sinkhorn_div_sq": 19.21939496,
+        "sinkhorn_w2": 4.383993
+      }
+    },
+    "strang_bch_order_slope": 2.0049,
+    "torus_w2_reduction_pct": 85.295,
+    "trotter_bch_order_slope": 0.9875
+  },
+  "schema": "brev_polymerized_sm120.arm3_xt09_so3_strang.v1",
+  "wall_s": 11.718
+}

@@ -1,0 +1,676 @@
+{
+  "energy_disclaimer": "Energy readings are not guaranteed to be consistent due to uncontrollable variables (thermal state, ambient temperature, fan curve, and dynamic power limits).",
+  "external_cli_gates_required": [
+    "3x_minus_I",
+    "aletheia_mutate_100pct",
+    "aletheia_audit_check"
+  ],
+  "external_cli_gates_verified_in_script": false,
+  "gate_verification_scope": "in_script_offline_raw_receipt_rederivation",
+  "honest_architecture_notes": [
+    "KG5 null_mismatched_gauge aliasing: in the frozen live run, null_mismatched_gauge aliased raw_procrustes_od (w_od) on 10/12 pairs (within-model nemotron_3p5_lightning_30b, qwen35_27b + 6/6 cross-model), remaining distinct ONLY on gemma4_31b within-model (1/3 NVFP4, 2/12 pairs). Therefore true distinct KG5 comparisons are: 2/3 win over raw_procrustes_od, 3/3 win over null_shuffled_pairs & null_random_orth, and 1/1 distinct mismatched-gauge win (gemma4_31b); the PREREG min_matched_beats_mismatched_regimes>=2 criterion is NOT met (1/2).",
+    "Cross-model EXP-CONSTELLATION-FREEGAUGE-OT is FALSIFIED_CROSS_MODEL: FG+OT regressed below raw_procrustes_od on 4/6 pairs (R@10 0.70..0.78 vs 0.85..0.94, bootstrap p=0.985..1.0), tied on 2/6 pairs, and won 0/6; 4 pairs forced Diag gauge onto O(d_h) target gemma4_31b. Arm 2 OT alignment uses primal Sinkhorn barycentric coupling only (0.90*yq + 0.10*n*P@yq before Procrustes refit); jvp_envelope is logged as an envelope-theorem diagnostic and never enters W.",
+    "Arm 1 bent_4 32/32 dominance over non-bent D_g nulls is an exact deterministic algebraic dominance (bent_4 worst_par=4.0 < non-bent filter floor 16.0 for all balanced g with max|W_g|>=8 across all 32 RM(1,4) affine codewords), NOT an independent-sample statistical test (archived binomial count 2.33e-10 is tautological under the max|W_g|>=8 filter).",
+    "Arm 1 throughput & roofline denominators: application logical R+W payload 946.401 GB/s (Thue-Morse 943.217 GB/s) vs ncu hardware DRAM counter 851.816 GB/s (53.37% peak); ncu kernel Duration reconciles with Thue-Morse within 0.089% on u64 (569.696 vs 569.192 us) and 0.077% on bent4 (569.664 vs 569.223 us). Archived arm1_holoemit_u64_xt07.json is from the primary run (early return on --ncu-kernel prevented overwrite; remote launcher hardened post-run with explicit --cubin-path isolation).",
+    "Arm 2 NVFP4_g16 bit-width & Gemma-4 NLL: 4.50 bpw covers 4-bit FP4 nibbles + 0.5 bpw FP8 E4M3 micro-scales; including per-row FP32 global scales (32/K bpw, already counted in packed_bytes), true storage bpw across 2B projections is nemotron_3p5_lightning_30b 4.5078..4.5119, qwen35_27b 4.5018..4.5062, gemma4_31b 4.5015..4.5060. Gemma-4-31B-it INT4_g64 full-model NLL favors packed_id (+0.01983) over rotated arms (+0.04170..+0.05177), whereas Gemma-4 NVFP4_g16 packed_dstar_u64 cuts delta-NLL by 98.5% (+0.00080 vs +0.05179) and freegauge_sinkhorn_sihcol cuts delta-NLL by 21.6% (+0.04061).",
+    "Arm 2 R5 nvfp4_g16__r5_shuffled_cal degrades dNLL strictly worse than calibrated packed_dstar_u64 on all 3/3 models (nemotron_3p5_lightning_30b +2.201572 (57.76x vs dstar_u64), qwen35_27b +0.034292 (1.8x vs dstar_u64), gemma4_31b +0.017412 (21.85x vs dstar_u64)); on gemma4_31b, U_64 under shuffled scales (+0.017412) still beats unrotated packed_id (+0.051787) and freegauge_sinkhorn_sihcol (+0.040613) while losing to calibrated packed_dstar_u64 (+0.000797).",
+    "Real-model INT4_g64 Had.16.3+ActGram-EF beats D*+U_64 on 43/59 (72.9%) stratified projections overall (Gemma-4 18/20=90.0%, Qwen3.5 20/29=69.0%, Nemotron-3.5 5/10=50.0%); NVFP4_g16 Had.16.3 vs U_64 median abs diff is 0.124..0.173 dB.",
+    "Arm 3 OT-W2 methodology scope: baseline uses un-orthonormalized explicit Euler with unadjusted RedrawFilter (134805/153600 = 87.76% steps dropped, ortho_err=202995.193422) and logs diag_exp_neg_dH=0.078826 without applying MH (verified in source; unlike Cayley+Strang applied MH=0.99307); BEFORE OT-W2, ONLY the diverged Euler baseline is clamped (v_bad.clamp(-50, 50), r_bad[:,0,0].clamp(-5, 5)) while Strang and Boltzmann reference remain unclamped. Furthermore, compute_sinkhorn_divergence_w2 uses per-term adaptive eps_eff=eps*max(median(C),1) rather than a single shared epsilon (with max(...,0) clamping) and logs fixed-eps envelope jvp_envelope (exact only for median(C)<=1, diagnostic only). An orthonormalized Euler+MH control with shared epsilon is deferred ($0.00 extra GPU spend).",
+    "Brev wall & runtime stack reconciliation: CUDA driver/toolchain=13.2/13.2 vs PyTorch runtime=2.11.0+cu128 (CUDA 12.8). Measured remote run start_utc->end_utc=3550 s (59.17 min); active_compute_wall_s=4135 s ($5.5133) spans provision_start->delete_done (incl. 366 s pre-ready provisioning); billed_wall_s=4778 s ($6.3707) adds 643 s post-delete zero-confirmation polling.",
+    "NVML SW Power Cap (0x4) occurred on 14/25 streams (gemma4_31b=7, qwen35_27b=7) at 545.72-587.60 W (GPU limit 600.00 W); 0 disallowed HW/thermal/unknown throttle events. Archived ncu .err files: 3/3 contain only exact benign pynvml FutureWarning lines (3/3 referencing remote container /opt/ paths, 0 empty, 0 unexpected lines, 0 local host user-home leaks)."
+  ],
+  "in_script_cross_model_constellation_pass": false,
+  "in_script_silicon_and_quant_gates_pass": true,
+  "in_script_within_model_constellation_prereg_pass": false,
+  "in_script_within_model_distinct_comparisons_pass": true,
+  "kill_gates": {
+    "KG1_brev_lifecycle_and_budget": {
+      "active_compute_spend_usd": 5.5133,
+      "active_compute_wall_min": 68.92,
+      "active_compute_wall_s": 4135,
+      "billed_wall_min": 79.63,
+      "billed_wall_s": 4778,
+      "compute_cap": "12.0",
+      "cuda_driver_version": "13.2",
+      "cuda_toolchain_version": "13.2",
+      "driver_version": "595.112.07",
+      "estimated_spend_usd": 6.3707,
+      "exec_window_min": 59.17,
+      "exec_window_s": 3550,
+      "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "gpu_power_limit_w": 600.0,
+      "hard_cap_usd": 16.0,
+      "hourly_rate_usd": 4.8,
+      "instance_id": "wult7f4h0",
+      "instance_type": "g7e.4xlarge",
+      "lifecycle_and_host_receipts_parsed": 15,
+      "pass": true,
+      "post_delete_confirm_s": 643,
+      "post_delete_instances": 0,
+      "pre_ready_provision_s": 366,
+      "torch_cuda_runtime": "12.8",
+      "torch_version": "2.11.0+cu128",
+      "vram_gib_receipt": 96,
+      "vram_total_mib": 97887
+    },
+    "KG2_live_lean_holoemit_u64_sm120": {
+      "batched_parity_ints": 4194304,
+      "batched_parity_tiles": 65536,
+      "bent4_thue_morse_median_us": 569.223,
+      "bent6_nvml_gb_per_s": 947.053,
+      "lean_body_verbatim_sha256": "d3a6da555cb42247d7fe809269a9b5cb02e59f1b47bc56c5dfec842fe2af7e90",
+      "max_fp64_abs_err": 0.0,
+      "ncu_bent4_vs_thue_morse_rel_diff_pct": 0.077,
+      "ncu_err_audit": {
+        "benign_pynvml_futurewarning_files": 3,
+        "empty_err_files": 0,
+        "files_checked": 3,
+        "remote_opt_path_present_files": 3,
+        "unexpected_err_lines": 0
+      },
+      "ncu_summary": {
+        "holo_wht_u64_batched": {
+          "achieved_occ_pct": 27.89,
+          "cc": "12.0",
+          "dram_pct_peak": 53.37,
+          "duration_us": 569.696,
+          "kernel_name": "holo_wht_u64_batched",
+          "local_spill_requests": 0,
+          "ncu_allocated_regs": 16,
+          "ncu_dram_gb_per_s": 851.816,
+          "ptxas_used_regs": 14,
+          "shared_spill_requests": 0,
+          "theoretical_occ_pct": 100.0
+        },
+        "holo_wht_u64_bent4_batched": {
+          "achieved_occ_pct": 28.16,
+          "cc": "12.0",
+          "dram_pct_peak": 53.37,
+          "duration_us": 569.664,
+          "kernel_name": "holo_wht_u64_bent4_batched",
+          "local_spill_requests": 0,
+          "ncu_allocated_regs": 16,
+          "ncu_dram_gb_per_s": 851.859,
+          "ptxas_used_regs": 14,
+          "shared_spill_requests": 0,
+          "theoretical_occ_pct": 100.0
+        },
+        "holo_wht_u64_bent6_batched": {
+          "achieved_occ_pct": 28.02,
+          "cc": "12.0",
+          "dram_pct_peak": 53.35,
+          "duration_us": 569.92,
+          "kernel_name": "holo_wht_u64_bent6_batched",
+          "local_spill_requests": 0,
+          "ncu_allocated_regs": 16,
+          "ncu_dram_gb_per_s": 851.477,
+          "ptxas_used_regs": 14,
+          "shared_spill_requests": 0,
+          "theoretical_occ_pct": 100.0
+        }
+      },
+      "ncu_u64_vs_thue_morse_rel_diff_pct": 0.089,
+      "pass": true,
+      "ptxas_rc": 0,
+      "sass_exec_insn_counts": {
+        "holo_wht_u64_batched_sm120.sass": 144,
+        "tier1_sm120.sass": 23,
+        "wht_u64_sm120.sass": 37
+      },
+      "sass_raw_line_counts": {
+        "holo_wht_u64_batched_sm120.sass": 184,
+        "tier1_sm120.sass": 48,
+        "wht_u64_sm120.sass": 48
+      },
+      "tier1_sm120_sha256": "0c10981b5e0564af7daba317fcd9c55614bee3f87c1113afb4f383673eac92b6",
+      "total_exact_mismatches": 0,
+      "u64_nvml_avg_power_w": 292.55,
+      "u64_nvml_gb_per_s": 946.401,
+      "u64_nvml_tok4096_per_j": 98725.42,
+      "u64_thue_morse_gb_per_s": 943.217,
+      "u64_thue_morse_median_us": 569.192,
+      "wht_u64_all80_fnv64": "61ec0d95f0b2bf95",
+      "wht_u64_live_test_vectors": 80,
+      "wht_u64_sm120_sha256": "1ccdda55903c9e4ff8af7cf8082bccde5802342b145f41ac8f178614c8bc171c"
+    },
+    "KG3_xt07_bent4_rm14_had163_actgram": {
+      "archived_legacy_binomial_p_tautological": 2.33e-10,
+      "bent4_beats_random_dg_null": "32/32",
+      "bent4_dg_dominance_scope": "exact_deterministic_algebraic_dominance_not_statistical_hypothesis_test",
+      "bent4_null_dg_worst_par_min": 16.0,
+      "bent4_nvml_gb_per_s": 946.928,
+      "bent4_nvml_tok4096_per_j": 89569.68,
+      "bent4_vs_u64_latency_ratio": 1.000055,
+      "bent4_worst_par": 4.0,
+      "independent_combinatorics": {
+        "bent4_abs_walsh": 4,
+        "bent4_bitmask_hex": "0x7888",
+        "bent4_rm14_dists": [
+          6,
+          10
+        ],
+        "min_dist": 6
+      },
+      "max_bent4_vs_u64_latency_ratio_prereg": 1.05,
+      "par_reduction_sylvester_over_bent4": 16.0,
+      "par_reduction_sylvester_over_bent6": 64.0,
+      "pass": true,
+      "per_model_had163_actgram_ef": {
+        "gemma4_31b": {
+          "frac": 0.9,
+          "int4_had163_ef_beats_u64": "18/20",
+          "nvfp4_had163_vs_u64_median_abs_diff_db": 0.1723
+        },
+        "nemotron_3p5_lightning_30b": {
+          "frac": 0.5,
+          "int4_had163_ef_beats_u64": "5/10",
+          "nvfp4_had163_vs_u64_median_abs_diff_db": 0.124
+        },
+        "qwen35_27b": {
+          "frac": 0.6897,
+          "int4_had163_ef_beats_u64": "20/29",
+          "nvfp4_had163_vs_u64_median_abs_diff_db": 0.1728
+        }
+      },
+      "real_model_had163_actgram_ef_int4_frac": 0.7288,
+      "real_model_had163_actgram_ef_int4_wins_total": "43/59"
+    },
+    "KG4_arm2_true_packed_quant_and_live_sinkhorn": {
+      "models": {
+        "gemma4_31b": {
+          "bf16_nll": 3.234186,
+          "bf16_tok_per_j": 7.428,
+          "fp64_invariance_pass": true,
+          "fp64_obstruction_pass": true,
+          "hf_id": "google/gemma-4-31B-it",
+          "int4_bent4_u64_dnll": 0.0417,
+          "int4_dstar_u64_dnll": 0.041989,
+          "int4_freegauge_sinkhorn_dnll": 0.051771,
+          "int4_id_dnll": 0.019829,
+          "n_tokens": 15648,
+          "nvfp4_dstar_u64_dnll": 0.000797,
+          "nvfp4_freegauge_sinkhorn_dnll": 0.040613,
+          "nvfp4_id_dnll": 0.051787,
+          "nvfp4_reported_payload_plus_fp8_bpw": 4.5,
+          "nvfp4_true_bpw_with_fp32_global_scale_range": [
+            4.5015,
+            4.506
+          ],
+          "pack_bit_mismatches": 0,
+          "r5_shuffled_cal_dnll": 0.017412,
+          "r5_shuffled_cal_vs_dstar_u64_ratio": 21.85,
+          "r5_wrong_inv_dnll": 23.1349,
+          "sinkhorn_calls": 60
+        },
+        "nemotron_3p5_lightning_30b": {
+          "bf16_nll": 2.098375,
+          "bf16_tok_per_j": 22.012,
+          "fp64_invariance_pass": true,
+          "fp64_obstruction_pass": true,
+          "hf_id": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+          "int4_bent4_u64_dnll": 0.025136,
+          "int4_dstar_u64_dnll": 0.035506,
+          "int4_freegauge_sinkhorn_dnll": 0.0328,
+          "int4_id_dnll": 0.10464,
+          "n_tokens": 16352,
+          "nvfp4_dstar_u64_dnll": 0.038117,
+          "nvfp4_freegauge_sinkhorn_dnll": 0.042974,
+          "nvfp4_id_dnll": 0.051446,
+          "nvfp4_reported_payload_plus_fp8_bpw": 4.5,
+          "nvfp4_true_bpw_with_fp32_global_scale_range": [
+            4.5078,
+            4.5119
+          ],
+          "pack_bit_mismatches": 0,
+          "r5_shuffled_cal_dnll": 2.201572,
+          "r5_shuffled_cal_vs_dstar_u64_ratio": 57.76,
+          "r5_wrong_inv_dnll": 16.0719,
+          "sinkhorn_calls": 23
+        },
+        "qwen35_27b": {
+          "bf16_nll": 1.938256,
+          "bf16_tok_per_j": 9.849,
+          "fp64_invariance_pass": true,
+          "fp64_obstruction_pass": true,
+          "hf_id": "Qwen/Qwen3.5-27B",
+          "int4_bent4_u64_dnll": 0.02219,
+          "int4_dstar_u64_dnll": 0.018186,
+          "int4_freegauge_sinkhorn_dnll": 0.017061,
+          "int4_id_dnll": 0.02813,
+          "n_tokens": 16352,
+          "nvfp4_dstar_u64_dnll": 0.019057,
+          "nvfp4_freegauge_sinkhorn_dnll": 0.022973,
+          "nvfp4_id_dnll": 0.024718,
+          "nvfp4_reported_payload_plus_fp8_bpw": 4.5,
+          "nvfp4_true_bpw_with_fp32_global_scale_range": [
+            4.5018,
+            4.5062
+          ],
+          "pack_bit_mismatches": 0,
+          "r5_shuffled_cal_dnll": 0.034292,
+          "r5_shuffled_cal_vs_dstar_u64_ratio": 1.8,
+          "r5_wrong_inv_dnll": 12.3342,
+          "sinkhorn_calls": 64
+        }
+      },
+      "nvfp4_bpw_scope": "4.50_bpw_payload_plus_fp8_block_scales_excl_per_row_fp32_global_scale_32_over_K_included_in_packed_bytes",
+      "pass": true,
+      "ppl_rederivation_scope": "verified_n_tokens_delta_nll_and_unclamped_log_ppl_identity_raw_per_token_nlls_not_archived"
+    },
+    "KG5_xt08_constellation_vs_freegauge_ot": {
+      "cross_model_hub_pairs": {
+        "nemotron_3p5_lightning_30b__to__gemma4_31b__bf16": {
+          "fg_ot_r10": 0.7,
+          "fg_ot_vs_raw_outcome": "REGRESSED",
+          "herded_100_r10": 0.35,
+          "matched_gauge_mode": "diag",
+          "mismatched_aliases_raw_od": true,
+          "mismatched_gauge_mode": "raw_od",
+          "mismatched_r10": 0.89,
+          "p_vs_mismatched": 1.0,
+          "p_vs_raw": 1.0,
+          "random_orth_r10": 0.07,
+          "raw_r10": 0.89,
+          "ridge_r10": 0.76,
+          "shuffled_r10": 0.14,
+          "wp35_r10": 0.88
+        },
+        "nemotron_3p5_lightning_30b__to__gemma4_31b__nvfp4_retention": {
+          "fg_ot_r10": 0.76,
+          "fg_ot_vs_raw_outcome": "REGRESSED",
+          "herded_100_r10": 0.35,
+          "matched_gauge_mode": "diag",
+          "mismatched_aliases_raw_od": true,
+          "mismatched_gauge_mode": "raw_od",
+          "mismatched_r10": 0.94,
+          "p_vs_mismatched": 1.0,
+          "p_vs_raw": 1.0,
+          "random_orth_r10": 0.1,
+          "raw_r10": 0.94,
+          "ridge_r10": 0.84,
+          "shuffled_r10": 0.16,
+          "wp35_r10": 0.93
+        },
+        "nemotron_3p5_lightning_30b__to__qwen35_27b__bf16": {
+          "fg_ot_r10": 1.0,
+          "fg_ot_vs_raw_outcome": "TIED",
+          "herded_100_r10": 0.88,
+          "matched_gauge_mode": "diag",
+          "mismatched_aliases_raw_od": true,
+          "mismatched_gauge_mode": "raw_od",
+          "mismatched_r10": 1.0,
+          "p_vs_mismatched": 1.0,
+          "p_vs_raw": 1.0,
+          "random_orth_r10": 0.04,
+          "raw_r10": 1.0,
+          "ridge_r10": 1.0,
+          "shuffled_r10": 0.05,
+          "wp35_r10": 1.0
+        },
+        "nemotron_3p5_lightning_30b__to__qwen35_27b__nvfp4_retention": {
+          "fg_ot_r10": 1.0,
+          "fg_ot_vs_raw_outcome": "TIED",
+          "herded_100_r10": 0.94,
+          "matched_gauge_mode": "diag",
+          "mismatched_aliases_raw_od": true,
+          "mismatched_gauge_mode": "raw_od",
+          "mismatched_r10": 1.0,
+          "p_vs_mismatched": 1.0,
+          "p_vs_raw": 1.0,
+          "random_orth_r10": 0.15,
+          "raw_r10": 1.0,
+          "ridge_r10": 1.0,
+          "shuffled_r10": 0.14,
+          "wp35_r10": 1.0
+        },
+        "qwen35_27b__to__gemma4_31b__bf16": {
+          "fg_ot_r10": 0.75,
+          "fg_ot_vs_raw_outcome": "REGRESSED",
+          "herded_100_r10": 0.45,
+          "matched_gauge_mode": "diag",
+          "mismatched_aliases_raw_od": true,
+          "mismatched_gauge_mode": "raw_od",
+          "mismatched_r10": 0.85,
+          "p_vs_mismatched": 0.985,
+          "p_vs_raw": 0.985,
+          "random_orth_r10": 0.09,
+          "raw_r10": 0.85,
+          "ridge_r10": 0.78,
+          "shuffled_r10": 0.18,
+          "wp35_r10": 0.84
+        },
+        "qwen35_27b__to__gemma4_31b__nvfp4_retention": {
+          "fg_ot_r10": 0.78,
+          "fg_ot_vs_raw_outcome": "REGRESSED",
+          "herded_100_r10": 0.52,
+          "matched_gauge_mode": "diag",
+          "mismatched_aliases_raw_od": true,
+          "mismatched_gauge_mode": "raw_od",
+          "mismatched_r10": 0.9,
+          "p_vs_mismatched": 0.9985,
+          "p_vs_raw": 0.9985,
+          "random_orth_r10": 0.15,
+          "raw_r10": 0.9,
+          "ridge_r10": 0.8,
+          "shuffled_r10": 0.14,
+          "wp35_r10": 0.93
+        }
+      },
+      "cross_model_status": "FALSIFIED_CROSS_MODEL",
+      "cross_model_summary": {
+        "diag_forced_on_gemma4_o_dh_count": 4,
+        "fg_ot_beats_raw_sig_count": 0,
+        "fg_ot_r10_range_on_regressed": [
+          0.7,
+          0.78
+        ],
+        "fg_ot_regressed_vs_raw_count": 4,
+        "fg_ot_tied_vs_raw_count": 2,
+        "max_p_vs_raw": 1.0,
+        "min_p_vs_raw": 0.985,
+        "mismatched_aliased_pairs": 6,
+        "raw_od_r10_range_on_regressed": [
+          0.85,
+          0.94
+        ],
+        "total_pairs": 6
+      },
+      "cross_model_transfer_pass": false,
+      "max_bootstrap_p_prereg": 0.05,
+      "mismatched_null_aliased_pairs": 10,
+      "mismatched_null_aliased_ratio": "10/12",
+      "mismatched_null_distinct_pairs": 2,
+      "mismatched_null_total_pairs": 12,
+      "nvfp4_regimes_beating_distinct_mismatched_sig": 1,
+      "nvfp4_regimes_beating_raw_od_sig": 2,
+      "pass": false,
+      "prereg_min_matched_beats_mismatched_regimes": 2,
+      "sinkhorn_ot_alignment_scope": "primal_barycentric_coupling_only_jvp_envelope_diagnostic_unused_in_W",
+      "sinkhorn_ot_non_identity_pairs_verified": 12,
+      "within_model_distinct_comparisons_pass": true,
+      "within_model_max_random_orth_r10": 0.16,
+      "within_model_max_shuffled_r10": 0.19,
+      "within_model_max_win_p_vs_distinct_mismatched": 0.0,
+      "within_model_max_win_p_vs_raw": 0.0025,
+      "within_model_nvfp4_aliased_regimes": [
+        "nemotron_3p5_lightning_30b",
+        "qwen35_27b"
+      ],
+      "within_model_nvfp4_distinct_mismatched_regimes": [
+        "gemma4_31b"
+      ],
+      "within_model_nvfp4_pass": false,
+      "within_model_prereg_distinct_mismatched_pass": false,
+      "within_model_regimes": {
+        "gemma4_31b": {
+          "bf16_fg_ot_r10": 0.95,
+          "bf16_mismatched_aliases_raw_od": false,
+          "bf16_mismatched_gauge_mode": "mismatched_diag_distort",
+          "bf16_mismatched_r10": 0.84,
+          "bf16_raw_r10": 0.88,
+          "bf16_wp35_r10": 0.94,
+          "nvfp4_fg_ot_r10": 0.92,
+          "nvfp4_mismatched_aliases_raw_od": false,
+          "nvfp4_mismatched_gauge_mode": "mismatched_diag_distort",
+          "nvfp4_mismatched_r10": 0.78,
+          "nvfp4_p_vs_mismatched": 0.0,
+          "nvfp4_p_vs_raw": 0.1205,
+          "nvfp4_random_orth_r10": 0.13,
+          "nvfp4_raw_r10": 0.89,
+          "nvfp4_shuffled_r10": 0.09,
+          "nvfp4_wp35_r10": 0.91
+        },
+        "nemotron_3p5_lightning_30b": {
+          "bf16_fg_ot_r10": 0.99,
+          "bf16_mismatched_aliases_raw_od": true,
+          "bf16_mismatched_gauge_mode": "raw_od",
+          "bf16_mismatched_r10": 0.76,
+          "bf16_raw_r10": 0.76,
+          "bf16_wp35_r10": 0.9,
+          "nvfp4_fg_ot_r10": 0.99,
+          "nvfp4_mismatched_aliases_raw_od": true,
+          "nvfp4_mismatched_gauge_mode": "raw_od",
+          "nvfp4_mismatched_r10": 0.91,
+          "nvfp4_p_vs_mismatched": 0.0025,
+          "nvfp4_p_vs_raw": 0.0025,
+          "nvfp4_random_orth_r10": 0.07,
+          "nvfp4_raw_r10": 0.91,
+          "nvfp4_shuffled_r10": 0.19,
+          "nvfp4_wp35_r10": 0.96
+        },
+        "qwen35_27b": {
+          "bf16_fg_ot_r10": 1.0,
+          "bf16_mismatched_aliases_raw_od": true,
+          "bf16_mismatched_gauge_mode": "raw_od",
+          "bf16_mismatched_r10": 1.0,
+          "bf16_raw_r10": 1.0,
+          "bf16_wp35_r10": 1.0,
+          "nvfp4_fg_ot_r10": 1.0,
+          "nvfp4_mismatched_aliases_raw_od": true,
+          "nvfp4_mismatched_gauge_mode": "raw_od",
+          "nvfp4_mismatched_r10": 0.87,
+          "nvfp4_p_vs_mismatched": 0.0,
+          "nvfp4_p_vs_raw": 0.0,
+          "nvfp4_random_orth_r10": 0.16,
+          "nvfp4_raw_r10": 0.87,
+          "nvfp4_shuffled_r10": 0.1,
+          "nvfp4_wp35_r10": 0.96
+        }
+      },
+      "within_model_status": "PARTIAL_DISTINCT_COMPARISONS_PASS_PREREG_MISMATCHED_ALIASED_1OF2",
+      "within_model_total_regimes": 3
+    },
+    "KG6_xt09_so3_cayley_strang_bch_ot": {
+      "arm3_ot_max_marginal_err": 2.0276e-06,
+      "arm3_ot_min_frob_dev_from_id": 0.062386,
+      "cayley_collinear_nans": 0,
+      "cayley_max_ortho_err": 1.3e-15,
+      "energy_w2_reduction_pct": 99.062,
+      "euler_baseline_scope": "unprojected_explicit_euler_with_unadjusted_redraw_filter_no_mh_applied_and_baseline_only_clamps_v50_r00_5",
+      "euler_diag_mean_exp_neg_dH": 0.078826,
+      "euler_final_ortho_err": 202995.193422,
+      "euler_mh_applied_per_source_audit": false,
+      "euler_redraw_drop_pct": 87.76,
+      "euler_redraw_drops": 134805,
+      "euler_total_steps": 153600,
+      "gram_schmidt_collinear_nans": 139,
+      "n_collinear_near_collinear": 1000,
+      "n_triples_total": 10000,
+      "ot_w2_methodology_scope": "baseline_only_clamps_v_pm50_r00_pm5_and_per_term_adaptive_eps_eff_jvp_envelope_diagnostic_only",
+      "pass": true,
+      "strang_bch_slope": 2.0049,
+      "strang_final_ortho_err": 3.29e-14,
+      "strang_mh_accept": 0.99307,
+      "torus_w2_reduction_pct": 85.295,
+      "trotter_bch_slope": 0.9875
+    },
+    "KG7_nvml_telemetry_and_hygiene": {
+      "hw_thermal_throttle_records": 0,
+      "hygiene_extensions_checked": [
+        ".py",
+        ".json",
+        ".md",
+        ".sh",
+        ".ptx",
+        ".sass",
+        ".txt",
+        ".csv",
+        ".err"
+      ],
+      "hygiene_files_verified": 46,
+      "max_temp_c": 58.0,
+      "nvml_power_limit_w": 600.0,
+      "nvml_streams_verified": 25,
+      "pass": true,
+      "sha256sums_entries_verified": 46,
+      "sw_power_cap_0x4_by_source": {
+        "gemma4_31b": 7,
+        "qwen35_27b": 7
+      },
+      "sw_power_cap_0x4_records": 14,
+      "sw_power_cap_power_w_range": [
+        545.72,
+        587.6
+      ]
+    }
+  },
+  "law4_novelty": "N1",
+  "overall_pass": false,
+  "payload_sha256": "acdb7f072772c5266ec867aacb01e4451ac934cfcb1a9010fdd0ecd52bdb0fae",
+  "r5_controls": {
+    "controls": [
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_WHT_U64_PTX_SHA",
+        "expected_code": "WHT_PTX_SHA_MISMATCH"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_PTXAS_SPILL_NONZERO",
+        "expected_code": "PTXAS_SPILL_NONZERO"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_SASS_LDL_NONZERO",
+        "expected_code": "SASS_LDL_NONZERO"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_U64_EXACT_MISMATCH",
+        "expected_code": "U64_EXACT_MISMATCH"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_BENT4_LATENCY_REGRESSION",
+        "expected_code": "BENT4_LATENCY_REGRESSION"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_PACK_ROUNDTRIP_MISMATCH",
+        "expected_code": "PACK_ROUNDTRIP_MISMATCH"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_DEAD_SINKHORN_ZERO_CALLS",
+        "expected_code": "DEAD_SINKHORN"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_IDENTITY_SINKHORN_OT",
+        "expected_code": "SINKHORN_OT_IDENTITY"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_MISMATCHED_GAUGE_BEATS_MATCHED",
+        "expected_code": "MISMATCHED_GAUGE_WIN"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_CAYLEY_ORTHO_DRIFT",
+        "expected_code": "CAYLEY_ORTHO_DRIFT"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_BREV_INSTANCES_NONZERO",
+        "expected_code": "BREV_INSTANCES_NONZERO"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_BREV_BUDGET_EXCEEDED",
+        "expected_code": "BREV_BUDGET_EXCEEDED"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_NVML_INCOMPLETE",
+        "expected_code": "NVML_INCOMPLETE"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_JSON_DUP_KEY",
+        "expected_code": "JSON_DUP_KEY"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_BREV_LS_NONZERO_INSTANCE",
+        "expected_code": "BREV_LS_NOT_ZERO"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_NCU_ERR_NONEMPTY",
+        "expected_code": "NCU_ERR_UNEXPECTED"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_CROSS_MODEL_METRIC",
+        "expected_code": "XT08_CROSS_METRIC_TAMPER"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_ACTIVE_SPEND_MATH",
+        "expected_code": "BREV_ACTIVE_SPEND_RECALC"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_NVML_UNKNOWN_THROTTLE_BIT",
+        "expected_code": "NVML_UNKNOWN_THROTTLE_BIT"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_R5_SHUFFLED_CAL_BEATS_CAL",
+        "expected_code": "R5_SHUFFLED_CAL_BEATS_CALIBRATED"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_MISMATCHED_NULL_ALIASED",
+        "expected_code": "MISMATCHED_NULL_ALIASED"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_NVML_GBS_RATIO",
+        "expected_code": "NVML_GBS_RECALC_MISMATCH"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_NVML_TOK_PER_J_RATIO",
+        "expected_code": "NVML_TOK_PER_J_RECALC_MISMATCH"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_NVML_POWER_RATIO",
+        "expected_code": "NVML_POWER_RECALC_MISMATCH"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_BENT4_PAR_RATIO",
+        "expected_code": "BENT4_PAR_RECALC_MISMATCH"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_BENT4_SIGN_P_RATIO",
+        "expected_code": "BENT4_SIGN_P_RECALC_MISMATCH"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_ARM3_W2_REDUCTION_PCT",
+        "expected_code": "ARM3_W2_RED_RECALC_MISMATCH"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_ARM3_OT_TORUS_IDENTITY",
+        "expected_code": "SINKHORN_OT_IDENTITY"
+      },
+      {
+        "caught": true,
+        "control_id": "R5_TAMPER_ARM3_OT_MARGINAL_ERR",
+        "expected_code": "ARM3_SINKHORN_OT_MARG"
+      }
+    ],
+    "controls_caught": 29,
+    "controls_run": 29
+  },
+  "raw_receipts_newly_parsed_r1": 18,
+  "raw_receipts_parsed_count": 37,
+  "schema": "brev_polymerized_sm120.stage1_verdict.v3",
+  "status": "PARTIAL_SILICON_PASS_WITHIN_1OF2_DISTINCT_NULL_CROSS_FALSIFIED",
+  "study_id": "EXP-BREV-POLYMERIZED-SM120"
+}

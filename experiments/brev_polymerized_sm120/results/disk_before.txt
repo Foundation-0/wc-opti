@@ -1,0 +1,3 @@
+Filesystem                      Size  Used Avail Use% Mounted on
+/dev/root                       117G   62G   55G  53% /
+/dev/mapper/vg.01-lv_ephemeral  1.7T  7.0G  1.7T   1% /opt/dlami/nvme

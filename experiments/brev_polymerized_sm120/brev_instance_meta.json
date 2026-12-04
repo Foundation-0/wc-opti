@@ -1,0 +1,15 @@
+{
+  "workspaces": [
+    {
+      "name": "poly-sm120-bw",
+      "id": "wult7f4h0",
+      "status": "RUNNING",
+      "build_status": "COMPLETED",
+      "shell_status": "READY",
+      "health_status": "HEALTHY",
+      "instance_type": "g7e.4xlarge",
+      "instance_kind": "gpu",
+      "gpu": "RTX PRO Server 6000"
+    }
+  ]
+}

@@ -1,0 +1,111 @@
+{
+  "schema": "brev_polymerized_sm120.prereg.v1",
+  "study_id": "EXP-BREV-POLYMERIZED-SM120",
+  "date_utc": "2026-12-04",
+  "hardware_target": "NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120, 96 GB VRAM)",
+  "budget_spec": {
+    "hard_cap_usd": 16.0,
+    "max_wall_minutes": 90,
+    "max_instances": 1,
+    "mandatory_teardown_instances": 0
+  },
+  "lean_ptx_anchors": {
+    "wht_u64_sm120_ptx_sha256": "1ccdda55903c9e4ff8af7cf8082bccde5802342b145f41ac8f178614c8bc171c",
+    "tier1_sm120_ptx_sha256": "0c10981b5e0564af7daba317fcd9c55614bee3f87c1113afb4f383673eac92b6",
+    "source_study": "studies/holoemit_ir_lift",
+    "lean_public_theorem_count": 107,
+    "target_sm": "sm_120"
+  },
+  "models_2026": [
+    {
+      "key": "nemotron_3p5_lightning_30b",
+      "hf_id": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+      "expected_gauge_regime": "ReLU2_deg2_and_GL_dh"
+    },
+    {
+      "key": "qwen35_27b",
+      "hf_id": "Qwen/Qwen3.5-27B",
+      "expected_gauge_regime": "Diag_dh_gated"
+    },
+    {
+      "key": "gemma4_31b",
+      "hf_id": "google/gemma-4-31B-it",
+      "expected_gauge_regime": "O_dh_vnorm"
+    }
+  ],
+  "kill_gates": {
+    "KG1_brev_lifecycle_and_budget": {
+      "max_spend_usd": 16.0,
+      "max_wall_s": 5400,
+      "required_post_delete_instances": 0,
+      "required_compute_cap": "12.0"
+    },
+    "KG2_live_lean_holoemit_u64_sm120": {
+      "ptxas_rc": 0,
+      "max_stack_bytes": 0,
+      "max_spill_bytes": 0,
+      "max_sass_ldl": 0,
+      "max_sass_stl": 0,
+      "exact_int_mismatches": 0,
+      "max_fp64_abs_err": 1e-12,
+      "min_batched_gb_per_s": 500.0
+    },
+    "KG3_xt07_bent4_rm14_had163_actgram": {
+      "bent4_flat_walsh_abs": 4,
+      "bent4_min_hamming_dist_rm14": 6,
+      "min_rm14_par_reduction_ratio": 1.5,
+      "max_bent4_vs_u64_latency_ratio": 1.05,
+      "max_bent4_vs_random_nonbent_p": 0.01,
+      "bent4_ptxas_spills": 0
+    },
+    "KG4_arm2_true_packed_quant_and_live_sinkhorn": {
+      "pack_roundtrip_bit_mismatches": 0,
+      "max_pack_dequant_abs_err": 0.0,
+      "min_sinkhorn_calls_per_model": 1,
+      "min_sinkhorn_ot_dev_from_id": 0.001,
+      "max_sinkhorn_ot_marginal_err": 1e-05,
+      "min_r5_wrong_inv_delta_nll": 2.0,
+      "max_fp64_gauge_invariance_err": 1e-11,
+      "min_fp64_obstruction_err": 0.005
+    },
+    "KG5_xt08_constellation_vs_freegauge_ot": {
+      "min_obstructed_regimes_beating_raw_od": 2,
+      "min_matched_beats_mismatched_regimes": 2,
+      "max_shuffled_null_r10": 0.25,
+      "max_bootstrap_p": 0.05
+    },
+    "KG6_xt09_so3_cayley_strang_bch_ot": {
+      "cayley_collinear_nan_count": 0,
+      "max_cayley_ortho_err": 1e-13,
+      "min_euler_ortho_err": 0.1,
+      "min_strang_bch_order_slope": 1.8,
+      "min_strang_mh_accept": 0.5,
+      "min_ot_w2_reduction_pct": 25.0,
+      "min_sinkhorn_ot_dev_from_id": 0.001
+    },
+    "KG7_nvml_telemetry_and_hygiene": {
+      "min_nvml_poll_ok": 35,
+      "max_nvml_poll_fail": 0,
+      "min_nvml_thr_ok": 35,
+      "max_nvml_thr_fail": 0,
+      "max_hw_thermal_throttle_records": 0,
+      "min_r5_negative_controls": 12
+    }
+  },
+  "required_r5_controls": [
+    "R5_TAMPER_WHT_U64_PTX_SHA",
+    "R5_TAMPER_PTXAS_SPILL_NONZERO",
+    "R5_TAMPER_SASS_LDL_NONZERO",
+    "R5_TAMPER_U64_EXACT_MISMATCH",
+    "R5_TAMPER_BENT4_LATENCY_REGRESSION",
+    "R5_TAMPER_PACK_ROUNDTRIP_MISMATCH",
+    "R5_TAMPER_DEAD_SINKHORN_ZERO_CALLS",
+    "R5_TAMPER_IDENTITY_SINKHORN_OT",
+    "R5_TAMPER_MISMATCHED_GAUGE_BEATS_MATCHED",
+    "R5_TAMPER_CAYLEY_ORTHO_DRIFT",
+    "R5_TAMPER_BREV_INSTANCES_NONZERO",
+    "R5_TAMPER_BREV_BUDGET_EXCEEDED",
+    "R5_TAMPER_NVML_INCOMPLETE",
+    "R5_TAMPER_JSON_DUP_KEY"
+  ]
+}

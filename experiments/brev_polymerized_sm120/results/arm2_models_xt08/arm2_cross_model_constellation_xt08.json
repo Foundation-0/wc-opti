@@ -1,0 +1,688 @@
+{
+  "cross_model_pairs": {
+    "nemotron_3p5_lightning_30b__to__gemma4_31b__bf16": {
+      "apply_gauge_orbit": null,
+      "bootstrap_p_freegauge_ot_vs_mismatched": 1.0,
+      "bootstrap_p_freegauge_ot_vs_raw_od": 1.0,
+      "bootstrap_p_matched_wp50_vs_wp35": 1.0,
+      "d_proj": 192,
+      "matched_gauge_mode": "diag",
+      "methods": {
+        "constellation_wp_a035_g005": {
+          "mean_cosine": 0.416239,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.45,
+          "r10": 0.88,
+          "r5": 0.81
+        },
+        "freegauge_matched_wp_a050": {
+          "mean_cosine": 0.387406,
+          "med_rank": 4.0,
+          "n_test": 100,
+          "r1": 0.36,
+          "r10": 0.7,
+          "r5": 0.58
+        },
+        "freegauge_sinkhorn_jvp_ot": {
+          "mean_cosine": 0.387601,
+          "med_rank": 3.5,
+          "n_test": 100,
+          "r1": 0.36,
+          "r10": 0.7,
+          "r5": 0.58,
+          "sinkhorn_ot": {
+            "diag_mass": 0.150442,
+            "frob_dev_from_id": 0.049259,
+            "jvp_envelope": -0.14099,
+            "marginal_err": 0.0,
+            "non_identity_verified": true,
+            "ot_cost": 0.858988,
+            "ot_w2": 0.926816
+          }
+        },
+        "null_mismatched_gauge": {
+          "mean_cosine": 0.397933,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.4,
+          "r10": 0.89,
+          "r5": 0.78
+        },
+        "null_random_orth": {
+          "mean_cosine": -0.009235,
+          "med_rank": 60.0,
+          "n_test": 100,
+          "r1": 0.0,
+          "r10": 0.07,
+          "r5": 0.05
+        },
+        "null_shuffled_pairs": {
+          "mean_cosine": 0.05724,
+          "med_rank": 40.5,
+          "n_test": 100,
+          "r1": 0.01,
+          "r10": 0.14,
+          "r5": 0.09
+        },
+        "optimized_lenses_herded_100": {
+          "mean_cosine": 0.168715,
+          "med_rank": 23.0,
+          "n_fit_docs": 100,
+          "n_test": 100,
+          "r1": 0.07,
+          "r10": 0.35,
+          "r5": 0.21
+        },
+        "random_subset_100": {
+          "mean_cosine": 0.244783,
+          "med_rank": 14.0,
+          "n_fit_docs": 100,
+          "n_test": 100,
+          "r1": 0.1,
+          "r10": 0.33,
+          "r5": 0.24
+        },
+        "raw_procrustes_od": {
+          "mean_cosine": 0.397933,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.4,
+          "r10": 0.89,
+          "r5": 0.78
+        },
+        "variance_matched_ridge": {
+          "mean_cosine": 0.418999,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.36,
+          "r10": 0.76,
+          "r5": 0.67
+        },
+        "variational_wp_a050_g005": {
+          "mean_cosine": 0.419836,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.45,
+          "r10": 0.86,
+          "r5": 0.8
+        }
+      },
+      "mismatched_gauge_mode": "raw_od",
+      "n_fit": 300,
+      "n_test": 100,
+      "pair_name": "nemotron_3p5_lightning_30b__to__gemma4_31b__bf16"
+    },
+    "nemotron_3p5_lightning_30b__to__gemma4_31b__nvfp4_retention": {
+      "apply_gauge_orbit": null,
+      "bootstrap_p_freegauge_ot_vs_mismatched": 1.0,
+      "bootstrap_p_freegauge_ot_vs_raw_od": 1.0,
+      "bootstrap_p_matched_wp50_vs_wp35": 1.0,
+      "d_proj": 192,
+      "matched_gauge_mode": "diag",
+      "methods": {
+        "constellation_wp_a035_g005": {
+          "mean_cosine": 0.426774,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.46,
+          "r10": 0.93,
+          "r5": 0.84
+        },
+        "freegauge_matched_wp_a050": {
+          "mean_cosine": 0.388834,
+          "med_rank": 3.0,
+          "n_test": 100,
+          "r1": 0.38,
+          "r10": 0.76,
+          "r5": 0.61
+        },
+        "freegauge_sinkhorn_jvp_ot": {
+          "mean_cosine": 0.388921,
+          "med_rank": 3.0,
+          "n_test": 100,
+          "r1": 0.38,
+          "r10": 0.76,
+          "r5": 0.61,
+          "sinkhorn_ot": {
+            "diag_mass": 0.150113,
+            "frob_dev_from_id": 0.049281,
+            "jvp_envelope": -0.140595,
+            "marginal_err": 0.0,
+            "non_identity_verified": true,
+            "ot_cost": 0.859383,
+            "ot_w2": 0.927029
+          }
+        },
+        "null_mismatched_gauge": {
+          "mean_cosine": 0.412177,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.41,
+          "r10": 0.94,
+          "r5": 0.84
+        },
+        "null_random_orth": {
+          "mean_cosine": -0.010321,
+          "med_rank": 60.0,
+          "n_test": 100,
+          "r1": 0.0,
+          "r10": 0.1,
+          "r5": 0.03
+        },
+        "null_shuffled_pairs": {
+          "mean_cosine": 0.015958,
+          "med_rank": 40.5,
+          "n_test": 100,
+          "r1": 0.02,
+          "r10": 0.16,
+          "r5": 0.06
+        },
+        "optimized_lenses_herded_100": {
+          "mean_cosine": 0.177588,
+          "med_rank": 20.5,
+          "n_fit_docs": 100,
+          "n_test": 100,
+          "r1": 0.07,
+          "r10": 0.35,
+          "r5": 0.18
+        },
+        "random_subset_100": {
+          "mean_cosine": 0.19923,
+          "med_rank": 19.5,
+          "n_fit_docs": 100,
+          "n_test": 100,
+          "r1": 0.09,
+          "r10": 0.32,
+          "r5": 0.22
+        },
+        "raw_procrustes_od": {
+          "mean_cosine": 0.412177,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.41,
+          "r10": 0.94,
+          "r5": 0.84
+        },
+        "variance_matched_ridge": {
+          "mean_cosine": 0.42996,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.42,
+          "r10": 0.84,
+          "r5": 0.68
+        },
+        "variational_wp_a050_g005": {
+          "mean_cosine": 0.428397,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.48,
+          "r10": 0.92,
+          "r5": 0.82
+        }
+      },
+      "mismatched_gauge_mode": "raw_od",
+      "n_fit": 300,
+      "n_test": 100,
+      "pair_name": "nemotron_3p5_lightning_30b__to__gemma4_31b__nvfp4_retention"
+    },
+    "nemotron_3p5_lightning_30b__to__qwen35_27b__bf16": {
+      "apply_gauge_orbit": null,
+      "bootstrap_p_freegauge_ot_vs_mismatched": 1.0,
+      "bootstrap_p_freegauge_ot_vs_raw_od": 1.0,
+      "bootstrap_p_matched_wp50_vs_wp35": 1.0,
+      "d_proj": 192,
+      "matched_gauge_mode": "diag",
+      "methods": {
+        "constellation_wp_a035_g005": {
+          "mean_cosine": 0.874795,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 0.99,
+          "r10": 1.0,
+          "r5": 1.0
+        },
+        "freegauge_matched_wp_a050": {
+          "mean_cosine": 0.890728,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 1.0,
+          "r10": 1.0,
+          "r5": 1.0
+        },
+        "freegauge_sinkhorn_jvp_ot": {
+          "mean_cosine": 0.890754,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 1.0,
+          "r10": 1.0,
+          "r5": 1.0,
+          "sinkhorn_ot": {
+            "diag_mass": 0.225848,
+            "frob_dev_from_id": 0.044901,
+            "jvp_envelope": -0.225343,
+            "marginal_err": 0.0,
+            "non_identity_verified": true,
+            "ot_cost": 0.774575,
+            "ot_w2": 0.8801
+          }
+        },
+        "null_mismatched_gauge": {
+          "mean_cosine": 0.85935,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 0.98,
+          "r10": 1.0,
+          "r5": 1.0
+        },
+        "null_random_orth": {
+          "mean_cosine": -0.017194,
+          "med_rank": 63.5,
+          "n_test": 100,
+          "r1": 0.01,
+          "r10": 0.04,
+          "r5": 0.01
+        },
+        "null_shuffled_pairs": {
+          "mean_cosine": -0.03092,
+          "med_rank": 65.0,
+          "n_test": 100,
+          "r1": 0.0,
+          "r10": 0.05,
+          "r5": 0.03
+        },
+        "optimized_lenses_herded_100": {
+          "mean_cosine": 0.525852,
+          "med_rank": 2.0,
+          "n_fit_docs": 100,
+          "n_test": 100,
+          "r1": 0.48,
+          "r10": 0.88,
+          "r5": 0.83
+        },
+        "random_subset_100": {
+          "mean_cosine": 0.438245,
+          "med_rank": 1.0,
+          "n_fit_docs": 100,
+          "n_test": 100,
+          "r1": 0.55,
+          "r10": 0.9,
+          "r5": 0.89
+        },
+        "raw_procrustes_od": {
+          "mean_cosine": 0.85935,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 0.98,
+          "r10": 1.0,
+          "r5": 1.0
+        },
+        "variance_matched_ridge": {
+          "mean_cosine": 0.899459,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 1.0,
+          "r10": 1.0,
+          "r5": 1.0
+        },
+        "variational_wp_a050_g005": {
+          "mean_cosine": 0.880652,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 0.99,
+          "r10": 1.0,
+          "r5": 1.0
+        }
+      },
+      "mismatched_gauge_mode": "raw_od",
+      "n_fit": 300,
+      "n_test": 100,
+      "pair_name": "nemotron_3p5_lightning_30b__to__qwen35_27b__bf16"
+    },
+    "nemotron_3p5_lightning_30b__to__qwen35_27b__nvfp4_retention": {
+      "apply_gauge_orbit": null,
+      "bootstrap_p_freegauge_ot_vs_mismatched": 1.0,
+      "bootstrap_p_freegauge_ot_vs_raw_od": 1.0,
+      "bootstrap_p_matched_wp50_vs_wp35": 1.0,
+      "d_proj": 192,
+      "matched_gauge_mode": "diag",
+      "methods": {
+        "constellation_wp_a035_g005": {
+          "mean_cosine": 0.874976,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 0.99,
+          "r10": 1.0,
+          "r5": 1.0
+        },
+        "freegauge_matched_wp_a050": {
+          "mean_cosine": 0.892106,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 1.0,
+          "r10": 1.0,
+          "r5": 1.0
+        },
+        "freegauge_sinkhorn_jvp_ot": {
+          "mean_cosine": 0.892151,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 1.0,
+          "r10": 1.0,
+          "r5": 1.0,
+          "sinkhorn_ot": {
+            "diag_mass": 0.224223,
+            "frob_dev_from_id": 0.044996,
+            "jvp_envelope": -0.223651,
+            "marginal_err": 0.0,
+            "non_identity_verified": true,
+            "ot_cost": 0.776269,
+            "ot_w2": 0.881061
+          }
+        },
+        "null_mismatched_gauge": {
+          "mean_cosine": 0.859052,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 0.98,
+          "r10": 1.0,
+          "r5": 1.0
+        },
+        "null_random_orth": {
+          "mean_cosine": -0.003601,
+          "med_rank": 52.5,
+          "n_test": 100,
+          "r1": 0.01,
+          "r10": 0.15,
+          "r5": 0.07
+        },
+        "null_shuffled_pairs": {
+          "mean_cosine": 0.027815,
+          "med_rank": 42.5,
+          "n_test": 100,
+          "r1": 0.0,
+          "r10": 0.14,
+          "r5": 0.04
+        },
+        "optimized_lenses_herded_100": {
+          "mean_cosine": 0.506388,
+          "med_rank": 1.0,
+          "n_fit_docs": 100,
+          "n_test": 100,
+          "r1": 0.61,
+          "r10": 0.94,
+          "r5": 0.89
+        },
+        "random_subset_100": {
+          "mean_cosine": 0.404305,
+          "med_rank": 3.0,
+          "n_fit_docs": 100,
+          "n_test": 100,
+          "r1": 0.36,
+          "r10": 0.84,
+          "r5": 0.64
+        },
+        "raw_procrustes_od": {
+          "mean_cosine": 0.859052,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 0.98,
+          "r10": 1.0,
+          "r5": 1.0
+        },
+        "variance_matched_ridge": {
+          "mean_cosine": 0.901176,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 1.0,
+          "r10": 1.0,
+          "r5": 1.0
+        },
+        "variational_wp_a050_g005": {
+          "mean_cosine": 0.881083,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 0.99,
+          "r10": 1.0,
+          "r5": 1.0
+        }
+      },
+      "mismatched_gauge_mode": "raw_od",
+      "n_fit": 300,
+      "n_test": 100,
+      "pair_name": "nemotron_3p5_lightning_30b__to__qwen35_27b__nvfp4_retention"
+    },
+    "qwen35_27b__to__gemma4_31b__bf16": {
+      "apply_gauge_orbit": null,
+      "bootstrap_p_freegauge_ot_vs_mismatched": 0.985,
+      "bootstrap_p_freegauge_ot_vs_raw_od": 0.985,
+      "bootstrap_p_matched_wp50_vs_wp35": 0.9895,
+      "d_proj": 192,
+      "matched_gauge_mode": "diag",
+      "methods": {
+        "constellation_wp_a035_g005": {
+          "mean_cosine": 0.438128,
+          "med_rank": 1.0,
+          "n_test": 100,
+          "r1": 0.51,
+          "r10": 0.84,
+          "r5": 0.75
+        },
+        "freegauge_matched_wp_a050": {
+          "mean_cosine": 0.424661,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.39,
+          "r10": 0.75,
+          "r5": 0.63
+        },
+        "freegauge_sinkhorn_jvp_ot": {
+          "mean_cosine": 0.424711,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.39,
+          "r10": 0.75,
+          "r5": 0.64,
+          "sinkhorn_ot": {
+            "diag_mass": 0.154109,
+            "frob_dev_from_id": 0.049063,
+            "jvp_envelope": -0.145708,
+            "marginal_err": 0.0,
+            "non_identity_verified": true,
+            "ot_cost": 0.854265,
+            "ot_w2": 0.924264
+          }
+        },
+        "null_mismatched_gauge": {
+          "mean_cosine": 0.421597,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.48,
+          "r10": 0.85,
+          "r5": 0.75
+        },
+        "null_random_orth": {
+          "mean_cosine": -0.012398,
+          "med_rank": 56.0,
+          "n_test": 100,
+          "r1": 0.01,
+          "r10": 0.09,
+          "r5": 0.04
+        },
+        "null_shuffled_pairs": {
+          "mean_cosine": 0.022702,
+          "med_rank": 46.0,
+          "n_test": 100,
+          "r1": 0.01,
+          "r10": 0.18,
+          "r5": 0.09
+        },
+        "optimized_lenses_herded_100": {
+          "mean_cosine": 0.287063,
+          "med_rank": 12.0,
+          "n_fit_docs": 100,
+          "n_test": 100,
+          "r1": 0.11,
+          "r10": 0.45,
+          "r5": 0.35
+        },
+        "random_subset_100": {
+          "mean_cosine": 0.211228,
+          "med_rank": 15.0,
+          "n_fit_docs": 100,
+          "n_test": 100,
+          "r1": 0.16,
+          "r10": 0.41,
+          "r5": 0.33
+        },
+        "raw_procrustes_od": {
+          "mean_cosine": 0.421597,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.48,
+          "r10": 0.85,
+          "r5": 0.75
+        },
+        "variance_matched_ridge": {
+          "mean_cosine": 0.453713,
+          "med_rank": 2.5,
+          "n_test": 100,
+          "r1": 0.37,
+          "r10": 0.78,
+          "r5": 0.63
+        },
+        "variational_wp_a050_g005": {
+          "mean_cosine": 0.442606,
+          "med_rank": 1.5,
+          "n_test": 100,
+          "r1": 0.5,
+          "r10": 0.86,
+          "r5": 0.74
+        }
+      },
+      "mismatched_gauge_mode": "raw_od",
+      "n_fit": 300,
+      "n_test": 100,
+      "pair_name": "qwen35_27b__to__gemma4_31b__bf16"
+    },
+    "qwen35_27b__to__gemma4_31b__nvfp4_retention": {
+      "apply_gauge_orbit": null,
+      "bootstrap_p_freegauge_ot_vs_mismatched": 0.9985,
+      "bootstrap_p_freegauge_ot_vs_raw_od": 0.9985,
+      "bootstrap_p_matched_wp50_vs_wp35": 1.0,
+      "d_proj": 192,
+      "matched_gauge_mode": "diag",
+      "methods": {
+        "constellation_wp_a035_g005": {
+          "mean_cosine": 0.448647,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.47,
+          "r10": 0.93,
+          "r5": 0.82
+        },
+        "freegauge_matched_wp_a050": {
+          "mean_cosine": 0.420085,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.37,
+          "r10": 0.78,
+          "r5": 0.65
+        },
+        "freegauge_sinkhorn_jvp_ot": {
+          "mean_cosine": 0.420034,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.37,
+          "r10": 0.78,
+          "r5": 0.65,
+          "sinkhorn_ot": {
+            "diag_mass": 0.154002,
+            "frob_dev_from_id": 0.049067,
+            "jvp_envelope": -0.145424,
+            "marginal_err": 0.0,
+            "non_identity_verified": true,
+            "ot_cost": 0.854547,
+            "ot_w2": 0.924417
+          }
+        },
+        "null_mismatched_gauge": {
+          "mean_cosine": 0.435525,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.44,
+          "r10": 0.9,
+          "r5": 0.81
+        },
+        "null_random_orth": {
+          "mean_cosine": 0.010718,
+          "med_rank": 44.0,
+          "n_test": 100,
+          "r1": 0.02,
+          "r10": 0.15,
+          "r5": 0.12
+        },
+        "null_shuffled_pairs": {
+          "mean_cosine": 0.039477,
+          "med_rank": 46.5,
+          "n_test": 100,
+          "r1": 0.01,
+          "r10": 0.14,
+          "r5": 0.08
+        },
+        "optimized_lenses_herded_100": {
+          "mean_cosine": 0.272486,
+          "med_rank": 10.0,
+          "n_fit_docs": 100,
+          "n_test": 100,
+          "r1": 0.11,
+          "r10": 0.52,
+          "r5": 0.38
+        },
+        "random_subset_100": {
+          "mean_cosine": 0.148148,
+          "med_rank": 24.5,
+          "n_fit_docs": 100,
+          "n_test": 100,
+          "r1": 0.08,
+          "r10": 0.33,
+          "r5": 0.17
+        },
+        "raw_procrustes_od": {
+          "mean_cosine": 0.435525,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.44,
+          "r10": 0.9,
+          "r5": 0.81
+        },
+        "variance_matched_ridge": {
+          "mean_cosine": 0.451535,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.44,
+          "r10": 0.8,
+          "r5": 0.7
+        },
+        "variational_wp_a050_g005": {
+          "mean_cosine": 0.45108,
+          "med_rank": 2.0,
+          "n_test": 100,
+          "r1": 0.45,
+          "r10": 0.94,
+          "r5": 0.8
+        }
+      },
+      "mismatched_gauge_mode": "raw_od",
+      "n_fit": 300,
+      "n_test": 100,
+      "pair_name": "qwen35_27b__to__gemma4_31b__nvfp4_retention"
+    }
+  },
+  "models_executed": [
+    "nemotron_3p5_lightning_30b",
+    "qwen35_27b",
+    "gemma4_31b"
+  ],
+  "schema": "brev_polymerized_sm120.arm2_cross_model_xt08.v1"
+}

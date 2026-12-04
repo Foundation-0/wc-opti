@@ -1,0 +1,413 @@
+{
+  "batched_sm120_ptx": {
+    "asm": {
+      "cubin_sha256": "0043ea01fb5c0f662870c8dc6ad5d8c9d61f37b6a30e2bbc63cb50dc1142914a",
+      "entries": {
+        "holo_wht_u64_batched": {
+          "registers": 14,
+          "smem_bytes": 256,
+          "spill_loads_bytes": 0,
+          "spill_stores_bytes": 0,
+          "stack_bytes": 0
+        },
+        "holo_wht_u64_bent4_batched": {
+          "registers": 14,
+          "smem_bytes": 256,
+          "spill_loads_bytes": 0,
+          "spill_stores_bytes": 0,
+          "stack_bytes": 0
+        },
+        "holo_wht_u64_bent6_batched": {
+          "registers": 14,
+          "smem_bytes": 256,
+          "spill_loads_bytes": 0,
+          "spill_stores_bytes": 0,
+          "stack_bytes": 0
+        }
+      },
+      "ok": true,
+      "ptx_sha256": "332660864d3db4740801dcd597ca48970bb94c76bd0a95c93bcbf2328b713837",
+      "ptxas_log": "ptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'holo_wht_u64_bent6_batched' for 'sm_120'\nptxas info    : Function properties for holo_wht_u64_bent6_batched\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 14 registers, used 1 barriers, 256 bytes smem\nptxas info    : Compile time = 3.121 ms\nptxas info    : Compiling entry function 'holo_wht_u64_bent4_batched' for 'sm_120'\nptxas info    : Function properties for holo_wht_u64_bent4_batched\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 14 registers, used 1 barriers, 256 bytes smem\nptxas info    : Compile time = 2.434 ms\nptxas info    : Compiling entry function 'holo_wht_u64_batched' for 'sm_120'\nptxas info    : Function properties for holo_wht_u64_batched\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 14 registers, used 1 barriers, 256 bytes smem\nptxas info    : Compile time = 2.303 ms",
+      "returncode": 0,
+      "sass_stats": {
+        "BAR": 3,
+        "LDL": 0,
+        "LDS": 3,
+        "LOP3_LUT": 8,
+        "SHFL": 15,
+        "STL": 0,
+        "STS": 3,
+        "sass_sha256": "538bd08d744be861bf78954c70c05322f8766895986bfa43b93d484164fd2377",
+        "total_sass_insns": 184
+      },
+      "sm_arch": "sm_120"
+    },
+    "bench_tiles_per_launch": 1048576,
+    "bent4_gb_per_s": 943.165,
+    "bent4_median_ms": 0.569223,
+    "bent4_slot_ms": [
+      0.569337,
+      0.569236,
+      0.569191,
+      0.56921
+    ],
+    "bent4_vs_u64_latency_ratio": 1.000055,
+    "gb_per_launch": 0.536871,
+    "nvml_runs": {
+      "holo_wht_u64_batched": {
+        "disclaimer": "Energy readings are not guaranteed to be consistent due to uncontrollable variables (thermal state, ambient temperature, fan curve, and dynamic power limits).",
+        "effective_poll_hz": 19.96,
+        "energy_j_per_tok": 1.0129e-05,
+        "energy_j_run": 659.672,
+        "energy_tok_per_j": 98725.4241,
+        "energy_wh_run": 0.183242,
+        "gb_per_j": 3.235,
+        "gb_per_s": 946.401,
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "max_mem_used_gib": 1.665,
+        "nvml_avg_power_w": 292.547,
+        "pct_rtxpro6000_1792gbs": 52.81,
+        "peak_temp_c": 33.0,
+        "poll_fail": 0,
+        "poll_ok": 45,
+        "sample_count": 45,
+        "steps": 3975,
+        "telemetry_complete": true,
+        "temp_mean_c": 31.51,
+        "thr_fail": 0,
+        "thr_ok": 45,
+        "throttle_mask_or": 0,
+        "tile_tok_per_j": 6318427.34,
+        "tiles_per_launch": 1048576,
+        "tiles_per_s": 1848458734.31,
+        "tok_per_s": 28881870.99,
+        "token_def": "4096-dim_token_eq_64_tiles_of_U64",
+        "total_gb": 2134.0619,
+        "total_tokens": 65126400,
+        "wall_s": 2.2549
+      },
+      "holo_wht_u64_bent4_batched": {
+        "disclaimer": "Energy readings are not guaranteed to be consistent due to uncontrollable variables (thermal state, ambient temperature, fan curve, and dynamic power limits).",
+        "effective_poll_hz": 19.97,
+        "energy_j_per_tok": 1.1164e-05,
+        "energy_j_run": 727.1032,
+        "energy_tok_per_j": 89569.6817,
+        "energy_wh_run": 0.201973,
+        "gb_per_j": 2.935,
+        "gb_per_s": 946.928,
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "max_mem_used_gib": 1.665,
+        "nvml_avg_power_w": 322.631,
+        "pct_rtxpro6000_1792gbs": 52.84,
+        "peak_temp_c": 34.0,
+        "poll_fail": 0,
+        "poll_ok": 45,
+        "sample_count": 45,
+        "steps": 3975,
+        "telemetry_complete": true,
+        "temp_mean_c": 33.49,
+        "thr_fail": 0,
+        "thr_ok": 45,
+        "throttle_mask_or": 0,
+        "tile_tok_per_j": 5732459.44,
+        "tiles_per_launch": 1048576,
+        "tiles_per_s": 1849442960.47,
+        "tok_per_s": 28897951.01,
+        "token_def": "4096-dim_token_eq_64_tiles_of_U64",
+        "total_gb": 2134.0619,
+        "total_tokens": 65126400,
+        "wall_s": 2.2537
+      },
+      "holo_wht_u64_bent6_batched": {
+        "disclaimer": "Energy readings are not guaranteed to be consistent due to uncontrollable variables (thermal state, ambient temperature, fan curve, and dynamic power limits).",
+        "effective_poll_hz": 19.97,
+        "energy_j_per_tok": 1.1278e-05,
+        "energy_j_run": 734.4635,
+        "energy_tok_per_j": 88672.07,
+        "energy_wh_run": 0.204018,
+        "gb_per_j": 2.9056,
+        "gb_per_s": 947.053,
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "max_mem_used_gib": 1.665,
+        "nvml_avg_power_w": 325.94,
+        "pct_rtxpro6000_1792gbs": 52.85,
+        "peak_temp_c": 35.0,
+        "poll_fail": 0,
+        "poll_ok": 45,
+        "sample_count": 45,
+        "steps": 3975,
+        "telemetry_complete": true,
+        "temp_mean_c": 34.8,
+        "thr_fail": 0,
+        "thr_ok": 45,
+        "throttle_mask_or": 0,
+        "tile_tok_per_j": 5675012.58,
+        "tiles_per_launch": 1048576,
+        "tiles_per_s": 1849689180.79,
+        "tok_per_s": 28901765.25,
+        "token_def": "4096-dim_token_eq_64_tiles_of_U64",
+        "total_gb": 2134.0619,
+        "total_tokens": 65126400,
+        "wall_s": 2.2534
+      }
+    },
+    "parity_65536_tiles_mismatches": {
+      "holo_wht_u64_batched": 0,
+      "holo_wht_u64_bent4_batched": 0,
+      "holo_wht_u64_bent6_batched": 0
+    },
+    "splice_hashes": {
+      "batched_ptx_sha256": "332660864d3db4740801dcd597ca48970bb94c76bd0a95c93bcbf2328b713837",
+      "lean_u64_body_sha256": "d3a6da555cb42247d7fe809269a9b5cb02e59f1b47bc56c5dfec842fe2af7e90",
+      "lean_u64_post_ld_sha256": "f1a799ec0c252f05eb065a2ff8e771d91e578187857ce191f6efb18851f60d3a"
+    },
+    "thue_morse_schedule": "ABBABAAB",
+    "thue_morse_slot_iters": 80,
+    "u64_gb_per_s": 943.217,
+    "u64_median_ms": 0.569192,
+    "u64_slot_ms": [
+      0.569127,
+      0.569395,
+      0.569183,
+      0.5692
+    ]
+  },
+  "hardware": {
+    "compute_cap": "12.0",
+    "cuobjdump_path": "/usr/local/cuda-13.2/bin/cuobjdump",
+    "driver_version": "595.112.07",
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "memory_total": "97887 MiB",
+    "ncu_path": "/usr/local/cuda-13.2/bin/ncu",
+    "ptxas_path": "/usr/local/cuda-13.2/bin/ptxas",
+    "ptxas_version": "ptxas: NVIDIA (R) Ptx optimizing assembler\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Mon_Mar_02_09:52:23_PM_PST_2026\nCuda compilation tools, release 13.2, V13.2.51\nBuild cuda_13.2.r13.2/compiler.37434383_0",
+    "sm_arch": "sm_120"
+  },
+  "schema": "brev_polymerized_sm120.arm1_holoemit_xt07.v1",
+  "verbatim_lean_ptx": {
+    "executed_via": [
+      "cuModuleLoadDataEx_JIT",
+      "ptxas_sm120_cubin_cuModuleLoad"
+    ],
+    "tier1_asm": {
+      "cubin_sha256": "286606488932b997aa8a4cc0d0e61252e532c7919f208df33999578f42acb36d",
+      "entries": {
+        "holo_a16_folded_parity_compat": {
+          "registers": 8,
+          "smem_bytes": 0,
+          "spill_loads_bytes": 0,
+          "spill_stores_bytes": 0,
+          "stack_bytes": 0
+        },
+        "holo_tier1_quant_scale_shift_s8": {
+          "registers": 8,
+          "smem_bytes": 0,
+          "spill_loads_bytes": 0,
+          "spill_stores_bytes": 0,
+          "stack_bytes": 0
+        }
+      },
+      "ok": true,
+      "ptx_sha256": "0c10981b5e0564af7daba317fcd9c55614bee3f87c1113afb4f383673eac92b6",
+      "ptxas_log": "ptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'holo_a16_folded_parity_compat' for 'sm_120'\nptxas info    : Function properties for holo_a16_folded_parity_compat\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 8 registers, used 0 barriers\nptxas info    : Compile time = 1.662 ms\nptxas info    : Compiling entry function 'holo_tier1_quant_scale_shift_s8' for 'sm_120'\nptxas info    : Function properties for holo_tier1_quant_scale_shift_s8\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 8 registers, used 0 barriers\nptxas info    : Compile time = 1.081 ms",
+      "returncode": 0,
+      "sass_stats": {
+        "BAR": 0,
+        "LDL": 0,
+        "LDS": 0,
+        "LOP3_LUT": 2,
+        "SHFL": 0,
+        "STL": 0,
+        "STS": 0,
+        "sass_sha256": "eada49211249062d07305c80089e56a1bd502064d846433b1231422e8777f0aa",
+        "total_sass_insns": 48
+      },
+      "sm_arch": "sm_120"
+    },
+    "tier1_parity_cases": 69,
+    "tier1_parity_mismatches": 0,
+    "tier1_qss_cases": 8,
+    "tier1_qss_mismatches": 0,
+    "tier1_sm120_sha256": "0c10981b5e0564af7daba317fcd9c55614bee3f87c1113afb4f383673eac92b6",
+    "wht_u64_adv_int16_2pass_peak": 2097088,
+    "wht_u64_adv_int8_peak": 8128,
+    "wht_u64_all80_fnv64": "61ec0d95f0b2bf95",
+    "wht_u64_asm": {
+      "cubin_sha256": "140577dae9bde343a9bd7af2a6c52624442526a94fca7653712299a8af462e42",
+      "entries": {
+        "holo_wht_u64_tiled": {
+          "registers": 14,
+          "smem_bytes": 256,
+          "spill_loads_bytes": 0,
+          "spill_stores_bytes": 0,
+          "stack_bytes": 0
+        }
+      },
+      "ok": true,
+      "ptx_sha256": "1ccdda55903c9e4ff8af7cf8082bccde5802342b145f41ac8f178614c8bc171c",
+      "ptxas_log": "ptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'holo_wht_u64_tiled' for 'sm_120'\nptxas info    : Function properties for holo_wht_u64_tiled\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 14 registers, used 1 barriers, 256 bytes smem\nptxas info    : Compile time = 2.849 ms",
+      "returncode": 0,
+      "sass_stats": {
+        "BAR": 1,
+        "LDL": 0,
+        "LDS": 1,
+        "LOP3_LUT": 1,
+        "SHFL": 5,
+        "STL": 0,
+        "STS": 1,
+        "sass_sha256": "02223041bd97beb2b30eb50e6758fccec00ac51b40cd48f972e02c8cc8f2b3ad",
+        "total_sass_insns": 48
+      },
+      "sm_arch": "sm_120"
+    },
+    "wht_u64_cubin_exact_mismatches": 0,
+    "wht_u64_involution_mismatches": 0,
+    "wht_u64_jit_exact_mismatches": 0,
+    "wht_u64_live_test_vectors": 80,
+    "wht_u64_max_fp64_abs_err": 0.0,
+    "wht_u64_sm120_sha256": "1ccdda55903c9e4ff8af7cf8082bccde5802342b145f41ac8f178614c8bc171c"
+  },
+  "xt07_signal_benchmark": {
+    "combinatorics": {
+      "bent4_abs_walsh_set": [
+        4
+      ],
+      "bent4_bitmask_hex": "0x7888",
+      "bent4_min_hamming_dist": 6,
+      "bent4_rm14_hamming_dists": [
+        6,
+        10
+      ],
+      "rm14_codeword_count": 32,
+      "rm14_weight_enumerator": {
+        "0": 1,
+        "16": 1,
+        "8": 30
+      }
+    },
+    "controlled_packed_sqnr_db": {
+      "int4_g64": {
+        "packed_dense_haar_o64": 19.2295,
+        "packed_i4_had163": 17.7091,
+        "packed_i4_had163_actgram_ef": 21.2233,
+        "packed_id": 19.7878,
+        "packed_sylvester_u64": 14.6325,
+        "packed_sylvester_u64_actgram_ef": 18.6273,
+        "packed_u64_bent4": 19.1705,
+        "packed_u64_bent4_actgram_ef": 23.1927,
+        "packed_u64_bent6": 19.758
+      },
+      "nvfp4_g16": {
+        "packed_dense_haar_o64": 20.3493,
+        "packed_i4_had163": 20.6919,
+        "packed_i4_had163_actgram_ef": 24.1233,
+        "packed_id": 20.3893,
+        "packed_sylvester_u64": 20.6321,
+        "packed_sylvester_u64_actgram_ef": 24.8775,
+        "packed_u64_bent4": 20.1785,
+        "packed_u64_bent4_actgram_ef": 24.5835,
+        "packed_u64_bent6": 20.3068
+      }
+    },
+    "par_reduction_sylvester_over_bent4": 16.0,
+    "par_reduction_sylvester_over_bent6": 64.0,
+    "random_nonbent_dg_null": {
+      "bent4_beats_null_count": 32,
+      "exact_sign_test_p": 2.33e-10,
+      "mean_par_median": 16.0,
+      "n_seeds": 32,
+      "noisy_mean_par_median": 16.350956,
+      "worst_par_max": 36.0,
+      "worst_par_median": 16.0,
+      "worst_par_min": 16.0
+    },
+    "rm14_exact_par_kurtosis": {
+      "dense_haar_o64": {
+        "mean_excess_kurtosis": -0.270949,
+        "mean_par": 6.29098,
+        "median_par": 5.87074,
+        "worst_excess_kurtosis": 0.914287,
+        "worst_par": 11.564168
+      },
+      "i4_h16_bent4": {
+        "mean_excess_kurtosis": -2.0,
+        "mean_par": 1.0,
+        "median_par": 1.0,
+        "worst_excess_kurtosis": -2.0,
+        "worst_par": 1.0
+      },
+      "i4_had163": {
+        "mean_excess_kurtosis": 7.75,
+        "mean_par": 10.75,
+        "median_par": 16.0,
+        "worst_excess_kurtosis": 13.0,
+        "worst_par": 16.0
+      },
+      "sylvester_u64": {
+        "mean_excess_kurtosis": 61.0,
+        "mean_par": 64.0,
+        "median_par": 64.0,
+        "worst_excess_kurtosis": 61.0,
+        "worst_par": 64.0
+      },
+      "u64_bent4": {
+        "mean_excess_kurtosis": 1.0,
+        "mean_par": 4.0,
+        "median_par": 4.0,
+        "worst_excess_kurtosis": 1.0,
+        "worst_par": 4.0
+      },
+      "u64_bent6": {
+        "mean_excess_kurtosis": -2.0,
+        "mean_par": 1.0,
+        "median_par": 1.0,
+        "worst_excess_kurtosis": -2.0,
+        "worst_par": 1.0
+      }
+    },
+    "rm14_noisy_par_kurtosis": {
+      "dense_haar_o64": {
+        "mean_excess_kurtosis": -0.215337,
+        "mean_par": 6.490465,
+        "median_par": 6.100525,
+        "worst_excess_kurtosis": 1.368542,
+        "worst_par": 13.811192
+      },
+      "i4_h16_bent4": {
+        "mean_excess_kurtosis": -1.913163,
+        "mean_par": 1.797648,
+        "median_par": 1.782144,
+        "worst_excess_kurtosis": -1.861167,
+        "worst_par": 2.630602
+      },
+      "i4_had163": {
+        "mean_excess_kurtosis": 7.304877,
+        "mean_par": 11.629807,
+        "median_par": 16.206026,
+        "worst_excess_kurtosis": 12.765659,
+        "worst_par": 18.684644
+      },
+      "sylvester_u64": {
+        "mean_excess_kurtosis": 58.226778,
+        "mean_par": 62.596792,
+        "median_par": 62.607919,
+        "worst_excess_kurtosis": 59.620392,
+        "worst_par": 63.306287
+      },
+      "u64_bent4": {
+        "mean_excess_kurtosis": 0.95136,
+        "mean_par": 5.037726,
+        "median_par": 4.999109,
+        "worst_excess_kurtosis": 1.08134,
+        "worst_par": 6.302028
+      },
+      "u64_bent6": {
+        "mean_excess_kurtosis": -1.913304,
+        "mean_par": 1.79595,
+        "median_par": 1.777327,
+        "worst_excess_kurtosis": -1.864031,
+        "worst_par": 2.408448
+      }
+    }
+  }
+}

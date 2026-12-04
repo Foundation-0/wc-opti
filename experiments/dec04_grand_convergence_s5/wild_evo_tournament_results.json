@@ -1894,6 +1894,11 @@
     "winner_T1000": "W5_Cataglyphis_Ring",
     "winner_T2000": "W5_Cataglyphis_Ring"
   },
+  "bio_baseline_parity_max_diff": {
+    "L1_Nesterov": 0.0,
+    "L2_AdamW_wd0": 0.0,
+    "L2_Nesterov": 0.0
+  },
   "bonus_w6": {
     "w6a_phyllotaxis": {
       "S15_N64_high_d_obstruction": {

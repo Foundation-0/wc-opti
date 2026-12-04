@@ -4,8 +4,8 @@
 - **Date:** 2026-12-04
 - **Execution Mode:** Strict CPU-only (`CUDA_VISIBLE_DEVICES=""`, 0 GPU, `K-06` compliant), `python3 -W error -I -B`, **0 bare asserts**, **0 ledger edits**, deterministic **5 held-out test seeds (`0..4`)** after disjoint hyperparameter calibration (`seeds 100, 101` for Arena 1 PI-parity; `seed 99` for Arenas 2–3).
 - **Artifacts:**
-  - Benchmark script: `probe_wild_evo_tournament.py` (`sha256: 627594fee1c1c89bd147e19262916c5d51db5243e07bcf006040e8b6bd8c178e`)
-  - Raw 5-seed results JSON: `wild_evo_tournament_results.json` (`sha256: 23d5ae560859b2e6739e35ebe4db3b2c88b625a18f05e9ea28f4aed52b8305f8`, total wall `179.15 s`)
+  - Benchmark script: `probe_wild_evo_tournament.py` (`sha256: 6c0ad721ce79512333a42ebbd13f3613efce369304ab3dc83a73b1d6f9cbfe2f`)
+  - Raw 5-seed results JSON: `wild_evo_tournament_results.json` (`sha256: 68e1d6a45b1ac42061fa1298b0169eda529af406602db1bd6561e7a4c82011ac`, total wall `179.15 s`, persists `bio_baseline_parity_max_diff`)
   - Sibling PI-Parity Cross-Check (`probe_wild_evo_tournament.py --verify-bio-parity`): programmatically verifies **exact `0.00e+00` 5-seed parity** against `bio_locomotion_opt_results.json` on the identical baseline configs (`L1 Nesterov = 0.038736`, `L2 Nesterov = 0.015168`, `L2 AdamW wd=0.0 = 0.039593`). *(Honest provenance note: the `PI_Snake_SubRiem`, `PI_Purcell_Gauge`, and `PI_SharkFalconCheetah` Arena-1 rows in `wild_evo_tournament_results.json` were captured against pre-steelman `probe_bio_locomotion_opt.py` prior to `bio_locomotion`'s `1/sqrt(d)` LR-scale revision; `OpC` wins `L1` in both versions [`0.000013` vs `0.000037`].)*
 
 ---
@@ -107,7 +107,7 @@ Directly imports `make_l1_rosenbrock_rot`, `make_l2_noisy_saddle_plateau`, `run_
 | `AdamW` | `0.100` | `0.039593 ± 0.017534` | `0.040803` | 2.5/5 | 0.0/5 | 4.0/5 | **5.0/5** | **Bit-exact `0.00e+00` 5-seed parity** (`0.039593`) |
 | PI `OpA_Snake_SubRiem` | `0.010` | `0.082422 ± 0.027483` | `0.094863` | 1.0/5 | 0.0/5 | 2.5/5 | **5.0/5** | Pre-steelman snapshot (`post-steelman: 0.028016`) |
 | `W3_Mantis_Lanczos_k16` | `0.030` | `0.093576 ± 0.072778` | `0.087801` | 1.0/5 | 0.0/5 | 2.0/5 | **5.0/5** | `52.2` noise-corrupted latches (FD-HVP $O(\sigma/\epsilon)$ blow-up) |
-| PI `OpB_Purcell_Gauge` | `0.300` | `0.147572 ± 0.062736` | `0.147176` | 0.0/5 | 0.0/5 | 1.0/5 | 4.0/5 | Exact parity (`0.147572`) |
+| PI `OpB_Purcell_Gauge` | `0.300` | `0.147572 ± 0.062736` | `0.147176` | 0.0/5 | 0.0/5 | 1.0/5 | 4.0/5 | Pre-steelman snapshot (`post-steelman bio_locomotion: 0.016040, lr=0.01`) |
 | `W3_Mantis_Lanczos_k5` | `0.030` | `0.172635 ± 0.081710` | `0.139402` | 0.0/5 | 0.0/5 | 1.0/5 | 4.0/5 | `74.0` spurious latches |
 | `W1_Sidewinder` | `0.0003` | `0.235096 ± 0.000004` | `0.235096` | 0.0/5 | 0.0/5 | 0.0/5 | **5.0/5** | Stalled at plateau |
 | PI `OpC_SharkFalconCheetah` | `0.0003` | `0.235098 ± 0.000004` | `0.235098` | 0.0/5 | 0.0/5 | 0.0/5 | 2.5/5 | Stalled at plateau |

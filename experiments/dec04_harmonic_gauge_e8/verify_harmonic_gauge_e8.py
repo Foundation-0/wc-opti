@@ -19,7 +19,7 @@ Performs:
        recomputation of all 4 arms x 15 aggregated means & win counts from `raw_runs`,
        Arm 2 collapse control, Arm 3 conditioning, and Arm 4 zero-spike anti-jamming).
   4. Optional `--self-test` mode: runs full directory verification FIRST (never skipped),
-     then executes 6 isolated R5 negative controls in a temporary copy verifying that
+     then executes 7 isolated R5 negative controls in a temporary copy verifying that
      tampered JSONs, bad `SHA256SUMS`, signed `-0.0`, NaN tokens, host paths, and bare
      asserts all fail closed.
 
@@ -32,6 +32,7 @@ import ast
 import hashlib
 import json
 import math
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -539,6 +540,16 @@ def _rewrite_temp_sha256sums(tmp_root: Path) -> None:
     (tmp_root / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _make_writable_tree(root: Path) -> None:
+    os.chmod(root, 0o700)
+    for dirpath, dirnames, filenames in os.walk(root):
+        os.chmod(dirpath, 0o700)
+        for d in dirnames:
+            os.chmod(Path(dirpath) / d, 0o700)
+        for fn in filenames:
+            os.chmod(Path(dirpath) / fn, 0o600)
+
+
 def _expect_verify_fails(tmp_root: Path, control_name: str) -> None:
     try:
         verify_directory(tmp_root)
@@ -562,7 +573,13 @@ def run_r5_self_test(source_root: Path) -> dict[str, Any]:
     for ctrl in controls:
         with tempfile.TemporaryDirectory(prefix="hg_r5_") as td:
             tmp_root = Path(td) / "case"
-            shutil.copytree(source_root, tmp_root, ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copytree(
+                source_root,
+                tmp_root,
+                copy_function=shutil.copy,
+                ignore=shutil.ignore_patterns("__pycache__"),
+            )
+            _make_writable_tree(tmp_root)
 
             if ctrl == "r5_bad_sha256sums":
                 sums_p = tmp_root / "SHA256SUMS"

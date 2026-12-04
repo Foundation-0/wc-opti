@@ -552,7 +552,7 @@ def forward_backward_sample(
                 dl = p[s] * (dp[s] - p_dot_dp) * inv_sqrt_dh
                 for j in range(D_HEAD):
                     dq[t][c0 + j] += dl * k_all[s][c0 + j]
-                    dk[t][c0 + j] += dl * q_all[t][c0 + j]
+                    dk[s][c0 + j] += dl * q_all[t][c0 + j]
 
     gwq = [[sum(dq[t][i] * x_q[t][j] for t in range(SEQ_LEN)) for j in range(D_MODEL)] for i in range(D_MODEL)]
     gwk = [[sum(dk[t][i] * x_q[t][j] for t in range(SEQ_LEN)) for j in range(D_MODEL)] for i in range(D_MODEL)]
@@ -645,6 +645,70 @@ def build_teacher_and_init(
         q0_init[ln] = q0
         w0_init[ln] = [[0.25 * q0[i][j] for j in range(D_MODEL)] for i in range(D_MODEL)]
     return teacher, q0_init, w0_init
+
+
+def run_gradcheck_fd(
+    seed: int = 0,
+    eps: float = 1e-6,
+    samples_per_layer: int = 32,
+) -> dict[str, dict[str, float]]:
+    """Deterministic central finite-difference gradient check across all 6 weight matrices."""
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"eps must be finite and > 0, got {eps!r}")
+    teacher, _q0, w0 = build_teacher_and_init(seed)
+    rng = random.Random(30000 + seed * 19)
+    x_seq, y_tgt = generate_heavy_tailed_batch(rng, 1, teacher)[0]
+    _loss, grads = forward_backward_sample(x_seq, y_tgt, w0, compute_grad=True, quant_act=False)
+    _require(grads is not None, "gradcheck expected non-None analytic grads")
+    assert_grads = grads  # typed helper without bare assert
+    if assert_grads is None:
+        raise RuntimeError("gradcheck analytic grads unexpectedly None")
+
+    # Deterministic coordinates covering (0,0), both attention heads (rows 0..15 & 16..31), and full width.
+    coord_rng = random.Random(40000 + seed * 23)
+    report: dict[str, dict[str, float]] = {}
+    for ln in LAYER_NAMES:
+        mat = w0[ln]
+        g_ana_mat = assert_grads[ln]
+        coords: list[tuple[int, int]] = [(0, 0), (0, 1), (1, 0), (15, 15), (16, 0), (16, 16), (31, 31)]
+        seen = set(coords)
+        while len(coords) < samples_per_layer:
+            c = (coord_rng.randrange(D_MODEL), coord_rng.randrange(D_MODEL))
+            if c not in seen:
+                seen.add(c)
+                coords.append(c)
+        max_abs_err = 0.0
+        max_rel_err = 0.0
+        max_abs_grad = max(abs(g_ana_mat[i][j]) for i in range(D_MODEL) for j in range(D_MODEL))
+        ana_00 = g_ana_mat[0][0]
+        fd_00 = 0.0
+        for r, c in coords:
+            orig = mat[r][c]
+            mat[r][c] = orig + eps
+            lp, _ = forward_backward_sample(x_seq, y_tgt, w0, compute_grad=False, quant_act=False)
+            mat[r][c] = orig - eps
+            lm, _ = forward_backward_sample(x_seq, y_tgt, w0, compute_grad=False, quant_act=False)
+            mat[r][c] = orig
+            g_fd = (lp - lm) / (2.0 * eps)
+            g_ana = g_ana_mat[r][c]
+            abs_err = abs(g_ana - g_fd)
+            denom = max(1.0, abs(g_ana), abs(g_fd))
+            rel_err = abs_err / denom
+            if r == 0 and c == 0:
+                fd_00 = g_fd
+            if abs_err > max_abs_err:
+                max_abs_err = abs_err
+            if rel_err > max_rel_err:
+                max_rel_err = rel_err
+        report[ln] = {
+            "max_abs_err": max_abs_err,
+            "max_rel_err": max_rel_err,
+            "max_abs_grad": max_abs_grad,
+            "ana_00": ana_00,
+            "fd_00": fd_00,
+            "checked_entries": float(len(coords)),
+        }
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -1063,7 +1127,7 @@ def _run_regime(
 
     print(
         f"{'arm':22s} {'init_L':>7s} {'final_L':>15s} {'w_drift':>13s} {'g_drift':>13s} "
-        f"{'winL/3':>7s} {'winW/3':>7s} {'winG/3':>7s}"
+        f"{'winL/5':>7s} {'winW/5':>7s} {'winG/5':>7s}"
     )
     base_l = per_arm_losses["3_NVFP4_SR"]
     base_w = per_arm_wdrift["3_NVFP4_SR"]
@@ -1123,6 +1187,23 @@ def main() -> int:
     max_b_dc = max(abs(v) for v in bent4_fwd_vec([0.25] * 16))
     _require(max_b_err <= 1e-15 and abs(max_b_ei - 0.25) <= 1e-15 and abs(max_b_dc - 0.25) <= 1e-15, "bent_4 check failed")
     print(f"[Unit Cert] bent_4 exact orthogonality err={max_b_err:.2e}, coherence(e_i)={max_b_ei:.4f}, coherence(DC)={max_b_dc:.4f}")
+
+    # 1b. Analytic vs central finite-difference gradcheck on all 6 weight matrices (incl. W_K)
+    gc = run_gradcheck_fd(seed=0, eps=1e-6, samples_per_layer=32)
+    worst_abs = max(v["max_abs_err"] for v in gc.values())
+    worst_rel = max(v["max_rel_err"] for v in gc.values())
+    min_layer_grad = min(v["max_abs_grad"] for v in gc.values())
+    wk_gc = gc["W_K"]
+    _require(
+        worst_abs < 1e-6 and worst_rel < 1e-6 and min_layer_grad > 1e-3,
+        f"Gradcheck failed: worst_abs={worst_abs:.3e}, worst_rel={worst_rel:.3e}, min_grad={min_layer_grad:.3e}",
+    )
+    print(
+        f"[Gradcheck FD] all 6 matrices PASS (32 coords/layer, eps=1e-6): "
+        f"worst_abs={worst_abs:.2e}, worst_rel={worst_rel:.2e} | "
+        f"W_K max|g|={wk_gc['max_abs_grad']:.4e}, W_K[0,0] ana={wk_gc['ana_00']:.6e} vs fd={wk_gc['fd_00']:.6e} "
+        f"(err={wk_gc['max_abs_err']:.2e})"
+    )
 
     # 2. Permutation bit-exactness oracle
     perm_res = run_permutation_bit_exactness_oracle(seed=0)

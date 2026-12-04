@@ -2459,6 +2459,7 @@ def _aggregate_law2b_split(
             ("cat5", "cat5_storm_mse"),
             ("ptq4", "ptq4_mse"),
             ("spk", "spike_jump_mean"),
+            ("rot", "rot_rel_pred_drift"),
         ]:
             va = [float(r[mk]) for r in rows]
             vb = [float(x) for x in s0_ref[s0k]["vals"]]

@@ -14,9 +14,11 @@ Verifies:
   5. Direct Split-K, 20-permutation, and MUFU.EX2 / pow2 0-ULP bit-exact parity
      for Fix A, PLUS R5 negative controls proving naive FP32 Split-K, online FP32
      Split-KV attention, and per-split dynamic E4M3 baselines FAIL (>0 ULP drift).
-  6. `probe_fp4_cayley_bent4.py` signed int64 overflow guard in `int64_tree_sum_exact`
-     and corrected lexicographical signed `fp32_ulp_diff` (-0.0 vs +0.0, cross-sign,
-     negative adjacent floats, non-finite rejection).
+  6. `probe_fp4_cayley_bent4.py` signed int64 overflow guard in `int64_tree_sum_exact`,
+     corrected lexicographical signed `fp32_ulp_diff` (-0.0 vs +0.0, cross-sign,
+     negative adjacent floats, non-finite rejection), AND central finite-difference
+     gradcheck (`|analytic - FD| < 1e-6` and `rel_err < 1e-6`) across all 6 weight
+     matrices including `W_K` (both benchmark init and unit-scale Gaussian stress).
   7. `probe_l20_wm_dnu.py` portable CLI/env input resolution (fail-closed FileNotFoundError).
   8. Full directory hygiene scan across all `.py`, `.md`, and `.json` files (zero host
      paths, zero bare asserts, strict RFC-8259 JSON, LF-only).
@@ -470,6 +472,43 @@ def run_unit_tests(gate0: Any, cayley: Any, l20: Any) -> dict[str, Any]:
     _expect_raises(ValueError, lambda: cayley.fp32_ulp_diff(float("nan"), 0.0), "fp32_ulp_diff(nan, 0.0)")
     _expect_raises(ValueError, lambda: cayley.fp32_ulp_diff(0.0, float("inf")), "fp32_ulp_diff(0.0, inf)")
 
+    # 7b. probe_fp4_cayley_bent4.py: deterministic central-FD gradcheck across all 6 matrices (incl. W_K)
+    gc_report = cayley.run_gradcheck_fd(seed=0, eps=1e-6, samples_per_layer=32)
+    _require(set(gc_report.keys()) == set(cayley.LAYER_NAMES), "gradcheck missing weight matrices")
+    gc_worst_abs = max(float(v["max_abs_err"]) for v in gc_report.values())
+    gc_worst_rel = max(float(v["max_rel_err"]) for v in gc_report.values())
+    gc_wk_max_grad = float(gc_report["W_K"]["max_abs_grad"])
+    _require(gc_worst_abs < 1e-6, f"cayley gradcheck max_abs_err >= 1e-6: {gc_worst_abs:.3e}")
+    _require(gc_worst_rel < 1e-6, f"cayley gradcheck max_rel_err >= 1e-6: {gc_worst_rel:.3e}")
+    _require(gc_wk_max_grad > 1e-3, f"cayley gradcheck W_K collapsed: {gc_wk_max_grad:.3e}")
+
+    # Direct unit-scale Gaussian stress on W_K[0][0] & W_K[16][5] (catching dk[t] vs dk[s] regression)
+    rng_gc = np.random.default_rng(20261204)
+    d_m = int(cayley.D_MODEL)
+    t_len = int(cayley.SEQ_LEN)
+    x_gc = rng_gc.standard_normal((t_len, d_m)).tolist()
+    y_gc = rng_gc.standard_normal((t_len, d_m)).tolist()
+    w_gc = {ln: (0.4 * rng_gc.standard_normal((d_m, d_m))).tolist() for ln in cayley.LAYER_NAMES}
+    _l_gc, g_gc = cayley.forward_backward_sample(x_gc, y_gc, w_gc, compute_grad=True, quant_act=False)
+    _require(g_gc is not None, "unit-scale gradcheck returned None grads")
+    eps_gc = 1e-6
+    wk_stress_max_err = 0.0
+    wk_stress_max_fd = 0.0
+    for r_idx, c_idx in ((0, 0), (0, 7), (15, 3), (16, 5), (31, 31)):
+        orig_val = w_gc["W_K"][r_idx][c_idx]
+        w_gc["W_K"][r_idx][c_idx] = orig_val + eps_gc
+        lp_gc, _ = cayley.forward_backward_sample(x_gc, y_gc, w_gc, compute_grad=False, quant_act=False)
+        w_gc["W_K"][r_idx][c_idx] = orig_val - eps_gc
+        lm_gc, _ = cayley.forward_backward_sample(x_gc, y_gc, w_gc, compute_grad=False, quant_act=False)
+        w_gc["W_K"][r_idx][c_idx] = orig_val
+        fd_val = (lp_gc - lm_gc) / (2.0 * eps_gc)
+        ana_val = float(g_gc["W_K"][r_idx][c_idx])
+        err_val = abs(ana_val - fd_val)
+        wk_stress_max_err = max(wk_stress_max_err, err_val)
+        wk_stress_max_fd = max(wk_stress_max_fd, abs(fd_val))
+    _require(wk_stress_max_fd > 1e-2, f"unit-scale W_K FD gradient too small: {wk_stress_max_fd:.3e}")
+    _require(wk_stress_max_err < 1e-6, f"unit-scale W_K |analytic - FD| >= 1e-6: {wk_stress_max_err:.3e}")
+
     # 8. probe_l20_wm_dnu.py: fail-closed FileNotFoundError when study inputs are absent
     _expect_raises(
         FileNotFoundError,
@@ -505,6 +544,8 @@ def run_unit_tests(gate0: Any, cayley: Any, l20: Any) -> dict[str, Any]:
         "neg_ctrl_fp32_online_kv_ulp": fp32_att_ulp,
         "test3_cases_zero_fixA_overflow": len(cases),
         "p1_3_p2_4_edge_guards_verified": True,
+        "cayley_gradcheck_all6_passed": True,
+        "cayley_gradcheck_wk_stress_passed": True,
         "l20_fail_closed_verified": True,
         "locked_verdict": locked["gate0_verdict"],
         "locked_det_sha256": locked["deterministic_sha256"],

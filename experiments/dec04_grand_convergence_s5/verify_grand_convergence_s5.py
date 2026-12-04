@@ -61,6 +61,15 @@ def _reject_nonfinite_constant(token: str) -> Any:
     raise RuntimeError(f"GRAND_CONVERGENCE_VERIFY_FAILED: Non-RFC-8259 JSON constant {token!r}")
 
 
+def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise RuntimeError(f"GRAND_CONVERGENCE_VERIFY_FAILED: Duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
+
 def _check_no_neg_zero(obj: Any, path: str = "") -> None:
     if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
         return
@@ -79,7 +88,11 @@ def _check_no_neg_zero(obj: Any, path: str = "") -> None:
 
 
 def _strict_json_loads(raw_text: str, name: str) -> Any:
-    obj = json.loads(raw_text, parse_constant=_reject_nonfinite_constant)
+    obj = json.loads(
+        raw_text,
+        parse_constant=_reject_nonfinite_constant,
+        object_pairs_hook=_reject_dup_keys,
+    )
     _check_no_neg_zero(obj, name)
     return obj
 
@@ -131,7 +144,16 @@ def check_hygiene(root: Path = HERE) -> dict[str, int]:
     for jf in json_files:
         raw_txt = jf.read_text(encoding="utf-8")
         _require("\r" not in raw_txt, f"CRLF detected in {jf.name}")
-        _require(host_needle not in raw_txt, f"Host path detected in {jf.name}")
+        for needle, label in (
+            (host_needle, "host path"),
+            (file_uri_needle, "local file URI"),
+            (exp_scratch_needle, "expedition path"),
+            (venv_needle, "host venv path"),
+            (tmp_lean_needle, "tmp lean path"),
+            (home_docs_needle, "home Documents path"),
+            (home_gem_needle, "home gemini path"),
+        ):
+            _require(needle not in raw_txt, f"Forbidden {label} detected in {jf.name}")
 
     return {
         "py_files_checked": len(py_files),
@@ -143,8 +165,10 @@ def check_hygiene(root: Path = HERE) -> dict[str, int]:
 
 def verify_sha256sums(root: Path = HERE) -> dict[str, Any]:
     manifest = root / "SHA256SUMS"
-    _require(manifest.is_file(), "Missing SHA256SUMS manifest")
-    lines = [ln.strip() for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    _require(manifest.is_file() and not manifest.is_symlink(), "Missing/symlink SHA256SUMS manifest")
+    raw_manifest = manifest.read_bytes()
+    _require(b"\r" not in raw_manifest, "CRLF detected in SHA256SUMS")
+    lines = [ln.strip() for ln in raw_manifest.decode("utf-8").splitlines() if ln.strip()]
     _require(len(lines) >= len(REQUIRED_JSONS) + 8, f"Too few SHA256SUMS entries: {len(lines)}")
     pinned: dict[str, str] = {}
     for ln in lines:
@@ -153,13 +177,61 @@ def verify_sha256sums(root: Path = HERE) -> dict[str, Any]:
         digest, fname = parts[0], parts[1].lstrip("*")
         _require(len(digest) == 64 and all(c in "0123456789abcdef" for c in digest), f"Bad sha256: {digest!r}")
         fpath = root / fname
-        _require(fpath.is_file(), f"SHA256SUMS references missing file: {fname}")
+        _require(fpath.is_file() and not fpath.is_symlink(), f"SHA256SUMS references missing/symlink file: {fname}")
         actual = hashlib.sha256(fpath.read_bytes()).hexdigest()
         _require(actual == digest, f"SHA256SUMS mismatch on {fname}: disk={actual} != manifest={digest}")
         pinned[fname] = digest
     for req in REQUIRED_JSONS:
         _require(req in pinned, f"Required JSON {req} missing from SHA256SUMS")
-    return {"entries_verified": len(pinned), "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()}
+    expected_files = {
+        p.name
+        for p in root.iterdir()
+        if p.is_file() and not p.is_symlink() and p.name != "SHA256SUMS" and p.suffix in (".py", ".md", ".json")
+    }
+    missing = sorted(expected_files - set(pinned))
+    _require(not missing, f"Files missing from SHA256SUMS: {missing}")
+    return {"entries_verified": len(pinned), "manifest_sha256": hashlib.sha256(raw_manifest).hexdigest()}
+
+
+def verify_compendium_digests(root: Path = HERE) -> dict[str, int]:
+    comp_path = root / "GRAND_CONVERGENCE_DEC04_COMPENDIUM.md"
+    _require(comp_path.is_file(), "Missing GRAND_CONVERGENCE_DEC04_COMPENDIUM.md")
+    comp_txt = comp_path.read_text(encoding="utf-8")
+    scratch_needle = "scr" + "atch/"
+    _require(scratch_needle not in comp_txt, "Stale scratch/ path found in GRAND_CONVERGENCE_DEC04_COMPENDIUM.md")
+    local_docs = (
+        "BIO_LOCOMOTION_CAVE.md",
+        "DAD_CIVIL_EVO_TOURNAMENT.md",
+        "FLORA_MYCO_CAVE.md",
+        "GRAND_CONVERGENCE_FUSION.md",
+        "JERK_ANISO_PROBE.md",
+        "UNIVERSAL_JERK_PROBE.md",
+        "WILD_EVO_TOURNAMENT.md",
+    )
+    checked = 0
+    for fn in local_docs:
+        p = root / fn
+        _require(p.is_file(), f"Missing local compendium target: {fn}")
+        pref = hashlib.sha256(p.read_bytes()).hexdigest()[:8]
+        _require(pref in comp_txt, f"Compendium missing live SHA-256 prefix {pref} for {fn}")
+        checked += 1
+    sibling_docs = (
+        ("dec04_harmonic_gauge_e8", "BEAUTY_MOL_NET_PROBE.md"),
+        ("dec04_harmonic_gauge_e8", "HARMONIC_GAUGE_PROBE.md"),
+        ("dec04_detreduce_gate0", "HUNT_LIVE_PROBES.md"),
+        ("dec04_detreduce_gate0", "NEO_LAB_ACQUISITION_MASTERPLAN.md"),
+        ("dec04_detreduce_gate0", "PORTAL_SELENITE_QWEN4_EXCAVATION.md"),
+        ("dec04_detreduce_gate0", "probe_l20_wm_dnu.py"),
+        ("dec04_detreduce_gate0", "probe_fp4_cayley_bent4.py"),
+        ("dec04_halo_rlvr_apollo_tsd", "PORTAL_COMMIT_TINKLING_EXCAVATION.md"),
+    )
+    for sib_dir, fn in sibling_docs:
+        p = root.parent / sib_dir / fn
+        if p.is_file():
+            pref = hashlib.sha256(p.read_bytes()).hexdigest()[:8]
+            _require(pref in comp_txt, f"Compendium missing live SHA-256 prefix {pref} for {sib_dir}/{fn}")
+            checked += 1
+    return {"compendium_digests_verified": checked}
 
 
 def _verify_recomputed_det_sha_indented(obj: dict[str, Any], name: str, exclude: tuple[str, ...]) -> str:
@@ -234,11 +306,22 @@ def verify_parsed_receipts(parsed: dict[str, Any]) -> dict[str, Any]:
         nokn = sp_dict["2_NoKN_Control_lr008"]
         arm3 = sp_dict["3_InitPrePTQ_KN_lr008"]
         arm5 = sp_dict["5_PostTrainPrePTQ_KN_lr008"]
-        # PostTrain-KN preserves unquantized macro exactly (kn_df0 < 1e-5) and tightens rot > 1000x on all 3 splits!
+        # PostTrain-KN preserves unquantized macro exactly (kn_df0 < 1e-6) and tightens rot > 1000x on all 3 splits!
+        _require(float(arm3["kn_df0"]) < 1e-6, f"{split_name}: Arm3 kn_df0 >= 1e-6 ({arm3['kn_df0']})")
+        _require(float(arm5["kn_df0"]) < 1e-6, f"{split_name}: Arm5 kn_df0 >= 1e-6 ({arm5['kn_df0']})")
         _require(abs(float(arm5["macro"]) - float(nokn["macro"])) < 1e-5, f"{split_name}: Arm5 drifted clean macro")
         _require(float(nokn["rot"]) / max(float(arm5["rot"]), 1e-30) > 1000.0, f"{split_name}: Arm5 rot gain <1000x")
         _require(float(arm3["det"]) == 1.0 and float(arm5["det"]) == 1.0, f"{split_name}: Det20 != 1.0")
         _require(int(arm3["vs_s0_t400_wins"]) == 5, f"{split_name}: Arm3 T400 wins != 5")
+        for tag_arm, arm_obj in (("Arm3", arm3), ("Arm5", arm5)):
+            vals_rot = arm_obj.get("vals_rot")
+            _require(isinstance(vals_rot, list) and len(vals_rot) == 5, f"{split_name}: {tag_arm} missing 5-seed vals_rot")
+            rot_mean_recomp = sum(float(x) for x in vals_rot) / 5.0
+            _require(
+                abs(rot_mean_recomp - float(arm_obj["rot"])) <= 1e-18 + 1e-12 * abs(float(arm_obj["rot"])),
+                f"{split_name}: {tag_arm} vals_rot mean mismatch",
+            )
+            _require(int(arm_obj.get("vs_s0_rot_wins", -1)) == 5, f"{split_name}: {tag_arm} vs_s0_rot_wins != 5")
     # Confirm R1 honesty catch: on 10..14, NoKN gmean <= Arm5 gmean (SharedMoE drove 0.420->0.388, not PostTrain-KN)
     _require(
         float(b_l2b["2_NoKN_Control_lr008"]["composite_gmean_vs_s0"])
@@ -271,6 +354,13 @@ def verify_parsed_receipts(parsed: dict[str, Any]) -> dict[str, Any]:
     _require(wild["arena2"]["winner"] == "W1_Sidewinder", "wild arena2 winner != W1_Sidewinder")
     _require(wild["arena4b_cataglyphis"]["winner_T1000"] == "W5_Cataglyphis_Ring", "wild 4b T1000 winner != W5")
     _require(wild["arena4b_cataglyphis"]["winner_T2000"] == "W5_Cataglyphis_Ring", "wild 4b T2000 winner != W5")
+    stored_parity = wild.get("bio_baseline_parity_max_diff")
+    _require(isinstance(stored_parity, dict), "wild: missing bio_baseline_parity_max_diff dict")
+    _require(
+        set(stored_parity.keys()) == {"L1_Nesterov", "L2_Nesterov", "L2_AdamW_wd0"},
+        f"wild: unexpected bio_baseline_parity_max_diff keys: {sorted(stored_parity.keys())}",
+    )
+    wild_bio_max_diff = 0.0
     for label, b_land, b_arm, w_land, w_arm in (
         ("L1_Nesterov", "L1_Rosenbrock_Rot_K1e4", "Nesterov", "arena1a_pi_L1_rosenbrock_K1e4", "Nesterov"),
         ("L2_Nesterov", "L2_Noisy_Saddle_Plateau", "Nesterov", "arena1b_pi_L2_noisy_saddle_K1e4", "Nesterov"),
@@ -279,7 +369,13 @@ def verify_parsed_receipts(parsed: dict[str, Any]) -> dict[str, Any]:
         b_scores = [float(x) for x in bio_by_land[b_land]["optimizers"][b_arm]["test_scores"]]
         w_scores = [float(x) for x in wild["arena1"][w_land]["optimizers"][w_arm]["final_clean_seeds"]]
         _require(len(b_scores) == len(w_scores) == 5, f"wild/bio parity len mismatch on {label}")
-        _require(max(abs(a - b) for a, b in zip(b_scores, w_scores)) <= 1e-12, f"wild/bio parity drift on {label}")
+        diff_val = max(abs(a - b) for a, b in zip(b_scores, w_scores))
+        _require(diff_val <= 1e-12, f"wild/bio parity drift on {label}")
+        _require(
+            abs(float(stored_parity[label]) - diff_val) <= 1e-15,
+            f"wild stored bio_baseline_parity_max_diff[{label}] mismatch: {stored_parity[label]} != {diff_val}",
+        )
+        wild_bio_max_diff = max(wild_bio_max_diff, diff_val)
 
     # 6. dad_civil_evo_results.json
     dad = parsed["dad_civil_evo_results.json"]
@@ -308,6 +404,7 @@ def verify_parsed_receipts(parsed: dict[str, Any]) -> dict[str, Any]:
     # 9. flora_myco_results.json
     flora = parsed["flora_myco_results.json"]
     flora_det = _verify_flora_det_sha(flora)
+    _require(int(flora["arena_f1"].get("matched_params", -1)) == 4488, "flora F1 matched_params != 4488")
     for tk in ("T1_Myco_Market", "T2_Hyphal_PIN1", "T3_Flytrap_LeakyPulse", "T4_Stomatal_and_Circumnutation"):
         _require(flora["part0_invariants"][tk]["pass"] is True, f"flora part0 {tk} failed")
     f1_s = flora["arena_f1"]["summary"]
@@ -344,7 +441,14 @@ def verify_parsed_receipts(parsed: dict[str, Any]) -> dict[str, Any]:
             "fresh_blind_20_24": round(float(f_l2b["5_PostTrainPrePTQ_KN_lr008"]["composite_gmean_vs_s0"]), 6),
         },
         "s5_pre_rescue_10_14_gmean": round(s5_blind_gmean_pre, 6),
-        "wild_bio_baseline_parity_max_diff": 0.0,
+        "flora_f1_matched_params": int(flora["arena_f1"]["matched_params"]),
+        "s5_fresh_blind_arm3_rot_wins": int(f_l2b["3_InitPrePTQ_KN_lr008"]["vs_s0_rot_wins"]),
+        "s5_arm5_max_kn_df0": max(
+            float(p_l2b["5_PostTrainPrePTQ_KN_lr008"]["kn_df0"]),
+            float(b_l2b["5_PostTrainPrePTQ_KN_lr008"]["kn_df0"]),
+            float(f_l2b["5_PostTrainPrePTQ_KN_lr008"]["kn_df0"]),
+        ),
+        "wild_bio_baseline_parity_max_diff": wild_bio_max_diff,
     }
 
 
@@ -404,6 +508,21 @@ def run_r5_negative_controls(parsed: dict[str, Any]) -> dict[str, Any]:
         json.dumps(ab_stripped, sort_keys=True, indent=2, allow_nan=False).encode("utf-8")
     ).hexdigest()
     _expect_fail("bio_ablation_synergy_violation", lambda: verify_parsed_receipts(bad_ab))
+    # R5-7: Reject duplicate JSON keys
+    _expect_fail("duplicate_json_key", lambda: _strict_json_loads('{"a": 1, "a": 2}', "r5"))
+    # R5-8: Reject missing persisted bio_baseline_parity_max_diff in wild JSON
+    bad_wild_key = copy.deepcopy(parsed)
+    bad_wild_key["wild_evo_tournament_results.json"].pop("bio_baseline_parity_max_diff", None)
+    _expect_fail("wild_missing_parity_key", lambda: verify_parsed_receipts(bad_wild_key))
+    # R5-9: Reject tampered per-seed rot wins (<5) in fresh blind 20..24
+    bad_rot = copy.deepcopy(parsed)
+    l2b_r = bad_rot["grand_fusion_law2b_rescue_results.json"]
+    l2b_r["fresh_blind_20_24"]["3_InitPrePTQ_KN_lr008"]["vs_s0_rot_wins"] = 4
+    l2b_r_stripped = {k: v for k, v in l2b_r.items() if k != "deterministic_sha256"}
+    l2b_r["deterministic_sha256"] = hashlib.sha256(
+        json.dumps(l2b_r_stripped, sort_keys=True, indent=2, allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    _expect_fail("tampered_rot_wins", lambda: verify_parsed_receipts(bad_rot))
 
     return {"r5_controls_caught": len(caught), "controls": caught}
 
@@ -415,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
 
     hygiene = check_hygiene(HERE)
     manifest = verify_sha256sums(HERE)
+    compendium = verify_compendium_digests(HERE)
     receipts, parsed = load_and_verify_all(HERE)
 
     body: dict[str, Any] = {
@@ -422,6 +542,7 @@ def main(argv: list[str] | None = None) -> int:
         "passed": True,
         "hygiene": hygiene,
         "sha256sums": manifest,
+        "compendium": compendium,
         "receipts": receipts,
     }
     if args.self_test:

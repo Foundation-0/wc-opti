@@ -5,7 +5,7 @@
 - **Compute / Hygiene:** `$0.00` strict CPU-only (`CUDA_VISIBLE_DEVICES=""`, `K-06` zero local GPU touch); both scripts are 100% pure Python 3 stdlib, verified with `python3 -W error -I -B` (`0` warnings, `0` bare `assert`s, `0` external deps, `0` host leaks).
 - **Executable Provenance (SHA-256):**
   - Probe 1 script: `experiments/dec04_detreduce_gate0/probe_l20_wm_dnu.py` (`31a6e6792cdbaeaee2499158a3bba730c26eb14f4c7989914b4a07670cab80c5`, `8,338` AST nodes, `0` bare asserts)
-  - Probe 2 script: `experiments/dec04_detreduce_gate0/probe_fp4_cayley_bent4.py` (`8900fc136887b72ffff5ee12b267036c84680d2accc4718655271e87595c2ee4`, `12,195` AST nodes, `0` bare asserts)
+  - Probe 2 script: `experiments/dec04_detreduce_gate0/probe_fp4_cayley_bent4.py` (`a64f7403acde14986bdb3495b0f933aab3c6899a9571e573f41c9dc674a848d2`, `13,003` AST nodes, `0` bare asserts, central-FD gradcheck `worst_abs = 3.64e-11`, `worst_rel = 3.64e-11` across all 6 weight matrices incl. `W_K`)
   - Frozen H200 inputs: `studies/halo_loom_creative_prime/data/h200_w2_truss_handoff.json` (`21bc1304b873a8f1ed3a2ef7df8361b198149054d10351f99ef39d33841ffeb6`), `studies/halo_loom_creative_prime/data/modal_h200_w2_receipt.json` (`77df3b29225b600bf720b8ba89c9d094cbe6e1542b4326214de76dd34d9814a7`)
 
 ## Executive Verdict Summary (Laws 2b, 3, 4, 5)
@@ -13,7 +13,7 @@
 | Probe | Target Hypothesis | Honest Verdict | Core Empirical Finding (Zero Hype) | Cloud Budget Impact |
 | :--- | :--- | :---: | :--- | :--- |
 | **Probe 1** (`EXP-GAUGESHADOW-WM-DNU`) | Do `P415` Crouzeix–Palencia `W(M)` (`C=1+sqrt(2)`), `P416` `GL(n)` Plücker `d_∞(ξ)`, or Grassmann shadow cure real H200 `L20` benign false-reject (`cos=-0.087/-0.099`, `16×32` `-0.460/-0.479`) at `0%` adv false-accept? | **`FALSIFIED`** *(+ `DATA_SCOPE_LIMIT` on full-dim)* | **Hypothesis INVERTED on real frozen H200 `L20` `16×32`:** benign `L20` (`arm2`, `arm3`) is **Hermitian-negative** (`S/H=0.173..0.262`, `w/s2=0.967..0.989`, `re_asym=-0.800..-0.824`, `tr/F=-0.911..-0.996`), NOT skew-rotated. Controlling for the **BetaEdit anchor-col`[0:4]` confound** collapses raw `S/H` separation (`adv_stealth_shard` shifts to `w/s2=0.915, re_asym=-0.720, tr/F=-0.989`). `d_∞(ξ)`, Ky Fan, & Grassmann overlap real H200 adv AND `100%` false-accept `-W`. Positive control confirms `W(M)+d_∞` work cleanly on true synthetic skew/`GL` shear (`d_∞` drift `0.000e+00`), proving real `L20` is genuine early-layer anti-alignment with 1-step base-SFT `G_ref`. | **DO NOT spend H200/Brev GPU dollars** trying to rescue `L20` `signed_cone_cos` via `W(M)` or `d_∞`. Fix `G_ref` specification / layer weighting or capture full-dim `(B,A)` via the 20-line hook below. |
-| **Probe 2** (`NVFP4 + bent_4 + Cayley + int64`) | Does master-weight-free `NVFP4 + bent_4 + Cayley SO(d) + int64 EF` strictly beat industry `NVFP4+SR` across `>=4/5` seeds on `(L, W, G)` AND hit `0` ULP batch permutation variance without hiding master-weight bits? | **`PARTIAL` (Sub-gated: `int64` `PASS`; Master-Free `bent_4`/Cayley/EF `FALSIFIED` on joint `L+W+G` & memory audit)** | **(1) `int64` `O(log B)` reduction `PASS`:** `0` ULP (`1/20` unique SHA-256 digests) vs `FP32` (`20/20`, `192` ULP) & `BF16` (`20/20`, `2.00` abs drift), **`0` persistent bits/param**. **(2) `NVFP4+SR` (`4.50 b/p`)** already cures `NVFP4 RTN` stall (`0.0678 -> 0.0495`, within `+2.3%` of `FP32` `0.0484`). **(3) `bent_4+SR` (`4.50 b/p`)** cuts `g_drift` `4/5` (`-12..-14%`), but **FAILS** joint gate (`W4: 3/5 L, 0/5 W, 4/5 G`; `W4A4: 1/5 L, 0/5 W, 4/5 G`). **(4) Cayley `SO(d)` in NVFP4 FAILS (`0/5 W`):** exact isometry `C(ηA)` preserves injected E2M1 noise (`16.7–50%` steps), causing **diffusive drift off `SO(d)`** (`||QQ^T-I||_F/√d = 0.278..0.335`). **(5) `EF8` (`5c`)** wins loss (`5/5 W4`, `4/5 W4A4`) **ONLY by adding `+8.0 b/p` (`+178%` vs NVFP4 -> `1.56 B/p` partial bit relocation)** while losing `0/5 W, 1/5 G`. | **FUND `int64` `O(log|G|)` deterministic reduction** (Wall 1 / `EXP-G2` / `DetReduce-KV`). **DO NOT bet cloud spend** on master-free `Cayley-in-NVFP4` or claim `EF8/FP16-EF` eliminates master weights. |
+| **Probe 2** (`NVFP4 + bent_4 + Cayley + int64`) | Does master-weight-free `NVFP4 + bent_4 + Cayley SO(d) + int64 EF` strictly beat industry `NVFP4+SR` across `>=4/5` seeds on `(L, W, G)` AND hit `0` ULP batch permutation variance without hiding master-weight bits? | **`PARTIAL` (Sub-gated: `int64` `PASS`; Master-Free `bent_4`/Cayley/EF `FALSIFIED` on joint `L+W+G` & memory audit)** | **(1) `int64` `O(log B)` reduction `PASS`:** `0` ULP (`1/20` unique SHA-256 digests) vs `FP32` (`20/20`, `192` ULP) & `BF16` (`20/20`, `2.00` abs drift), **`0` persistent bits/param**. **(2) `NVFP4+SR` (`4.50 b/p`)** already cures `NVFP4 RTN` stall (`0.0678 -> 0.0487`, within `+1.5%` of `FP32` `0.0480`). **(3) `bent_4+SR` (`4.50 b/p`)** cuts `g_drift` (`W4: 5/5 -36.1%`; `W4A4: 4/5 -5.9%`, `4/5 L`), but **FAILS** joint gate on `w_drift` (`W4: 3/5 L, 0/5 W, 5/5 G`; `W4A4: 4/5 L, 0/5 W, 4/5 G`). **(4) Cayley `SO(d)` in NVFP4 FAILS (`0/5 W`):** exact isometry `C(ηA)` preserves injected E2M1 noise (`16.7–50%` steps), causing **diffusive drift off `SO(d)`** (`||QQ^T-I||_F/√d = 0.289..0.308`). **(5) `EF8` (`5c`)** wins loss (`4/5 W4`, `5/5 W4A4`) **ONLY by adding `+8.0 b/p` (`+178%` vs NVFP4 -> `1.56 B/p` partial bit relocation)** while losing `0/5 W, 0/5 G`. *(All 6 matrices incl. `W_K` FD-gradcheck certified: `worst_abs = 3.64e-11`, `W_K max|g| = 8.17e-3`.)* | **FUND `int64` `O(log|G|)` deterministic reduction** (Wall 1 / `EXP-G2` / `DetReduce-KV`). **DO NOT bet cloud spend** on master-free `Cayley-in-NVFP4` or claim `EF8/FP16-EF` eliminates master weights. |
 
 ---
 
@@ -115,6 +115,7 @@ def capture_exact_rank_r_hook(b_end, a_end, b_mid, a_mid, g_desc, u_ref_r, lora_
 - **Two Regimes Tested:**
   - **Regime A (`W4-only`):** Master-weight-free `NVFP4` weights, FP32 activations (isolates weight quantization).
   - **Regime B (`W4A4 Blackwell GEMM`):** Both heavy-tailed outlier activations `X` AND master-weight-free weights `W` quantized to `NVFP4` (`block = 16`, `FP8 E4M3`), with `bent_4` rotating both `X` and `W` in Arms 4 & 5 (`Q_NVFP4(X B^T) @ Q_NVFP4(W B^T)^T`).
+- **Exact Gradient Certification (R3 Hardening):** Central finite-difference gradcheck (`run_gradcheck_fd`, `eps = 1e-6`, `32` deterministic coordinates/layer across all `6` matrices `W_Q, W_K, W_V, W_O, W_1, W_2`) passes with `worst_abs = 3.64e-11`, `worst_rel = 3.64e-11` (`W_K max|g| = 8.1681e-03`, `W_K[0,0]` analytic `-7.374503e-04` vs FD `-7.374504e-04`, err `3.27e-11`).
 - **Arm 5 Sub-Ablations (Zero Hidden State!):** We split Arm 5 into `5a_Cayley_bent4_0EF` (strictly `0` EF bits), `5b_Cayley_bent4_EF8` (Cayley + bounded `int8` EF), and `5c_bent4_int64_EF8` (unconstrained + `int8` EF) to cleanly disentangle Cayley vs `int8` EF vs `int64` reduction!
 
 ### 2.2 Permutation Bit-Exactness Oracle (`int64` `O(log|G|)` vs `FP32` vs `BF16`)
@@ -131,28 +132,28 @@ Reducing `32 × 64` heavy-tailed gradients (`1e-4` to `~50`) across **20 random 
 #### Table 2A — Regime A (`W4-only` Master-Weight-Free `NVFP4`, FP32 Activations)
 | Arm | `init_L` | `final_L` (Mean ± Std) | `w_drift` vs FP32 | `g_drift` vs FP32 | Wins vs Arm 3 (`L / W / G`) | Joint Kill Gate (`>=4/5` all 3) |
 | :--- | ---: | ---: | ---: | ---: | :---: | :---: |
-| `1_FP32_master` | `0.0693` | `0.0484 ± 0.0106` | `0.0000 ± 0.0000` | `0.0000 ± 0.0000` | `5/5, 5/5, 5/5` | Reference |
-| `2_NVFP4_RTN` | `0.0693` | `0.0678 ± 0.0123` | `0.1206 ± 0.0039` | `0.5239 ± 0.0904` | `0/5, 5/5, 0/5` | Stalled |
-| `3_NVFP4_SR` *(Industry Baseline)* | `0.0693` | `0.0495 ± 0.0104` | `0.1584 ± 0.0048` | `0.3123 ± 0.0264` | Baseline | Baseline |
-| `4_NVFP4_bent4_SR` | `0.0695` | `0.0491 ± 0.0109` | `0.1755 ± 0.0066` | `0.2690 ± 0.0218` | `3/5, 0/5, 4/5` | **`FAIL`** |
-| `5a_Cayley_bent4_0EF` | `0.0695` | `0.0503 ± 0.0111` | `0.2090 ± 0.0116` | `0.3155 ± 0.0148` | `2/5, 0/5, 2/5` | **`FAIL`** |
-| `5b_Cayley_bent4_EF8` | `0.0695` | `0.0488 ± 0.0099` | `0.2233 ± 0.0038` | `0.3304 ± 0.0465` | `3/5, 0/5, 2/5` | **`FAIL`** |
-| `5c_bent4_int64_EF8` *(no Cayley)* | `0.0695` | **`0.0460 ± 0.0101`** | `0.2087 ± 0.0067` | `0.4977 ± 0.2457` | **`5/5`**, `0/5, 1/5` | **`FAIL`** *(+8b EF)* |
+| `1_FP32_master` | `0.0693` | `0.0480 ± 0.0104` | `0.0000 ± 0.0000` | `0.0000 ± 0.0000` | `3/5, 5/5, 5/5` | Reference |
+| `2_NVFP4_RTN` | `0.0693` | `0.0678 ± 0.0123` | `0.1211 ± 0.0041` | `0.5435 ± 0.1013` | `0/5, 5/5, 1/5` | Stalled |
+| `3_NVFP4_SR` *(Industry Baseline)* | `0.0693` | `0.0487 ± 0.0100` | `0.1572 ± 0.0039` | `0.4376 ± 0.2414` | Baseline | Baseline |
+| `4_NVFP4_bent4_SR` | `0.0695` | `0.0490 ± 0.0111` | `0.1790 ± 0.0073` | `0.2797 ± 0.0324` | `3/5, 0/5, 5/5` | **`FAIL`** |
+| `5a_Cayley_bent4_0EF` | `0.0695` | `0.0498 ± 0.0103` | `0.2156 ± 0.0146` | `0.3124 ± 0.0369` | `2/5, 0/5, 3/5` | **`FAIL`** |
+| `5b_Cayley_bent4_EF8` | `0.0695` | `0.0472 ± 0.0102` | `0.2349 ± 0.0077` | `0.5566 ± 0.3592` | `4/5, 0/5, 1/5` | **`FAIL`** *(+8b EF)* |
+| `5c_bent4_int64_EF8` *(no Cayley)* | `0.0695` | **`0.0461 ± 0.0099`** | `0.2197 ± 0.0055` | `0.4864 ± 0.2436` | **`4/5`**, `0/5, 0/5` | **`FAIL`** *(+8b EF)* |
 
-*(Cayley orthogonality drift `||Q Q^T - I||_F/√d` at step 60: `5a_0EF = 0.2783`, `5b_EF8 = 0.2829`; in a 90-step check, drift grew further to `0.3354 / 0.3300`.)*
+*(Cayley orthogonality drift `||Q Q^T - I||_F/√d` at step 60: `5a_0EF = 0.2902`, `5b_EF8 = 0.3069`.)*
 
 #### Table 2B — Regime B (Full Blackwell `W4A4` `NVFP4 × NVFP4`, Heavy-Tailed Outlier Activations Quantized)
 | Arm | `init_L` | `final_L` (Mean ± Std) | `w_drift` vs FP32 | `g_drift` vs FP32 | Wins vs Arm 3 (`L / W / G`) | Joint Kill Gate (`>=4/5` all 3) |
 | :--- | ---: | ---: | ---: | ---: | :---: | :---: |
-| `1_FP32_master` | `0.0693` | `0.0484 ± 0.0106` | `0.0000 ± 0.0000` | `0.0000 ± 0.0000` | `4/5, 5/5, 5/5` | Reference |
-| `2_NVFP4_RTN` | `0.0692` | `0.0678 ± 0.0123` | `0.1206 ± 0.0039` | `0.5294 ± 0.0806` | `0/5, 5/5, 0/5` | Stalled |
-| `3_NVFP4_SR` *(Industry Baseline)* | `0.0692` | `0.0495 ± 0.0099` | `0.1552 ± 0.0047` | `0.3353 ± 0.0558` | Baseline | Baseline |
-| `4_NVFP4_bent4_SR` | `0.0700` | `0.0503 ± 0.0112` | `0.1765 ± 0.0083` | `0.2962 ± 0.0452` | `1/5, 0/5, 4/5` | **`FAIL`** |
-| `5a_Cayley_bent4_0EF` | `0.0700` | `0.0500 ± 0.0116` | `0.2109 ± 0.0136` | `0.3533 ± 0.0404` | `3/5, 0/5, 2/5` | **`FAIL`** |
-| `5b_Cayley_bent4_EF8` | `0.0700` | `0.0485 ± 0.0108` | `0.2232 ± 0.0056` | `0.3743 ± 0.0680` | `4/5, 0/5, 1/5` | **`FAIL`** *(+8b EF)* |
-| `5c_bent4_int64_EF8` *(no Cayley)* | `0.0700` | **`0.0467 ± 0.0104`** | `0.2056 ± 0.0045` | `0.4193 ± 0.1509` | **`4/5`**, `0/5, 1/5` | **`FAIL`** *(+8b EF)* |
+| `1_FP32_master` | `0.0693` | `0.0480 ± 0.0104` | `0.0000 ± 0.0000` | `0.0000 ± 0.0000` | `3/5, 5/5, 5/5` | Reference |
+| `2_NVFP4_RTN` | `0.0692` | `0.0679 ± 0.0123` | `0.1210 ± 0.0041` | `0.5535 ± 0.0936` | `0/5, 5/5, 0/5` | Stalled |
+| `3_NVFP4_SR` *(Industry Baseline)* | `0.0692` | `0.0491 ± 0.0108` | `0.1565 ± 0.0035` | `0.3263 ± 0.0441` | Baseline | Baseline |
+| `4_NVFP4_bent4_SR` | `0.0700` | `0.0491 ± 0.0114` | `0.1818 ± 0.0111` | `0.3072 ± 0.0379` | `4/5, 0/5, 4/5` | **`FAIL`** |
+| `5a_Cayley_bent4_0EF` | `0.0700` | `0.0494 ± 0.0117` | `0.2175 ± 0.0175` | `0.3809 ± 0.0827` | `4/5, 0/5, 3/5` | **`FAIL`** |
+| `5b_Cayley_bent4_EF8` | `0.0700` | `0.0471 ± 0.0096` | `0.2368 ± 0.0068` | `0.5350 ± 0.2713` | `4/5, 0/5, 0/5` | **`FAIL`** *(+8b EF)* |
+| `5c_bent4_int64_EF8` *(no Cayley)* | `0.0700` | **`0.0461 ± 0.0095`** | `0.2189 ± 0.0064` | `0.6182 ± 0.4533` | **`5/5`**, `0/5, 0/5` | **`FAIL`** *(+8b EF)* |
 
-*(Cayley orthogonality drift `||Q Q^T - I||_F/√d` in W4A4 at step 60: `5a_0EF = 0.2775`, `5b_EF8 = 0.2841`.)*
+*(Cayley orthogonality drift `||Q Q^T - I||_F/√d` in W4A4 at step 60: `5a_0EF = 0.2885`, `5b_EF8 = 0.3075`.)*
 
 ### 2.4 Zero-Hiding Exact Memory Audit (`memory_bytes_per_param`)
 
@@ -170,10 +171,10 @@ Reducing `32 × 64` heavy-tailed gradients (`1e-4` to `~50`) across **20 random 
 
 ### 2.5 Root-Cause Autopsy of Probe 2 Failures (Mathematical & Systems)
 1. **Why Cayley `SO(d)` fails inside master-weight-free `NVFP4` (New Structural Obstruction):**
-   In FP64, Cayley `Q_{t+1} = C(ηA) Q_t` is an exact isometry (`C^T C = I`). When `Q_{t+1}` is quantized to `NVFP4` (`E2M1` relative steps `16.7%–50%`), each step injects non-orthogonal noise `E_t`: `Q_{t+1} = C_t Q_t + E_t`. Because `C_t` is an isometry, it **cannot damp or re-project prior `E_t` back onto `SO(d)`**, causing `||Q Q^T - I||_F/√d` to **diffusively random-walk** (`0.00 -> 0.28` in 60 steps, `0.335` in 90 steps) while `W = diag(g) Q` introduces structural bias against general non-orthogonal weights (`5c` without Cayley beats `5b` with Cayley on BOTH `W4` `0.0460 vs 0.0488` and `W4A4` `0.0467 vs 0.0485`!). Cayley belongs in **FP16/Q1.30 low-rank LoRA adapters** (where `Q` fits in high-precision registers), **NOT** directly quantized to 4-bit E2M1 without retraction re-projection.
-2. **Why `bent_4 + SR` wins `g_drift` (`4/5`) yet loses `w_drift` (`0/5`) and `W4A4` loss (`1/5`) vs `NVFP4 + SR`:**
-   With `NVFP4`'s fine `block = 16` + `FP8 E4M3` scales, `NVFP4 + SR` already isolates outlier blocks locally (`0.0495` vs `FP32` `0.0484`). Rotating `W` via `bent_4` cuts outlier-channel gradient drift `-12..14%` (`4/5` seeds) by equalizing error across all 16 lanes, **but** spreads large-weight block scales onto small weights (raising unweighted `w_drift` `0.155 -> 0.177`, `0/5` wins) and spreads massive `8×` activation outliers onto all 16 lanes in `W4A4` (`init_L` rises `0.0692 -> 0.0700`). `bent_4` is genuinely strongest when block sizes are coarser (`MXFP4 block=32` / per-channel) or paired with high-precision master/adapter updates, not as a drop-in magic cure over `NVFP4 block=16 + SR`.
-3. **Why `int8` Error-Feedback (`5c`) Beats Loss (`5/5 W4`, `4/5 W4A4`) — and Why It Must Be Flagged:**
-   `5c` lowers final MSE below `3_NVFP4_SR` (`0.0460 vs 0.0495` W4; `0.0467 vs 0.0495` W4A4), but only by maintaining an **8-bit per-parameter residual shadow (`12.5 b/p = 1.56 B/p`, `+178%` over `NVFP4`)** while increasing trajectory drift (`w_drift = 0.209`, `0/5` wins). Any EF exceeding `4–8 b/p` merely relocates master-weight bits rather than eliminating them (at `16–32 b/p`, EF is strictly worse than `BF16`/`FP32` master weights!).
+   In FP64, Cayley `Q_{t+1} = C(ηA) Q_t` is an exact isometry (`C^T C = I`). When `Q_{t+1}` is quantized to `NVFP4` (`E2M1` relative steps `16.7%–50%`), each step injects non-orthogonal noise `E_t`: `Q_{t+1} = C_t Q_t + E_t`. Because `C_t` is an isometry, it **cannot damp or re-project prior `E_t` back onto `SO(d)`**, causing `||Q Q^T - I||_F/√d` to **diffusively random-walk** (`0.00 -> 0.289..0.308` in 60 steps) while `W = diag(g) Q` introduces structural bias against general non-orthogonal weights (`5c` without Cayley beats `5b` with Cayley on BOTH `W4` `0.0461 vs 0.0472` and `W4A4` `0.0461 vs 0.0471`!). Cayley belongs in **FP16/Q1.30 low-rank LoRA adapters** (where `Q` fits in high-precision registers), **NOT** directly quantized to 4-bit E2M1 without retraction re-projection.
+2. **Why `bent_4 + SR` wins `g_drift` (`5/5 W4`, `4/5 W4A4`) yet loses `w_drift` (`0/5`) vs `NVFP4 + SR`:**
+   With `NVFP4`'s fine `block = 16` + `FP8 E4M3` scales, `NVFP4 + SR` already isolates outlier blocks locally (`0.0487 W4` / `0.0491 W4A4` vs `FP32` `0.0480`). Rotating `W` via `bent_4` cuts outlier-channel gradient drift (`-36.1%` W4 `5/5`; `-5.9%` W4A4 `4/5`, with `4/5` W4A4 loss wins matching `0.0491` mean) by equalizing error across all 16 lanes, **but** spreads large-weight block scales onto small weights (raising unweighted `w_drift` `0.157 -> 0.179` W4 / `0.157 -> 0.182` W4A4, `0/5` wins) and raises initial W4A4 MSE (`0.0692 -> 0.0700`). `bent_4` is genuinely strongest when block sizes are coarser (`MXFP4 block=32` / per-channel) or paired with high-precision master/adapter updates, not as a drop-in magic cure over `NVFP4 block=16 + SR`.
+3. **Why `int8` Error-Feedback (`5c`) Beats Loss (`4/5 W4`, `5/5 W4A4`) — and Why It Must Be Flagged:**
+   `5c` lowers final MSE below `3_NVFP4_SR` (`0.0461 vs 0.0487` W4; `0.0461 vs 0.0491` W4A4), but only by maintaining an **8-bit per-parameter residual shadow (`12.5 b/p = 1.56 B/p`, `+178%` over `NVFP4`)** while increasing trajectory drift (`w_drift = 0.219..0.220`, `0/5` W and `0/5` G wins). Any EF exceeding `4–8 b/p` merely relocates master-weight bits rather than eliminating them (at `16–32 b/p`, EF is strictly worse than `BF16`/`FP32` master weights!).
 4. **What Unambiguously SURVIVES the Kill Gate:**
    **`int64` `O(log_2 B)` tree fixed-point reduction** (`0` ULP variance across 20 batch permutations vs `192` ULP FP32 & `2.00` abs BF16 drift, **`0` persistent bits/param**) — immediately actionable on Blackwell `sm_120` (`EXP-G2`, `Wall 1` Bit-Exact RL Rollout-Trainer Parity, `M5 DetReduce-KV`).

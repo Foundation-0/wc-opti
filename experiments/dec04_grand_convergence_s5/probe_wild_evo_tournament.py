@@ -134,10 +134,14 @@ def verify_bio_baseline_parity(wild_arena1: dict[str, Any], bio_json_path: Path 
     return diffs
 
 
-def _check_existing_parity_cli() -> int:
+def _check_existing_parity_cli(write_parity: bool = False) -> int:
     here = Path(__file__).resolve().parent
-    wild = json.loads((here / "wild_evo_tournament_results.json").read_text(encoding="utf-8"))
+    wild_path = here / "wild_evo_tournament_results.json"
+    wild = json.loads(wild_path.read_text(encoding="utf-8"))
     diffs = verify_bio_baseline_parity(wild["arena1"], here / "bio_locomotion_opt_results.json")
+    if write_parity:
+        wild["bio_baseline_parity_max_diff"] = diffs
+        wild_path.write_text(json.dumps(wild, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     print(json.dumps({"parity_passed": True, "max_diffs": diffs}, sort_keys=True))
     return 0
 
@@ -1926,7 +1930,7 @@ def main() -> int:
 
     total_sec = time.perf_counter() - t0
     bio_json = Path(__file__).resolve().parent / "bio_locomotion_opt_results.json"
-    baseline_parity = verify_bio_baseline_parity(a1, bio_json) if bio_json.is_file() else {}
+    baseline_parity = verify_bio_baseline_parity(a1, bio_json)
     payload = {
         "schema": "aletheia.wild_evo_tournament.v2",
         "seeds": seeds,
@@ -1948,5 +1952,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     if "--verify-bio-parity" in sys.argv:
-        raise SystemExit(_check_existing_parity_cli())
+        raise SystemExit(_check_existing_parity_cli(write_parity=("--write-parity" in sys.argv)))
     raise SystemExit(main())

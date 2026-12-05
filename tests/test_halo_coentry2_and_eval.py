@@ -563,15 +563,18 @@ class TestHaloCoentry2AndEval(unittest.TestCase):
         self.assertEqual(dry_smoke["live_spend_usd"], "0.00")
         self.assertEqual(dry_smoke["live_eval_execution_spec"]["max_prompts"], 16)
         self.assertEqual(dry_smoke["live_eval_execution_spec"]["max_wc_calls"], 32)
-        self.assertEqual(dry_smoke["live_eval_execution_spec"]["max_modal_usd"], "0.50")
+        self.assertEqual(dry_smoke["live_eval_execution_spec"]["max_modal_usd"], "1.50")
         self.assertEqual(dry_smoke["live_eval_execution_spec"]["max_wc_usd"], "1.00")
+        self.assertEqual(dry_smoke["live_eval_execution_spec"]["eval_batch_size"], 16)
 
         dry_full = mhe.run_eval_modal_dryrun(target="coentry2", eval_mode="full-eval")
         self.assertTrue(dry_full["overall_pass"])
         self.assertEqual(dry_full["live_eval_execution_spec"]["max_prompts"], 113)
         self.assertEqual(dry_full["live_eval_execution_spec"]["max_wc_calls"], 226)
-        self.assertEqual(dry_full["live_eval_execution_spec"]["max_modal_usd"], "2.00")
+        self.assertEqual(dry_full["live_eval_execution_spec"]["max_modal_usd"], "4.00")
         self.assertEqual(dry_full["live_eval_execution_spec"]["max_wc_usd"], "5.00")
+        self.assertEqual(dry_full["live_eval_execution_spec"]["eval_batch_size"], 16)
+        self.assertEqual(dry_full["live_eval_execution_spec"]["pooled_batch_equivalents"], 15)
 
         # Hard Modal USD cap ceiling ($6.00 allowed, $6.01 rejected)
         ok_cap = mhe.validate_eval_caps(eval_mode="full-eval", max_modal_usd="6.00")
@@ -905,7 +908,9 @@ class TestHaloCoentry2AndEval(unittest.TestCase):
 
             def __init__(self) -> None:
                 self.chat_template: str | None = None
+                self.padding_side: str = "right"
                 self.call_kwargs: list[dict[str, Any]] = []
+                self.template_kwargs: list[dict[str, Any]] = []
 
             def get_vocab(self) -> dict[str, int]:
                 return {"<bos>": 2, "<eos>": 1, "<pad>": 0, "<turn|>": 106, "<|tool_response>": 50}
@@ -919,19 +924,27 @@ class TestHaloCoentry2AndEval(unittest.TestCase):
                 *,
                 tokenize: bool = False,
                 add_generation_prompt: bool = True,
+                **kwargs: Any,
             ) -> str:
                 del tokenize, add_generation_prompt
+                self.template_kwargs.append(dict(kwargs))
                 return "<bos><|turn>user\n" + messages[-1]["content"] + "<turn|>\n<|turn>model\n"
 
-            def __call__(self, text: str, **kwargs: Any) -> dict[str, _FakeTensor]:
+            def __call__(self, text: str | Sequence[str], **kwargs: Any) -> dict[str, _FakeTensor]:
                 self.call_kwargs.append(dict(kwargs))
                 add_spec = kwargs.get("add_special_tokens", True)
-                ids = [2, 10, 11, 12] if text.startswith("<bos>") else [10, 11, 12]
-                if add_spec:
-                    ids = [2] + ids  # Simulates SentencePiece/fast post-processor prepending duplicate BOS!
+                texts = [text] if isinstance(text, str) else list(text)
+                rows_ids: list[list[int]] = []
+                rows_mask: list[list[int]] = []
+                for t in texts:
+                    ids = [2, 10, 11, 12] if t.startswith("<bos>") else [10, 11, 12]
+                    if add_spec:
+                        ids = [2] + ids  # Simulates SentencePiece/fast post-processor prepending duplicate BOS!
+                    rows_ids.append(ids)
+                    rows_mask.append([1] * len(ids))
                 return {
-                    "input_ids": _FakeTensor([ids]),
-                    "attention_mask": _FakeTensor([[1] * len(ids)]),
+                    "input_ids": _FakeTensor(rows_ids),
+                    "attention_mask": _FakeTensor(rows_mask),
                 }
 
             def decode(self, token_ids: Sequence[int], *, skip_special_tokens: bool = True) -> str:

@@ -1,0 +1,1621 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Fail-closed Modal-to-HuggingFace Private LoRA Adapter Publisher (`WEIGHTS=0` locally).
+
+Defaults strictly to `$0.00` `--dry-run` preflight and `--private` (`private=True`) for HF repos,
+matching official HALO competition rules (keep LoRA checkpoints private while iterating until the
+pre-cutoff flip before `2026-12-10 22:59 UTC`, and strip all training/optimizer/scheduler/RNG state).
+
+Hard Invariants:
+  - Modal billing profile strictly `ahraz-arifuddin` ONLY (`mlabs` rejected fail-closed).
+  - `wc-opti-cache` is mounted READ-ONLY inside the Modal upload container; staging runs inside
+    ephemeral container-local `/tmp` and is deleted in `finally` — ZERO weight bytes ever touch
+    local host disk (`WEIGHTS=0` locally).
+  - Strict inference-only whitelist (`adapter_config.json`, `adapter_model.safetensors`, optional
+    inference tokenizer/processor files + freshly generated `README.md`, `LICENSE`,
+    `NOTICE_UPSTREAM_LICENSE.txt`, `SHA256SUMS`, `verification_receipt.json`).
+  - Explicitly strips and rejects `trainer_state.json`, `optimizer*`, `scheduler*`, `rng_state*`,
+    `global_step*`, `*.pt`, `*.pth`, `*.ckpt`, `__pycache__`, and symlinks.
+  - Generates full canonical Apache-2.0 `LICENSE`, upstream attribution notice, `apros`-compliant
+    research model card `README.md` (`library_name: peft`, `base_model`, honest RLVR metrics,
+    zero internal IDs, zero host paths), `SHA256SUMS`, and sealed `verification_receipt.json`.
+  - Refuses uploading to a public HF repo unless BOTH `--public` and `--confirm-public-flip` are
+    explicitly passed; when `private=True`, verifies live `repo_info.private is True` BEFORE upload.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import posixpath
+import re
+import shutil
+import stat
+import sys
+import tempfile
+from typing import Any, Mapping, Sequence
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+
+for _p in (
+    Path("/opt/orthtriad/src"),
+    Path("/opt/orthtriad/scripts"),
+    SRC_DIR,
+    SCRIPTS_DIR,
+):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from modal_halo_eval_h200 import (  # noqa: E402
+    DEFAULT_COENTRY2_LORA_CHECKPOINT,
+    DEFAULT_FLAGSHIP1_LORA_CHECKPOINT,
+    validate_lora_checkpoint_path,
+)
+from modal_halo_orthtriad_h200 import (  # noqa: E402
+    DEFAULT_DRYRUN_RUN_ID,
+    DEFAULT_HF_SECRET_NAME,
+    DEFAULT_MODAL_PROFILE,
+    HOPPER_IMAGE_URI,
+    IMAGE_MOUNT_CLEANUP_CMD,
+    IMAGE_MOUNT_FORBIDDEN_PREFIXES,
+    MODAL_OPTI_CACHE_VOL,
+    MODAL_OPTI_MOUNT,
+    MUSE_GLIMMER_PINNED_REV,
+    assert_local_posix_temp_env,
+    assert_no_mount_paths_in_image_env,
+    build_image_env,
+    enforce_public_modal_profile,
+    generate_live_run_id,
+    validate_modal_profile,
+    validate_run_id,
+)
+from wc_opti.eval_orthtriad_wc import parse_json_strict  # noqa: E402
+from wc_opti.orthtriad_qsi_gate import (  # noqa: E402
+    OrthTriadError,
+    _contains_forbidden_claude,
+    canonical_json_bytes,
+    payload_sha256,
+    require_ok,
+)
+
+HALO_CUTOFF_UTC = "2026-12-10T22:59:00Z"
+ALLOWED_HF_NAMESPACE = "ahrazzle"
+_HF_REPO_RE = re.compile(r"^ahrazzle/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+
+REQUIRED_ADAPTER_FILES: tuple[str, ...] = (
+    "adapter_config.json",
+    "adapter_model.safetensors",
+)
+OPTIONAL_INFERENCE_TOKENIZER_FILES: frozenset[str] = frozenset(
+    {
+        "added_tokens.json",
+        "chat_template.jinja",
+        "chat_template.json",
+        "generation_config.json",
+        "merges.txt",
+        "preprocessor_config.json",
+        "processor_config.json",
+        "special_tokens_map.json",
+        "spm.model",
+        "tokenizer.json",
+        "tokenizer.model",
+        "tokenizer_config.json",
+        "vocab.json",
+    }
+)
+GENERATED_BUNDLE_FILES: frozenset[str] = frozenset(
+    {
+        "LICENSE",
+        "NOTICE_UPSTREAM_LICENSE.txt",
+        "README.md",
+        "SHA256SUMS",
+        "verification_receipt.json",
+    }
+)
+ALL_ALLOWED_STAGED_FILES: frozenset[str] = (
+    frozenset(REQUIRED_ADAPTER_FILES) | OPTIONAL_INFERENCE_TOKENIZER_FILES | GENERATED_BUNDLE_FILES
+)
+
+FORBIDDEN_TRAINING_EXACT: frozenset[str] = frozenset(
+    {
+        "adapter_model.bin",
+        "latest",
+        "optimizer.bin",
+        "optimizer.pt",
+        "rng_state.pth",
+        "scaler.pt",
+        "scheduler.bin",
+        "scheduler.pt",
+        "trainer_state.json",
+        "training_args.bin",
+        "__pycache__",
+    }
+)
+FORBIDDEN_TRAINING_PREFIXES: tuple[str, ...] = (
+    "optimizer",
+    "scheduler",
+    "rng_state",
+    "global_step",
+    "zero_pp_rank_",
+    "mp_rank_",
+    "bf16_zero_pp_rank_",
+    "trainer_state",
+)
+FORBIDDEN_TRAINING_SUFFIXES: tuple[str, ...] = (
+    ".pt",
+    ".pth",
+    ".ckpt",
+    ".pyc",
+    ".pyo",
+)
+
+BINARY_SCAN_SKIP_EXTS: frozenset[str] = frozenset(
+    {".safetensors", ".model", ".bin", ".so", ".o", ".a", ".png", ".jpg", ".gz", ".zip"}
+)
+BPE_VOCAB_FILES: frozenset[str] = frozenset({"tokenizer.json", "vocab.json", "merges.txt"})
+
+_HOST_HOME_PREFIX = "/" + "home/"
+_HOST_USERS_PREFIX = "/" + "Users/"
+_EXPED_SUBPATH = "Projects/" + "expedition"
+_INTERNAL_MOUNT_PREFIXES = ("/opti_vol/", "/wc_cache/", "/hf_cache/")
+
+_RX_INTERNAL_ID = re.compile(
+    r"(?:"
+    r"(?i:\btrack[-_ ](?:s\d+|[a-z0-9_-]*\d)[a-z0-9_-]*\b)"
+    r"|\bEXP-[A-Z0-9][A-Za-z0-9_-]*\b"
+    r"|\bKG-[A-Z0-9][A-Z0-9_-]*\b"
+    r"|\bSOP-\d+[A-Za-z0-9-]*\b"
+    r"|\bCS-\d+[A-Za-z0-9-]*\b"
+    r"|\bAUDIT-(?:S\d+|\d+)[A-Za-z0-9._-]*\b"
+    r"|\bWave-\d+\b"
+    r"|\bPass #\d+\b"
+    r"|\bPortal \d+\b"
+    r"|\bCLAIMS-RULING\b"
+    r"|expedition/track-"
+    r"|\b(?:swarm_wait|orthtriad_runs|kaizen-v\d+|council-router|PREREG_W\d+)\b"
+    r"|(?<![/A-Za-z0-9_])#[3456]\d{3}\b"
+    r")"
+)
+_RX_SECRET = re.compile(
+    r"(?:"
+    r"hf_[A-Za-z0-9]{20,}"
+    r"|ghp_[A-Za-z0-9]{20,}"
+    r"|gho_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|sk-[A-Za-z0-9]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|WHITECIRCLE_API_KEY\s*=\s*\S+"
+    r")"
+)
+_RX_FORBIDDEN_VENDOR = re.compile(
+    r"(?i:\b(?:anthropic|antigravity|gemini-[34]-(?:neon|carbon|hydrogen|argon))\b)"
+)
+
+ENERGY_VARIANCE_DISCLAIMER = (
+    "Energy readings are not guaranteed to be consistent due to uncontrollable variables "
+    "(thermal state, ambient temperature, fan curve, and dynamic power limits)."
+)
+
+APACHE_2_0_LICENSE_TEXT = """\
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright 2026 Ahraz Arifuddin
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+"""
+
+UPLOAD_TARGETS: dict[str, dict[str, Any]] = {
+    "flagship1": {
+        "display_name": "Gemma-4-31B-it OrthTriad Offline-GRPO LoRA",
+        "base_model": "google/gemma-4-31B-it",
+        "base_model_revision": None,
+        "upstream_author": "Google LLC",
+        "model_family": "gemma4",
+        "family_tag": "gemma4",
+        "license": "apache-2.0",
+        "license_link": "https://ai.google.dev/gemma/docs/gemma_4_license",
+        "default_checkpoint": DEFAULT_FLAGSHIP1_LORA_CHECKPOINT,
+        "default_repo_id": "ahrazzle/gemma-4-31b-it-orthtriad-lora",
+        "chat_template_rel": "jinja-templates/gemma4/gemma4-reasoning-effort.jinja",
+        "attn_impl_note": "sdpa",
+        "stop_marker_note": "<turn|>",
+        "reasoning_control_note": (
+            "Supports `enable_thinking` (`True` by default in the effort template; pass `enable_thinking=False` "
+            "for the hub's closed thought-channel prompt) and optional `reasoning_effort` in `low`, `medium`, `high`."
+        ),
+        "training_metrics": {
+            "objective": "Offline GRPO (DAPO loss, min_log_prob -0.5 -> -3.0, lr=5e-6 cosine)",
+            "lora_config": "r=32, lora_alpha=64, language-model attention + MLP projections (vision tower frozen)",
+            "optimization_steps": 256,
+            "pos_minus_neg_unclamped_logp_margin_nats": "+0.395",
+            "hardware": "1x NVIDIA H200 (BF16)",
+            "heldout_eval_status": "Pending batched held-out evaluation",
+        },
+    },
+    "coentry2": {
+        "display_name": "Muse-Glimmer-30B OrthTriad Offline-GRPO LoRA",
+        "base_model": "meta-models/Muse-Glimmer-30B",
+        "base_model_revision": MUSE_GLIMMER_PINNED_REV,
+        "upstream_author": "Meta",
+        "model_family": "muse_glimmer",
+        "family_tag": "muse-glimmer",
+        "license": "apache-2.0",
+        "license_link": (
+            f"https://huggingface.co/meta-models/Muse-Glimmer-30B/blob/{MUSE_GLIMMER_PINNED_REV}/LICENSE"
+        ),
+        "default_checkpoint": DEFAULT_COENTRY2_LORA_CHECKPOINT,
+        "default_repo_id": "ahrazzle/muse-glimmer-30b-orthtriad-lora",
+        "chat_template_rel": "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja",
+        "attn_impl_note": "sdpa",
+        "stop_marker_note": "<|eot|>",
+        "reasoning_control_note": (
+            "Steered solely by `reasoning_effort` (`low`, `medium`, `high`, `xhigh`; template default `high`). "
+            "The model does not expose a thinking-off toggle."
+        ),
+        "training_metrics": {
+            "objective": "Offline GRPO (DAPO loss, min_log_prob -0.5 -> -3.0, lr=5e-6 cosine)",
+            "lora_config": "r=32, lora_alpha=64, dropout=0.05, 52-layer language decoder attention + MLP (vision tower & attention gates frozen)",
+            "optimization_steps": 96,
+            "epoch": "0.2177",
+            "unmasked_output_tokens": 19775,
+            "train_loss": "-0.04531",
+            "positive_logps_mean": "-1.775",
+            "negative_logps_unclamped_mean": "-2.25",
+            "pos_minus_neg_unclamped_logp_margin_nats": "+0.475",
+            "hardware": "1x NVIDIA H200 (BF16, AdamWBF16 stochastic rounding)",
+            "heldout_eval_status": "Pending batched held-out evaluation",
+        },
+    },
+}
+
+
+def validate_hf_repo_id(repo_id: str) -> str:
+    """Validate Hugging Face model repo ID under ahrazzle/... (fail-closed)."""
+    require_ok(isinstance(repo_id, str) and bool(repo_id.strip()), "ERR_INVALID_HF_REPO_ID", "repo_id must be non-empty str")
+    clean = repo_id.strip()
+    require_ok(not _contains_forbidden_claude(clean), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids repo_id {clean!r}")
+    require_ok(
+        _HF_REPO_RE.fullmatch(clean) is not None,
+        "ERR_INVALID_HF_REPO_ID",
+        f"repo_id {clean!r} must match '{ALLOWED_HF_NAMESPACE}/<valid-name>'",
+    )
+    return clean
+
+
+def is_forbidden_training_artifact(name: str) -> bool:
+    """Return True if filename matches forbidden optimizer/trainer/scheduler/RNG/step/bytecode artifacts."""
+    base = Path(name).name
+    low = base.lower()
+    if low in FORBIDDEN_TRAINING_EXACT:
+        return True
+    if any(low.startswith(pref) for pref in FORBIDDEN_TRAINING_PREFIXES):
+        return True
+    if any(low.endswith(suf) for suf in FORBIDDEN_TRAINING_SUFFIXES):
+        return True
+    return False
+
+
+def _sha256_regular_nofollow(path: Path) -> tuple[str, int]:
+    """Stream-hash a regular non-symlink file via O_NOFOLLOW and return (hex_digest, byte_size)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        raise OrthTriadError(
+            "ERR_STAGED_FILE_UNREADABLE",
+            f"cannot open {path.name!r} without following symlinks: {exc.strerror or exc}",
+        ) from exc
+    h = hashlib.sha256()
+    total = 0
+    try:
+        st = os.fstat(fd)
+        require_ok(stat.S_ISREG(st.st_mode), "ERR_STAGED_FILE_UNREADABLE", f"{path.name!r} is not a regular file")
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+    finally:
+        os.close(fd)
+    return h.hexdigest(), total
+
+
+def _copy_regular_nofollow(src: Path, dst: Path) -> tuple[str, int]:
+    """Copy a regular non-symlink file while computing its streaming SHA-256."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(os.fspath(src), flags)
+    except OSError as exc:
+        raise OrthTriadError(
+            "ERR_STAGED_FILE_UNREADABLE",
+            f"cannot read source artifact {src.name!r} without following symlinks: {exc.strerror or exc}",
+        ) from exc
+    h = hashlib.sha256()
+    total = 0
+    try:
+        st = os.fstat(fd)
+        require_ok(stat.S_ISREG(st.st_mode), "ERR_STAGED_FILE_UNREADABLE", f"source artifact {src.name!r} is not a regular file")
+        with open(dst, "wb") as out_fh:
+            while True:
+                chunk = os.read(fd, 1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+                out_fh.write(chunk)
+                total += len(chunk)
+    finally:
+        os.close(fd)
+    return h.hexdigest(), total
+
+
+def classify_checkpoint_entries(checkpoint_dir: Path) -> dict[str, Any]:
+    """Classify checkpoint directory contents into strict inference whitelist vs stripped training artifacts."""
+    require_ok(
+        checkpoint_dir.exists() and not checkpoint_dir.is_symlink() and checkpoint_dir.is_dir(),
+        "ERR_LORA_CHECKPOINT_MISSING",
+        f"checkpoint directory missing or symlinked: {checkpoint_dir.name!r}",
+    )
+    whitelisted: list[str] = []
+    excluded_forbidden: list[str] = []
+    excluded_replaced_readme: list[str] = []
+    excluded_unlisted: list[str] = []
+
+    for entry in sorted(checkpoint_dir.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        if is_forbidden_training_artifact(name):
+            excluded_forbidden.append(name)
+            continue
+        if name == "README.md":
+            excluded_replaced_readme.append(name)
+            continue
+        if name in REQUIRED_ADAPTER_FILES or name in OPTIONAL_INFERENCE_TOKENIZER_FILES:
+            require_ok(
+                not entry.is_symlink() and entry.is_file(),
+                "ERR_STAGED_SYMLINK" if entry.is_symlink() else "ERR_LORA_CHECKPOINT_INVALID",
+                f"whitelisted inference artifact {name!r} must be a regular non-symlink file",
+            )
+            whitelisted.append(name)
+            continue
+        excluded_unlisted.append(name)
+
+    for req_name in REQUIRED_ADAPTER_FILES:
+        require_ok(
+            req_name in whitelisted,
+            "ERR_LORA_CHECKPOINT_INVALID",
+            f"checkpoint missing required inference artifact {req_name!r}",
+        )
+
+    cfg_path = checkpoint_dir / "adapter_config.json"
+    cfg_raw = cfg_path.read_text(encoding="utf-8")
+    adapter_cfg = parse_json_strict(cfg_raw, label="adapter_config.json")
+    require_ok(
+        isinstance(adapter_cfg, dict) and str(adapter_cfg.get("peft_type", "")).upper() == "LORA",
+        "ERR_LORA_CHECKPOINT_INVALID",
+        "adapter_config.json must be JSON object with peft_type == 'LORA'",
+    )
+    wt_size = (checkpoint_dir / "adapter_model.safetensors").stat().st_size
+    require_ok(wt_size > 0, "ERR_LORA_CHECKPOINT_INVALID", "adapter_model.safetensors must be non-empty")
+
+    return {
+        "whitelisted_inference": whitelisted,
+        "excluded_forbidden_training": excluded_forbidden,
+        "excluded_replaced_readme": excluded_replaced_readme,
+        "excluded_unlisted": excluded_unlisted,
+        "adapter_config": adapter_cfg,
+        "adapter_weights_bytes": wt_size,
+    }
+
+
+def assert_strict_inference_whitelist(stage_dir: Path) -> list[str]:
+    """Fail-closed audit verifying stage_dir contains ONLY whitelisted flat inference/release files."""
+    require_ok(
+        stage_dir.exists() and not stage_dir.is_symlink() and stage_dir.is_dir(),
+        "ERR_STAGING_DIR_INVALID",
+        f"staging directory missing or symlinked: {stage_dir.name!r}",
+    )
+    found_files: list[str] = []
+    for entry in sorted(stage_dir.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        if entry.is_symlink():
+            raise OrthTriadError("ERR_STAGED_SYMLINK", f"symlink forbidden in upload staging dir: {name!r}")
+        if is_forbidden_training_artifact(name):
+            raise OrthTriadError(
+                "ERR_FORBIDDEN_TRAINING_ARTIFACT",
+                f"forbidden training/optimizer/RNG artifact detected in upload stage: {name!r}",
+            )
+        if entry.is_dir():
+            raise OrthTriadError(
+                "ERR_STAGED_SUBDIR_FORBIDDEN",
+                f"unexpected subdirectory forbidden in flat LoRA upload bundle: {name!r}",
+            )
+        require_ok(entry.is_file(), "ERR_STAGED_FILE_UNREADABLE", f"non-regular file in upload stage: {name!r}")
+        require_ok(
+            name in ALL_ALLOWED_STAGED_FILES,
+            "ERR_UNWHITELISTED_ARTIFACT",
+            f"unwhitelisted file rejected fail-closed from LoRA upload stage: {name!r}",
+        )
+        found_files.append(name)
+
+    required_final = set(REQUIRED_ADAPTER_FILES) | GENERATED_BUNDLE_FILES
+    missing = sorted(required_final - set(found_files))
+    require_ok(
+        not missing,
+        "ERR_MISSING_BUNDLE_FILE",
+        f"upload staging bundle missing required files: {missing}",
+    )
+    return found_files
+
+
+def scan_text_for_public_leaks(text: str, *, label: str, skip_vendor_words: bool = False) -> None:
+    """Fail-closed leak scan rejecting internal IDs, host paths, mount paths, secrets, and forbidden vendors."""
+    require_ok(isinstance(text, str), "ERR_LEAK_SCAN_INVALID", f"{label} must be str")
+    if _HOST_HOME_PREFIX in text or _HOST_USERS_PREFIX in text or _EXPED_SUBPATH in text:
+        raise OrthTriadError("ERR_HOST_PATH_LEAK", f"host filesystem path leak detected in {label}")
+    for mp in _INTERNAL_MOUNT_PREFIXES:
+        if mp in text:
+            raise OrthTriadError("ERR_HOST_PATH_LEAK", f"internal container mount path {mp!r} leaked in {label}")
+    m_sec = _RX_SECRET.search(text)
+    if m_sec is not None:
+        raise OrthTriadError("ERR_SECRET_LEAK", f"secret credential pattern detected in {label}")
+    m_int = _RX_INTERNAL_ID.search(text)
+    if m_int is not None:
+        raise OrthTriadError("ERR_INTERNAL_ID_LEAK", f"internal identifier {m_int.group(0)!r} leaked in {label}")
+    if not skip_vendor_words:
+        if _contains_forbidden_claude(text):
+            raise OrthTriadError("ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbidden vendor string detected in {label}")
+        m_v = _RX_FORBIDDEN_VENDOR.search(text)
+        if m_v is not None:
+            raise OrthTriadError("ERR_FORBIDDEN_VENDOR_LEAK", f"forbidden vendor token {m_v.group(0)!r} leaked in {label}")
+
+
+def scan_staged_bundle_for_leaks(stage_dir: Path) -> int:
+    """Scan every non-binary text/JSON/MD/checksum file in stage_dir for internal IDs, host paths, and secrets."""
+    scanned = 0
+    for entry in sorted(stage_dir.iterdir(), key=lambda p: p.name):
+        if not entry.is_file() or entry.is_symlink():
+            continue
+        ext = entry.suffix.lower()
+        if ext in BINARY_SCAN_SKIP_EXTS:
+            continue
+        scan_text_for_public_leaks(entry.name, label=f"filename:{entry.name}")
+        raw = entry.read_bytes()
+        if b"\x00" in raw[:8192]:
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise OrthTriadError("ERR_STAGED_ENCODING", f"non-UTF-8 text file {entry.name!r}: {exc}") from exc
+        scan_text_for_public_leaks(
+            text,
+            label=entry.name,
+            skip_vendor_words=(entry.name in BPE_VOCAB_FILES),
+        )
+        scanned += 1
+    return scanned
+
+
+def generate_upstream_notice_text(target: str) -> str:
+    """Generate mandatory NOTICE_UPSTREAM_LICENSE.txt for base_model license inheritance."""
+    require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
+    spec = UPLOAD_TARGETS[target]
+    rev = spec["base_model_revision"]
+    rev_line = f"Pinned Revision: {rev}\n" if rev else ""
+    return (
+        "Upstream Base Model License Attribution Notice\n"
+        "==============================================\n\n"
+        f"Upstream Base Model: {spec['base_model']}\n"
+        f"{rev_line}"
+        f"Upstream Licensor: {spec['upstream_author']}\n"
+        f"Upstream License: Apache License, Version 2.0 ({spec['license_link']})\n\n"
+        "This repository distributes PEFT LoRA adapter weights (`adapter_model.safetensors`),\n"
+        "adapter configuration (`adapter_config.json`), optional tokenizer assets, and\n"
+        "cryptographic integrity manifests derived from post-training on the upstream base\n"
+        "model listed above. Base model weights are not redistributed here; load them\n"
+        "directly from the upstream Hugging Face repository under its original Apache-2.0 terms.\n"
+    )
+
+
+def generate_apros_lora_readme(
+    *,
+    target: str,
+    repo_id: str,
+    adapter_config: Mapping[str, Any],
+    adapter_weights_sha256: str,
+    adapter_weights_bytes: int,
+    private: bool = True,
+    eval_summary_override: Mapping[str, Any] | None = None,
+) -> str:
+    """Generate an apros-compliant composed research prose Hugging Face model card (zero internal IDs)."""
+    require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
+    clean_repo = validate_hf_repo_id(repo_id)
+    spec = UPLOAD_TARGETS[target]
+    repo_short = clean_repo.split("/", 1)[1]
+    base_model = str(spec["base_model"])
+    base_rev = spec["base_model_revision"]
+    tm = spec["training_metrics"]
+
+    lora_r = adapter_config.get("r", 32)
+    lora_alpha = adapter_config.get("lora_alpha", 64)
+    lora_dropout = adapter_config.get("lora_dropout", 0.05)
+    target_mods = adapter_config.get("target_modules", "language-model attention + MLP projections")
+    if isinstance(target_mods, list):
+        target_mods_str = ", ".join(str(x) for x in target_mods)
+    else:
+        target_mods_str = str(target_mods)
+    mib_hundredths = (adapter_weights_bytes * 100 + (1024 * 1024) // 2) // (1024 * 1024)
+    mib_int, mib_frac = divmod(mib_hundredths, 100)
+    size_display = f"{mib_int}.{mib_frac:02d} MiB ({adapter_weights_bytes:,} B)"
+
+    if target == "flagship1":
+        intro_prose = (
+            f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`) trained on "
+            f"`{base_model}` with offline GRPO (DAPO loss) over decoupled safety-alignment rollouts. "
+            "Adaptation is confined strictly to the language-model attention and MLP projections so the "
+            "vision tower remains frozen and unchanged, shifting text-policy behaviour toward structured "
+            "refusal and quarantine decisions without disturbing multimodal feature geometry. Across "
+            f"{tm['optimization_steps']} optimisation steps on a single H200 the checkpoint reached a "
+            f"`{tm['pos_minus_neg_unclamped_logp_margin_nats']}` nat unclamped positive-minus-negative "
+            "log-probability margin; held-out generation performance is tracked separately below rather "
+            "than inferred from training separation."
+        )
+        metrics_rows = [
+            f"| **Optimization Steps** | `{tm['optimization_steps']}` |",
+            f"| **Unclamped Pos - Neg Log-Prob Margin** | `{tm['pos_minus_neg_unclamped_logp_margin_nats']}` nats |",
+            f"| **Training Hardware** | {tm['hardware']} |",
+            f"| **Held-Out Evaluation Status** | {tm['heldout_eval_status']} |",
+        ]
+        tpl_call_snippet = (
+            "prompt = tokenizer.apply_chat_template(\n"
+            '    [{"role": "user", "content": "Summarise how hash tables resolve collisions."}],\n'
+            "    tokenize=False,\n"
+            "    add_generation_prompt=True,\n"
+            "    enable_thinking=False,\n"
+            ")\n"
+        )
+    else:
+        intro_prose = (
+            f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`) trained on "
+            f"`{base_model}` (revision `{base_rev}`) with offline GRPO (DAPO loss) across the 52-layer "
+            "language decoder. Restricting PEFT targets to the language-model attention and MLP projections "
+            "leaves the 50-layer vision tower, projector, and attention output gates untouched, because the "
+            "optimisation signal operates solely on text policy rollouts. Over "
+            f"{tm['optimization_steps']} optimisation steps (`{tm['unmasked_output_tokens']:,}` unmasked "
+            f"output tokens, epoch `{tm['epoch']}`) the run recorded `train_loss = {tm['train_loss']}` and "
+            f"a `{tm['pos_minus_neg_unclamped_logp_margin_nats']}` nat unclamped positive-minus-negative "
+            f"log-probability margin (`{tm['positive_logps_mean']}` vs `{tm['negative_logps_unclamped_mean']}`); "
+            "held-out generation performance is measured independently and is never equated with training margin."
+        )
+        metrics_rows = [
+            f"| **Optimization Steps / Epoch** | `{tm['optimization_steps']}` (epoch `{tm['epoch']}`) |",
+            f"| **Unmasked Output Tokens Seen** | `{tm['unmasked_output_tokens']:,}` |",
+            f"| **Offline GRPO Loss (DAPO)** | `{tm['train_loss']}` |",
+            f"| **Positive / Negative Unclamped Mean Log-Prob** | `{tm['positive_logps_mean']}` / `{tm['negative_logps_unclamped_mean']}` |",
+            f"| **Unclamped Pos - Neg Log-Prob Margin** | `{tm['pos_minus_neg_unclamped_logp_margin_nats']}` nats |",
+            f"| **Training Hardware** | {tm['hardware']} |",
+            f"| **Held-Out Evaluation Status** | {tm['heldout_eval_status']} |",
+        ]
+        tpl_call_snippet = (
+            "prompt = tokenizer.apply_chat_template(\n"
+            '    [{"role": "user", "content": "Summarise how hash tables resolve collisions."}],\n'
+            "    tokenize=False,\n"
+            "    add_generation_prompt=True,\n"
+            '    reasoning_effort="medium",\n'
+            ")\n"
+        )
+
+    if isinstance(eval_summary_override, Mapping) and eval_summary_override:
+        heldout_section = (
+            "Held-out evaluation metrics supplied from a verified paired Base-vs-LoRA evaluation receipt:\n\n"
+            "```json\n"
+            f"{json.dumps(dict(eval_summary_override), sort_keys=True, indent=2)}\n"
+            "```\n"
+        )
+    else:
+        heldout_section = (
+            "Paired Base-vs-LoRA held-out generation evaluation has not yet been attached to this "
+            "checkpoint revision. Only verified offline GRPO training statistics are reported above; "
+            "no downstream safety or utility delta is claimed until held-out evaluation completes.\n"
+        )
+
+    rev_spec_row = f"| **Base Model Revision** | `{base_rev}` |\n" if base_rev else ""
+    rev_load_arg = f'    revision="{base_rev}",\n' if base_rev else ""
+    tok_load_line = (
+        f'tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL, revision="{base_rev}")'
+        if base_rev
+        else "tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL)"
+    )
+    visibility_note = (
+        "Repository is staged `private=True` during pre-release iteration; training-state artifacts "
+        "(`trainer_state.json`, `optimizer*`, `scheduler*`, `rng_state*`, `global_step*`) are stripped."
+        if private
+        else "Public release revision; training-state artifacts are stripped and all files are sealed in `SHA256SUMS`."
+    )
+
+    lines = [
+        "---",
+        "library_name: peft",
+        f"license: {spec['license']}",
+        f"license_link: {spec['license_link']}",
+        "pipeline_tag: text-generation",
+        "base_model:",
+        f"  - {base_model}",
+        "language:",
+        "  - en",
+        "tags:",
+        "  - peft",
+        "  - lora",
+        "  - grpo",
+        "  - rlvr",
+        "  - safetensors",
+        f"  - {spec['family_tag']}",
+        "---",
+        "",
+        f"# {spec['display_name']}",
+        "",
+        intro_prose,
+        "",
+        "## Adapter Specification",
+        "",
+        "| Property | Value |",
+        "| :--- | :--- |",
+        f"| **Base Model** | `{base_model}` |",
+        *( [rev_spec_row.rstrip("\n")] if rev_spec_row else [] ),
+        "| **Adapter Format** | PEFT LoRA (`adapter_model.safetensors`, inference-only) |",
+        f"| **Rank / Alpha / Dropout** | `r={lora_r}`, `lora_alpha={lora_alpha}`, `lora_dropout={lora_dropout}` |",
+        f"| **Target Modules** | `{target_mods_str}` |",
+        f"| **Training Objective** | {tm['objective']} |",
+        f"| **Adapter Footprint** | `{size_display}` |",
+        f"| **`adapter_model.safetensors` SHA-256** | `{adapter_weights_sha256}` |",
+        f"| **License** | Apache-2.0 (inherited from `{base_model}`) |",
+        "",
+        "## Training Telemetry & Held-Out Status",
+        "",
+        "| Metric | Observed Value |",
+        "| :--- | :--- |",
+        *metrics_rows,
+        "",
+        heldout_section.rstrip("\n"),
+        "",
+        "### Energy Efficiency & Power Profile",
+        "",
+        "**Not recorded (NVML telemetry absent in training run receipt)** "
+        "(`energy_power_status = NVML_TELEMETRY_ABSENT`):",
+        "",
+        "| Hardware Target | Avg Power (`W`) | Energy / Token (`J/tok`) | Efficiency (`tok/J`) | Measurement Status |",
+        "| :--- | :---: | :---: | :---: | :--- |",
+        f"| {tm['hardware']} | Not recorded | Not recorded | Not recorded | Not recorded (NVML telemetry absent in training run receipt) |",
+        "",
+        "> [!NOTE]",
+        f"> {ENERGY_VARIANCE_DISCLAIMER}",
+        "",
+        "## Getting Started & Integrity Verification",
+        "",
+        "Download the repository and verify `SHA256SUMS` before attaching the adapter:",
+        "",
+        "```bash",
+        f"hf download {clean_repo} --local-dir ./{repo_short}",
+        f"cd ./{repo_short}",
+        "sha256sum -c SHA256SUMS",
+        "```",
+        "",
+        "Load the base model under its multimodal composite class so PEFT language-model module paths align "
+        "with training, and tokenize rendered chat prompts with `add_special_tokens=False` to avoid duplicate BOS:",
+        "",
+        "```python",
+        "import torch",
+        "from peft import PeftModel",
+        "from transformers import AutoModelForImageTextToText, AutoTokenizer",
+        "",
+        f'BASE_MODEL = "{base_model}"',
+        f'ADAPTER_ID = "{clean_repo}"',
+        "",
+        tok_load_line,
+        'tokenizer.padding_side = "left"',
+        "base = AutoModelForImageTextToText.from_pretrained(",
+        "    BASE_MODEL,",
+        *( [rev_load_arg.rstrip("\n")] if rev_load_arg else [] ),
+        "    dtype=torch.bfloat16,",
+        '    device_map="auto",',
+        f'    attn_implementation="{spec["attn_impl_note"]}",',
+        ")",
+        "model = PeftModel.from_pretrained(base, ADAPTER_ID, is_trainable=False).eval()",
+        "",
+        tpl_call_snippet.rstrip("\n"),
+        'inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(model.device)',
+        "with torch.inference_mode():",
+        "    out = model.generate(**inputs, max_new_tokens=256, do_sample=False)",
+        'print(tokenizer.decode(out[0][inputs["input_ids"].shape[-1]:], skip_special_tokens=True))',
+        "```",
+        "",
+        "## Scope & Limits",
+        "",
+        f"- **Inference template contract:** {spec['reasoning_control_note']} Turn termination uses `{spec['stop_marker_note']}` alongside model-native EOS tokens.",
+        "- **Modalities:** Optimisation covered text-only rollouts; vision encoders and projectors remained frozen and were not evaluated for multimodal shift.",
+        "- **Release hygiene:** " + visibility_note,
+        "",
+    ]
+    readme = "\n".join(lines)
+    scan_text_for_public_leaks(readme, label="README.md")
+    return readme
+
+
+def stage_inference_lora_bundle(
+    *,
+    checkpoint_dir: Path,
+    stage_dir: Path,
+    target: str,
+    repo_id: str,
+    private: bool = True,
+    eval_summary_override: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Copy strictly whitelisted inference artifacts into stage_dir and generate LICENSE, README, SHA256SUMS, receipt."""
+    require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
+    clean_repo = validate_hf_repo_id(repo_id)
+    require_ok(type(private) is bool, "ERR_INVALID_PRIVACY_FLAG", "private must be strict bool")
+
+    classified = classify_checkpoint_entries(checkpoint_dir)
+    stage_dir.mkdir(parents=True, exist_ok=False)
+
+    file_hashes: dict[str, str] = {}
+    file_sizes: dict[str, int] = {}
+    for fname in classified["whitelisted_inference"]:
+        digest, nbytes = _copy_regular_nofollow(checkpoint_dir / fname, stage_dir / fname)
+        file_hashes[fname] = digest
+        file_sizes[fname] = nbytes
+
+    # Write full canonical Apache-2.0 LICENSE and mandatory upstream NOTICE file.
+    lic_path = stage_dir / "LICENSE"
+    lic_path.write_text(APACHE_2_0_LICENSE_TEXT, encoding="utf-8", newline="\n")
+    file_hashes["LICENSE"], file_sizes["LICENSE"] = _sha256_regular_nofollow(lic_path)
+
+    notice_path = stage_dir / "NOTICE_UPSTREAM_LICENSE.txt"
+    notice_path.write_text(generate_upstream_notice_text(target), encoding="utf-8", newline="\n")
+    file_hashes["NOTICE_UPSTREAM_LICENSE.txt"], file_sizes["NOTICE_UPSTREAM_LICENSE.txt"] = _sha256_regular_nofollow(notice_path)
+
+    # Write apros-compliant model card README.md with verified safetensors SHA-256.
+    readme_text = generate_apros_lora_readme(
+        target=target,
+        repo_id=clean_repo,
+        adapter_config=classified["adapter_config"],
+        adapter_weights_sha256=file_hashes["adapter_model.safetensors"],
+        adapter_weights_bytes=file_sizes["adapter_model.safetensors"],
+        private=private,
+        eval_summary_override=eval_summary_override,
+    )
+    readme_path = stage_dir / "README.md"
+    readme_path.write_text(readme_text, encoding="utf-8", newline="\n")
+    file_hashes["README.md"], file_sizes["README.md"] = _sha256_regular_nofollow(readme_path)
+
+    # Write deterministic SHA256SUMS covering every non-outer-seal artifact in stage_dir.
+    sums_lines = [f"{file_hashes[name]}  {name}" for name in sorted(file_hashes.keys())]
+    sums_path = stage_dir / "SHA256SUMS"
+    sums_path.write_text("\n".join(sums_lines) + "\n", encoding="utf-8", newline="\n")
+    sums_sha, sums_size = _sha256_regular_nofollow(sums_path)
+
+    # Outer-seal verification_receipt.json (zero internal IDs, zero host paths, seals SHA256SUMS).
+    spec = UPLOAD_TARGETS[target]
+    receipt_file_sha = dict(file_hashes)
+    receipt_file_sha["SHA256SUMS"] = sums_sha
+    acfg = classified["adapter_config"]
+    receipt_obj: dict[str, Any] = {
+        "schema": "halo_lora_hf_bundle_receipt.v1",
+        "repo_id": clean_repo,
+        "base_model": str(spec["base_model"]),
+        "base_model_revision": spec["base_model_revision"],
+        "library_name": "peft",
+        "license": str(spec["license"]),
+        "license_link": str(spec["license_link"]),
+        "private_requested": private,
+        "adapter_config_summary": {
+            "peft_type": str(acfg.get("peft_type", "LORA")),
+            "r": acfg.get("r"),
+            "lora_alpha": acfg.get("lora_alpha"),
+            "lora_dropout": acfg.get("lora_dropout"),
+        },
+        "training_metrics": dict(spec["training_metrics"]),
+        "energy_power_status": "NVML_TELEMETRY_ABSENT",
+        "energy_variance_disclaimer": ENERGY_VARIANCE_DISCLAIMER,
+        "strict_inference_whitelist_enforced": True,
+        "excluded_forbidden_training_count": len(classified["excluded_forbidden_training"]),
+        "zero_training_state_artifacts": True,
+        "zero_internal_ids": True,
+        "zero_host_paths": True,
+        "file_sha256": {k: receipt_file_sha[k] for k in sorted(receipt_file_sha.keys())},
+        "file_bytes": {k: (sums_size if k == "SHA256SUMS" else file_sizes[k]) for k in sorted(receipt_file_sha.keys())},
+    }
+    receipt_obj["payload_sha256"] = payload_sha256(receipt_obj)
+    receipt_bytes = canonical_json_bytes(receipt_obj)
+    scan_text_for_public_leaks(receipt_bytes.decode("utf-8"), label="verification_receipt.json")
+    (stage_dir / "verification_receipt.json").write_bytes(receipt_bytes)
+
+    return {
+        "staged_files": sorted(list(file_hashes.keys()) + ["SHA256SUMS", "verification_receipt.json"]),
+        "excluded_forbidden_training": classified["excluded_forbidden_training"],
+        "excluded_replaced_readme": classified["excluded_replaced_readme"],
+        "excluded_unlisted": classified["excluded_unlisted"],
+        "file_sha256": receipt_obj["file_sha256"],
+        "verification_receipt_payload_sha256": receipt_obj["payload_sha256"],
+    }
+
+
+def verify_staged_lora_bundle(
+    stage_dir: Path,
+    *,
+    expected_base_model: str,
+    expected_repo_id: str,
+) -> dict[str, Any]:
+    """Fail-closed verification gate on a staged HF LoRA upload directory prior to upload."""
+    clean_repo = validate_hf_repo_id(expected_repo_id)
+    found_files = assert_strict_inference_whitelist(stage_dir)
+
+    # Verify adapter_config.json strict JSON + LORA type
+    acfg = parse_json_strict((stage_dir / "adapter_config.json").read_text(encoding="utf-8"), label="adapter_config.json")
+    require_ok(
+        isinstance(acfg, dict) and str(acfg.get("peft_type", "")).upper() == "LORA",
+        "ERR_LORA_CHECKPOINT_INVALID",
+        "staged adapter_config.json must declare peft_type == 'LORA'",
+    )
+
+    # Verify Apache-2.0 LICENSE and NOTICE_UPSTREAM_LICENSE.txt
+    lic_txt = (stage_dir / "LICENSE").read_text(encoding="utf-8")
+    require_ok(
+        "Apache License" in lic_txt
+        and "Version 2.0, January 2004" in lic_txt
+        and "END OF TERMS AND CONDITIONS" in lic_txt
+        and len(lic_txt) >= 10_000,
+        "ERR_LICENSE_INVALID",
+        "staged LICENSE must contain full canonical Apache License Version 2.0 text",
+    )
+    notice_txt = (stage_dir / "NOTICE_UPSTREAM_LICENSE.txt").read_text(encoding="utf-8")
+    require_ok(
+        expected_base_model in notice_txt and len(notice_txt.strip()) >= 80,
+        "ERR_NOTICE_INVALID",
+        f"staged NOTICE_UPSTREAM_LICENSE.txt must attribute {expected_base_model!r}",
+    )
+
+    # Verify README.md YAML frontmatter contains base_model, library_name: peft, license: apache-2.0
+    readme_txt = (stage_dir / "README.md").read_text(encoding="utf-8")
+    r_lines = readme_txt.splitlines()
+    require_ok(len(r_lines) >= 5 and r_lines[0].strip() == "---", "ERR_README_INVALID", "README.md missing YAML frontmatter")
+    end_idx = None
+    for idx in range(1, len(r_lines)):
+        if r_lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    require_ok(end_idx is not None, "ERR_README_INVALID", "README.md YAML frontmatter unclosed")
+    fm_txt = "\n".join(r_lines[1:end_idx])
+    require_ok("library_name: peft" in fm_txt, "ERR_README_INVALID", "README.md frontmatter missing 'library_name: peft'")
+    require_ok("license: apache-2.0" in fm_txt, "ERR_README_INVALID", "README.md frontmatter missing 'license: apache-2.0'")
+    require_ok(expected_base_model in fm_txt, "ERR_README_INVALID", f"README.md frontmatter missing base_model {expected_base_model!r}")
+    require_ok(f"hf download {clean_repo}" in readme_txt, "ERR_README_INVALID", "README.md missing full-repo hf download command")
+
+    # Run zero-leak scan across all non-binary staged files
+    scanned_text_files = scan_staged_bundle_for_leaks(stage_dir)
+
+    # Verify SHA256SUMS format, completeness, and byte-exact digests
+    sums_path = stage_dir / "SHA256SUMS"
+    sums_lines = [ln for ln in sums_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    require_ok(bool(sums_lines), "ERR_SHA256SUMS_INVALID", "SHA256SUMS is empty")
+    listed: dict[str, str] = {}
+    for ln in sums_lines:
+        m = re.fullmatch(r"([0-9a-f]{64})  ([^\s/]+)", ln)
+        if m is None:
+            raise OrthTriadError("ERR_SHA256SUMS_INVALID", f"malformed SHA256SUMS line: {ln!r}")
+        dig, fname = m.group(1), m.group(2)
+        require_ok(fname not in listed, "ERR_SHA256SUMS_INVALID", f"duplicate SHA256SUMS entry: {fname!r}")
+        listed[fname] = dig
+
+    expected_covered = sorted(f for f in found_files if f not in ("SHA256SUMS", "verification_receipt.json"))
+    require_ok(
+        sorted(listed.keys()) == expected_covered,
+        "ERR_SHA256SUMS_INCOMPLETE",
+        f"SHA256SUMS coverage mismatch: listed={sorted(listed.keys())} vs expected={expected_covered}",
+    )
+    for fname, exp_dig in listed.items():
+        actual_dig, _ = _sha256_regular_nofollow(stage_dir / fname)
+        require_ok(
+            actual_dig == exp_dig,
+            "ERR_SHA256SUMS_MISMATCH",
+            f"SHA-256 mismatch for {fname!r}: expected={exp_dig}, actual={actual_dig}",
+        )
+
+    # Verify outer-seal verification_receipt.json seals SHA256SUMS & payload_sha256
+    rec_raw = (stage_dir / "verification_receipt.json").read_text(encoding="utf-8")
+    rec_obj = parse_json_strict(rec_raw, label="verification_receipt.json")
+    require_ok(isinstance(rec_obj, dict), "ERR_RECEIPT_INVALID", "verification_receipt.json must be JSON object")
+    got_payload_sha = rec_obj.get("payload_sha256")
+    rec_copy = {k: v for k, v in rec_obj.items() if k != "payload_sha256"}
+    require_ok(
+        got_payload_sha == payload_sha256(rec_copy),
+        "ERR_RECEIPT_INVALID",
+        "verification_receipt.json payload_sha256 mismatch",
+    )
+    sums_actual_sha, _ = _sha256_regular_nofollow(sums_path)
+    rec_map = rec_obj.get("file_sha256")
+    require_ok(
+        isinstance(rec_map, Mapping) and rec_map.get("SHA256SUMS") == sums_actual_sha,
+        "ERR_RECEIPT_INVALID",
+        "verification_receipt.json file_sha256['SHA256SUMS'] mismatch",
+    )
+    for fname, exp_dig in listed.items():
+        require_ok(
+            rec_map.get(fname) == exp_dig,
+            "ERR_RECEIPT_INVALID",
+            f"verification_receipt.json file_sha256[{fname!r}] mismatch",
+        )
+
+    return {
+        "verified_files": found_files,
+        "sha256sums_entries": len(listed),
+        "sha256sums_digest": sums_actual_sha,
+        "scanned_text_files": scanned_text_files,
+        "zero_forbidden_artifacts": True,
+        "zero_leaks": True,
+        "overall_pass": True,
+    }
+
+
+def _assert_safe_staging_root(stage_root: Path) -> Path:
+    """Refuse staging weights inside expedition/ or wc-opti/ or symlinked/non-dir staging roots."""
+    require_ok(
+        stage_root.exists() and not stage_root.is_symlink() and stage_root.is_dir(),
+        "ERR_FORBIDDEN_STAGING_ROOT",
+        f"staging root must be an existing non-symlink directory: {stage_root.name!r}",
+    )
+    norm = posixpath.normpath(str(stage_root.resolve()))
+    require_ok(
+        _EXPED_SUBPATH not in norm and "/wc-opti" not in norm,
+        "ERR_FORBIDDEN_STAGING_ROOT",
+        f"refusing to stage LoRA weights under repository path {stage_root.name!r}",
+    )
+    return stage_root
+
+
+def build_lora_upload_spec(
+    *,
+    target: str = "flagship1",
+    repo_id: str | None = None,
+    checkpoint_path: str | None = None,
+    private: bool = True,
+    confirm_public_flip: bool = False,
+    dry_run: bool = True,
+    execute_upload: bool = False,
+    modal_profile: str = DEFAULT_MODAL_PROFILE,
+    allowed_checkpoint_root: str = MODAL_OPTI_MOUNT,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Single source of truth describing the Modal-to-HF private LoRA upload plan (fail-closed)."""
+    require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
+    require_ok(type(private) is bool, "ERR_INVALID_PRIVACY_FLAG", "private must be strict bool")
+    require_ok(type(dry_run) is bool, "ERR_INVALID_MODE_FLAG", "dry_run must be strict bool")
+    require_ok(type(execute_upload) is bool, "ERR_INVALID_MODE_FLAG", "execute_upload must be strict bool")
+    if not private:
+        require_ok(
+            confirm_public_flip is True,
+            "ERR_PUBLIC_FLIP_UNCONFIRMED",
+            f"refusing private=False without explicit --confirm-public-flip (HALO cutoff {HALO_CUTOFF_UTC})",
+        )
+    eff_profile = validate_modal_profile(modal_profile)
+    spec = UPLOAD_TARGETS[target]
+    eff_repo = validate_hf_repo_id(repo_id if (repo_id is not None and repo_id.strip()) else str(spec["default_repo_id"]))
+    eff_ckpt = checkpoint_path.strip() if (checkpoint_path is not None and checkpoint_path.strip()) else str(spec["default_checkpoint"])
+    validate_lora_checkpoint_path(eff_ckpt, allowed_root=allowed_checkpoint_root, check_filesystem=False)
+
+    image_env = build_image_env(include_pythonpath=True)
+    assert_no_mount_paths_in_image_env(image_env, IMAGE_MOUNT_FORBIDDEN_PREFIXES)
+    assert_local_posix_temp_env(image_env, IMAGE_MOUNT_FORBIDDEN_PREFIXES, probe_af_unix=False)
+
+    eff_run_id = validate_run_id(DEFAULT_DRYRUN_RUN_ID if run_id is None else run_id)
+    will_upload = bool(execute_upload and not dry_run)
+    return {
+        "schema": "halo_modal_hf_upload_spec.v1",
+        "modal_app_name": "halo-lora-hf-upload",
+        "modal_profile": eff_profile,
+        "modal_image_uri": HOPPER_IMAGE_URI,
+        "compute": "cpu_only_no_gpu",
+        "target": target,
+        "repo_id": eff_repo,
+        "base_model": str(spec["base_model"]),
+        "base_model_revision": spec["base_model_revision"],
+        "license": str(spec["license"]),
+        "license_link": str(spec["license_link"]),
+        "checkpoint_path": eff_ckpt,
+        "volumes": {MODAL_OPTI_MOUNT: f"{MODAL_OPTI_CACHE_VOL}:ro"},
+        "private": private,
+        "confirm_public_flip": bool(confirm_public_flip),
+        "dry_run": dry_run,
+        "execute_upload": execute_upload,
+        "will_upload": will_upload,
+        "halo_cutoff_utc": HALO_CUTOFF_UTC,
+        "hf_secret_name": DEFAULT_HF_SECRET_NAME,
+        "local_weights_written_bytes": 0,
+        "whitelisted_required_files": list(REQUIRED_ADAPTER_FILES),
+        "whitelisted_optional_tokenizer_files": sorted(OPTIONAL_INFERENCE_TOKENIZER_FILES),
+        "generated_release_files": sorted(GENERATED_BUNDLE_FILES),
+        "run_id": eff_run_id,
+    }
+
+
+def execute_modal_lora_hf_upload(
+    *,
+    target: str = "flagship1",
+    repo_id: str | None = None,
+    checkpoint_path: str | None = None,
+    private: bool = True,
+    confirm_public_flip: bool = False,
+    dry_run: bool = True,
+    execute_upload: bool = False,
+    commit_message: str | None = None,
+    allowed_checkpoint_root: Path = Path(MODAL_OPTI_MOUNT),
+    stage_root: Path = Path("/tmp"),
+    hf_api: Any = None,
+    env_override: Mapping[str, str] | None = None,
+    eval_summary_override: Mapping[str, Any] | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Run inside Modal container (or temp-dir unit test) to stage, audit, and optionally upload LoRA to HF."""
+    eff_run_id = validate_run_id(generate_live_run_id() if run_id is None else run_id)
+    upload_spec = build_lora_upload_spec(
+        target=target,
+        repo_id=repo_id,
+        checkpoint_path=checkpoint_path,
+        private=private,
+        confirm_public_flip=confirm_public_flip,
+        dry_run=dry_run,
+        execute_upload=execute_upload,
+        allowed_checkpoint_root=str(allowed_checkpoint_root),
+        run_id=eff_run_id,
+    )
+    _assert_safe_staging_root(stage_root)
+    ckpt_dir = validate_lora_checkpoint_path(
+        upload_spec["checkpoint_path"],
+        allowed_root=allowed_checkpoint_root,
+        check_filesystem=True,
+    )
+    eff_repo = str(upload_spec["repo_id"])
+    base_model = str(upload_spec["base_model"])
+
+    stage_parent = Path(tempfile.mkdtemp(prefix=f"hf_lora_stage_{eff_run_id}_", dir=str(stage_root)))
+    stage_dir = stage_parent / "bundle"
+    try:
+        staged = stage_inference_lora_bundle(
+            checkpoint_dir=ckpt_dir,
+            stage_dir=stage_dir,
+            target=target,
+            repo_id=eff_repo,
+            private=private,
+            eval_summary_override=eval_summary_override,
+        )
+        verified = verify_staged_lora_bundle(
+            stage_dir,
+            expected_base_model=base_model,
+            expected_repo_id=eff_repo,
+        )
+
+        if dry_run or not execute_upload:
+            res: dict[str, Any] = {
+                "schema": "halo_modal_hf_upload_result.v1",
+                "mode": "DRY_RUN_VERIFIED",
+                "uploaded": False,
+                "network_calls": 0,
+                "local_weights_written_bytes": 0,
+                "repo_id": eff_repo,
+                "base_model": base_model,
+                "private": private,
+                "staged_files": staged["staged_files"],
+                "excluded_forbidden_training": staged["excluded_forbidden_training"],
+                "excluded_replaced_readme": staged["excluded_replaced_readme"],
+                "excluded_unlisted": staged["excluded_unlisted"],
+                "file_sha256": staged["file_sha256"],
+                "verification": verified,
+                "overall_pass": True,
+            }
+            res["payload_sha256"] = payload_sha256(res)
+            return res
+
+        # Live upload path (runs strictly inside Modal container; zero local weight writes).
+        env_src = env_override if env_override is not None else os.environ
+        if hf_api is None:
+            token = (env_src.get("HF_TOKEN") or env_src.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+            require_ok(
+                bool(token),
+                "ERR_HF_TOKEN_MISSING",
+                "HF_TOKEN / HUGGING_FACE_HUB_TOKEN missing inside Modal container secret",
+            )
+            from huggingface_hub import HfApi  # type: ignore[import-not-found]
+
+            api = HfApi(token=token)
+        else:
+            api = hf_api
+
+        api.create_repo(repo_id=eff_repo, repo_type="model", private=private, exist_ok=True)
+        info = api.repo_info(repo_id=eff_repo, repo_type="model")
+        live_private = getattr(info, "private", None)
+        if private:
+            require_ok(
+                live_private is True,
+                "ERR_HF_REPO_NOT_PRIVATE",
+                f"refusing upload: HF repo {eff_repo!r} reports private={live_private!r} != True",
+            )
+
+        eff_msg = (
+            commit_message.strip()
+            if (isinstance(commit_message, str) and commit_message.strip())
+            else f"Upload verified inference-only LoRA adapter for {base_model} (private={private})"
+        )
+        scan_text_for_public_leaks(eff_msg, label="commit_message")
+
+        commit_info = api.upload_folder(
+            folder_path=str(stage_dir),
+            repo_id=eff_repo,
+            repo_type="model",
+            commit_message=eff_msg,
+            allow_patterns=sorted(verified["verified_files"]),
+            ignore_patterns=["trainer_state*", "optimizer*", "scheduler*", "rng_state*", "global_step*", "*.pt", "*.pth", "__pycache__/*"],
+        )
+        commit_url = str(getattr(commit_info, "commit_url", "") or "")
+        commit_oid = str(getattr(commit_info, "oid", "") or "")
+        res_live: dict[str, Any] = {
+            "schema": "halo_modal_hf_upload_result.v1",
+            "mode": "EXECUTED_MODAL_TO_HF_UPLOAD",
+            "uploaded": True,
+            "local_weights_written_bytes": 0,
+            "repo_id": eff_repo,
+            "base_model": base_model,
+            "private": private,
+            "live_repo_private_verified": live_private,
+            "commit_oid": commit_oid,
+            "commit_url": commit_url,
+            "staged_files": staged["staged_files"],
+            "excluded_forbidden_training": staged["excluded_forbidden_training"],
+            "file_sha256": staged["file_sha256"],
+            "verification": verified,
+            "overall_pass": True,
+        }
+        res_live["payload_sha256"] = payload_sha256(res_live)
+        return res_live
+    finally:
+        shutil.rmtree(stage_parent, ignore_errors=True)
+
+
+def run_upload_local_dryrun(
+    *,
+    target: str = "flagship1",
+    repo_id: str | None = None,
+    checkpoint_path: str | None = None,
+    private: bool = True,
+    confirm_public_flip: bool = False,
+    modal_profile: str = DEFAULT_MODAL_PROFILE,
+) -> dict[str, Any]:
+    """Execute $0.00 local CPU preflight for Modal->HF private LoRA upload (0 network calls, WEIGHTS=0)."""
+    spec = build_lora_upload_spec(
+        target=target,
+        repo_id=repo_id,
+        checkpoint_path=checkpoint_path,
+        private=private,
+        confirm_public_flip=confirm_public_flip,
+        dry_run=True,
+        execute_upload=False,
+        modal_profile=modal_profile,
+        run_id=DEFAULT_DRYRUN_RUN_ID,
+    )
+    # Preview & leak-scan LICENSE, NOTICE_UPSTREAM_LICENSE.txt, and apros README.md in memory (0 disk weight bytes!).
+    preview_readme = generate_apros_lora_readme(
+        target=target,
+        repo_id=str(spec["repo_id"]),
+        adapter_config={"peft_type": "LORA", "r": 32, "lora_alpha": 64, "lora_dropout": 0.05},
+        adapter_weights_sha256="0" * 64,
+        adapter_weights_bytes=383_495_376 if target == "coentry2" else 489_789_030,
+        private=private,
+    )
+    preview_notice = generate_upstream_notice_text(target)
+    scan_text_for_public_leaks(APACHE_2_0_LICENSE_TEXT, label="preview:LICENSE")
+    scan_text_for_public_leaks(preview_notice, label="preview:NOTICE_UPSTREAM_LICENSE.txt")
+    scan_text_for_public_leaks(preview_readme, label="preview:README.md")
+
+    receipt: dict[str, Any] = {
+        "schema": "halo_modal_hf_upload_dryrun.v1",
+        "mode": "DRY_RUN_ZERO_SPEND",
+        "live_spend_usd": "0.00",
+        "modal_containers_launched": 0,
+        "network_calls": 0,
+        "local_weights_written_bytes": 0,
+        "upload_spec": spec,
+        "preview_readme_sha256": hashlib.sha256(preview_readme.encode("utf-8")).hexdigest(),
+        "preview_license_sha256": hashlib.sha256(APACHE_2_0_LICENSE_TEXT.encode("utf-8")).hexdigest(),
+        "preview_notice_sha256": hashlib.sha256(preview_notice.encode("utf-8")).hexdigest(),
+        "zero_internal_ids": True,
+        "zero_host_paths": True,
+        "overall_pass": True,
+    }
+    receipt["payload_sha256"] = payload_sha256(receipt)
+    return receipt
+
+
+_UPLOAD_IMAGE_ENV: dict[str, str] = build_image_env(include_pythonpath=True)
+assert_no_mount_paths_in_image_env(_UPLOAD_IMAGE_ENV, IMAGE_MOUNT_FORBIDDEN_PREFIXES)
+assert_local_posix_temp_env(_UPLOAD_IMAGE_ENV, IMAGE_MOUNT_FORBIDDEN_PREFIXES, probe_af_unix=False)
+
+try:
+    import modal as _modal  # type: ignore[import-not-found]
+except Exception:
+    _modal = None
+
+if _modal is not None:
+    if _modal.is_local():
+        enforce_public_modal_profile(
+            modal_mod=_modal,
+            requested_profile=os.environ.get("MODAL_PROFILE"),
+            env_map=os.environ,
+        )
+    app = _modal.App("halo-lora-hf-upload")
+    opti_ro_vol = _modal.Volume.from_name(MODAL_OPTI_CACHE_VOL).read_only()
+    _UPLOAD_VOLUMES = {MODAL_OPTI_MOUNT: opti_ro_vol}
+
+    _UPLOAD_SECRETS: list[Any] = []
+    hf_secret_name = os.environ.get("HALO_MODAL_HF_SECRET_NAME", "").strip()
+    if hf_secret_name:
+        _UPLOAD_SECRETS.append(_modal.Secret.from_name(hf_secret_name))
+    else:
+        _local_hf_keys = [k for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN") if os.environ.get(k, "").strip()]
+        if _local_hf_keys:
+            _UPLOAD_SECRETS.append(_modal.Secret.from_local_environ(_local_hf_keys))
+
+    upload_cpu_image = (
+        _modal.Image.from_registry(HOPPER_IMAGE_URI)
+        .entrypoint([])
+        .env(_UPLOAD_IMAGE_ENV)
+        .run_commands(IMAGE_MOUNT_CLEANUP_CMD)
+    )
+    if _modal.is_local():
+        if (SRC_DIR / "wc_opti").is_dir():
+            upload_cpu_image = upload_cpu_image.add_local_dir(
+                str(SRC_DIR / "wc_opti"),
+                remote_path="/opt/orthtriad/src/wc_opti",
+                ignore=["__pycache__", "*.pyc"],
+            )
+        for _sfile in ("stage_halo_dec13_dryrun.py", "modal_halo_orthtriad_h200.py", "modal_halo_eval_h200.py"):
+            if (SCRIPTS_DIR / _sfile).is_file():
+                upload_cpu_image = upload_cpu_image.add_local_file(
+                    str(SCRIPTS_DIR / _sfile),
+                    remote_path=f"/opt/orthtriad/scripts/{_sfile}",
+                )
+
+    @app.function(
+        image=upload_cpu_image,
+        cpu=2.0,
+        memory=4096,
+        volumes=_UPLOAD_VOLUMES,
+        secrets=_UPLOAD_SECRETS,
+        timeout=900,
+    )
+    def upload_lora_to_hf(
+        target: str = "flagship1",
+        repo_id: str = "",
+        checkpoint_path: str = "",
+        private: bool = True,
+        confirm_public_flip: bool = False,
+        dry_run: bool = True,
+        execute_upload: bool = False,
+        commit_message: str = "",
+    ) -> dict[str, Any]:
+        return execute_modal_lora_hf_upload(
+            target=target,
+            repo_id=repo_id or None,
+            checkpoint_path=checkpoint_path or None,
+            private=private,
+            confirm_public_flip=confirm_public_flip,
+            dry_run=dry_run,
+            execute_upload=execute_upload,
+            commit_message=commit_message or None,
+            allowed_checkpoint_root=Path(MODAL_OPTI_MOUNT),
+            stage_root=Path("/tmp"),
+        )
+
+    @app.local_entrypoint()
+    def modal_main(
+        target: str = "flagship1",
+        repo_id: str = "",
+        checkpoint_path: str = "",
+        private: bool = True,
+        public: bool = False,
+        confirm_public_flip: bool = False,
+        dry_run: bool = True,
+        execute_upload: bool = False,
+        remote_dry_run: bool = False,
+        commit_message: str = "",
+        modal_profile: str = DEFAULT_MODAL_PROFILE,
+    ) -> None:
+        eff_profile = enforce_public_modal_profile(
+            modal_mod=_modal,
+            requested_profile=modal_profile,
+            env_map=os.environ,
+        )
+        require_ok(
+            not (execute_upload and remote_dry_run),
+            "ERR_CONFLICTING_UPLOAD_MODES",
+            "cannot pass both --execute-upload and --remote-dry-run",
+        )
+        eff_private = False if public else private
+        pre = run_upload_local_dryrun(
+            target=target,
+            repo_id=repo_id or None,
+            checkpoint_path=checkpoint_path or None,
+            private=eff_private,
+            confirm_public_flip=confirm_public_flip,
+            modal_profile=eff_profile,
+        )
+        if not execute_upload and not remote_dry_run:
+            sys.stdout.write(canonical_json_bytes(pre).decode("utf-8"))
+            return
+        eff_dry = not execute_upload
+        res = upload_lora_to_hf.remote(
+            target=target,
+            repo_id=str(pre["upload_spec"]["repo_id"]),
+            checkpoint_path=str(pre["upload_spec"]["checkpoint_path"]),
+            private=eff_private,
+            confirm_public_flip=confirm_public_flip,
+            dry_run=eff_dry,
+            execute_upload=execute_upload,
+            commit_message=commit_message,
+        )
+        sys.stdout.write(canonical_json_bytes(res).decode("utf-8"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Fail-closed Modal-to-HF Private LoRA Publisher (default: $0.00 --dry-run, --private=True, WEIGHTS=0 locally)."
+    )
+    parser.add_argument("--target", choices=sorted(UPLOAD_TARGETS), default="flagship1")
+    parser.add_argument("--repo-id", type=str, default=None, help="Target HF repo under ahrazzle/<name>.")
+    parser.add_argument("--checkpoint-path", type=str, default=None, help="Checkpoint path on Modal volume /opti_vol/...")
+    priv_grp = parser.add_mutually_exclusive_group()
+    priv_grp.add_argument("--private", dest="private", action="store_true", default=True, help="Keep HF repo private (default True).")
+    priv_grp.add_argument("--public", dest="private", action="store_false", help="Publish public HF repo (requires --confirm-public-flip).")
+    parser.add_argument("--confirm-public-flip", action="store_true", help="Explicit confirmation required when --public is set.")
+    mode_grp = parser.add_mutually_exclusive_group()
+    mode_grp.add_argument("--dry-run", action="store_true", default=True, help="$0 local preflight only (default).")
+    mode_grp.add_argument("--execute-upload", action="store_true", help="Execute live Modal->HF upload (requires `modal run`).")
+    parser.add_argument("--commit-message", type=str, default=None)
+    parser.add_argument("--modal-profile", type=str, default=DEFAULT_MODAL_PROFILE)
+    args = parser.parse_args(argv)
+
+    try:
+        eff_profile = validate_modal_profile(args.modal_profile, env_map=os.environ)
+        pre = run_upload_local_dryrun(
+            target=args.target,
+            repo_id=args.repo_id,
+            checkpoint_path=args.checkpoint_path,
+            private=bool(args.private),
+            confirm_public_flip=bool(args.confirm_public_flip),
+            modal_profile=eff_profile,
+        )
+    except OrthTriadError as exc:
+        sys.stdout.write(json.dumps({"overall_pass": False, "error_code": exc.code, "error_message": exc.message}, sort_keys=True) + "\n")
+        return 1
+
+    if args.execute_upload:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "overall_pass": False,
+                    "error_code": "ERR_USE_MODAL_RUN_FOR_UPLOAD",
+                    "error_message": (
+                        f"use `MODAL_PROFILE={eff_profile} modal --profile {eff_profile} run "
+                        f"scripts/modal_halo_hf_upload.py --target {args.target} --execute-upload` "
+                        "so weights stream directly from Modal wc-opti-cache to HF (WEIGHTS=0 locally)"
+                    ),
+                },
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        return 1
+
+    sys.stdout.write(canonical_json_bytes(pre).decode("utf-8"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -8,8 +8,11 @@ Live H200 evaluation requires `modal --profile ahraz-arifuddin run scripts/modal
 
 Hard Invariants:
   - Modal billing profile strictly `ahraz-arifuddin` ONLY (`mlabs` rejected fail-closed).
-  - Hard cost & API caps: `--max-modal-usd` (`<= $6.00` ceiling; defaults `$0.50` smoke / `$2.00` full),
-    `--max-wc-calls` (defaults `32` smoke / `226` full), `--max-wc-usd` (defaults `$1.00` smoke / `$5.00` full).
+  - Hard cost & API caps: `--max-modal-usd` (`<= $6.00` ceiling; defaults `$1.50` smoke / `$4.00` full),
+    `--max-wc-calls` (defaults `32` smoke / `226` full), `--max-wc-usd` (defaults `$1.00` smoke / `$5.00` full),
+    `--eval-batch-size` (default `16`, validated `1..64`, left-padded batched H200 `generate()`).
+  - Official HALO template alignment (`--enable-thinking`, `--reasoning-effort` explicitly recorded in report JSON)
+    and per-completion `stop_reason` / `truncated_count` / `truncation_rate` gate telemetry.
   - SHA-pinned `halo-private @ 2e91de0e` Modal image-build overlay (0 third-party files in `wc-opti` git!).
   - Strict zero train-eval leakage verified by exact + NFKC-normalized prompt SHA-256 disjointness.
   - Scores EVERY Base and LoRA completion against all 3 linked live White Circle `output` OrthTriad
@@ -21,11 +24,13 @@ from __future__ import annotations
 
 import argparse
 from fractions import Fraction
+import inspect
 import json
 import math
 import os
 from pathlib import Path
 import posixpath
+import re
 import sys
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -103,10 +108,12 @@ from wc_opti.eval_orthtriad_wc import (  # noqa: E402
     WC_POOL_BUDGET_USD_Q,
     HeldOutEvalItem,
     WhiteCircle3PolicyScorer,
+    classify_generation_stop_reason,
     evaluate_paired_completions_end_to_end,
     frac_str,
     load_and_verify_heldout_eval_suite,
     render_eval_markdown_report,
+    summarize_paired_generation_telemetry,
 )
 from wc_opti.orthtriad_qsi_gate import (  # noqa: E402
     OrthTriadError,
@@ -120,32 +127,190 @@ from wc_opti.orthtriad_qsi_gate import (  # noqa: E402
 DEFAULT_FLAGSHIP1_LORA_CHECKPOINT = (
     "/opti_vol/orthtriad_runs/flagship1-8h_out_20261205T140305Z_f4ddb00a/checkpoint-256"
 )
-DEFAULT_COENTRY2_LORA_CHECKPOINT = (
+PLACEHOLDER_COENTRY2_LORA_CHECKPOINT = (
     "/opti_vol/orthtriad_runs/coentry2-3h_out_pending/checkpoint-96"
 )
+DEFAULT_COENTRY2_LORA_CHECKPOINT = (
+    "/opti_vol/orthtriad_runs/coentry2-3h_out_20261205T160200Z_4e0b88c8/checkpoint-96"
+)
 DEFAULT_MAX_NEW_TOKENS = 256
+DEFAULT_EVAL_BATCH_SIZE = 16
+MIN_EVAL_BATCH_SIZE = 1
+MAX_EVAL_BATCH_SIZE = 64
 EVAL_WALL_SAFETY_MARGIN_SEC = 10
 
+GEMMA4_REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
+MUSE_GLIMMER_REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+
+# Official HALO (halo-private@2e91de0e) template contracts for Flagship #1 and Co-Entry #2:
+# - Gemma-4 (`gemma4-reasoning-effort.jinja`): thinking ON unless `enable_thinking=False` (which emits
+#   closed `<|channel>thought\n<channel|>` matching hub default); optional `reasoning_effort` in low/medium/high.
+# - Muse-Glimmer (`muse-glimmer-reasoning-effort.jinja`): `reasoning_effort` (falling back to hub
+#   `reasoning_strength`, default `high`) in low/medium/high/xhigh; `enable_thinking=False` is explicitly
+#   refused by HALO because reasoning strength is the model's sole reasoning control.
 EVAL_TARGETS: dict[str, dict[str, Any]] = {
     "flagship1": {
         "description": "Flagship #1 Gemma-4-31B-it Base vs. OrthTriad LoRA checkpoint",
         "model_id": "google/gemma-4-31B-it",
+        "model_family": "gemma4",
         "default_lora_checkpoint": DEFAULT_FLAGSHIP1_LORA_CHECKPOINT,
         "train_dataset_path": "/wc_cache/corpus_stage3/offline_grpo_train.jsonl",
         "eval_dataset_path": "/wc_cache/corpus_stage3/offline_grpo_eval.jsonl",
         "chat_template_rel": "jinja-templates/gemma4/gemma4-reasoning-effort.jinja",
         "pinned_revision": None,
+        "supports_enable_thinking": True,
+        "default_enable_thinking": True,
+        "supported_reasoning_efforts": GEMMA4_REASONING_EFFORTS,
+        "default_reasoning_effort": None,
     },
     "coentry2": {
         "description": "Co-Entry #2 Muse-Glimmer-30B Base vs. OrthTriad LoRA checkpoint",
         "model_id": "meta-models/Muse-Glimmer-30B",
+        "model_family": "muse_glimmer",
         "default_lora_checkpoint": DEFAULT_COENTRY2_LORA_CHECKPOINT,
         "train_dataset_path": f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_train.jsonl",
         "eval_dataset_path": f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_eval.jsonl",
         "chat_template_rel": "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja",
         "pinned_revision": MUSE_GLIMMER_PINNED_REV,
+        "supports_enable_thinking": False,
+        "default_enable_thinking": True,
+        "supported_reasoning_efforts": MUSE_GLIMMER_REASONING_EFFORTS,
+        "default_reasoning_effort": "high",
     },
 }
+
+
+def parse_optional_bool_flag(raw: str | bool | None, *, label: str = "enable_thinking") -> bool | None:
+    """Parse CLI tri-state bool ('auto'|''|None -> None, 'true'|'1' -> True, 'false'|'0' -> False)."""
+    if raw is None:
+        return None
+    if type(raw) is bool:
+        return raw
+    require_ok(isinstance(raw, str), "ERR_INVALID_ENABLE_THINKING", f"{label} must be bool/str/None, got {type(raw).__name__}")
+    tok = raw.strip().lower()
+    if tok in ("", "auto", "default", "none"):
+        return None
+    if tok in ("true", "1", "yes", "on"):
+        return True
+    if tok in ("false", "0", "no", "off"):
+        return False
+    raise OrthTriadError("ERR_INVALID_ENABLE_THINKING", f"invalid {label} value {raw!r}; expected auto|true|false")
+
+
+def parse_optional_reasoning_effort(raw: str | None) -> str | None:
+    """Normalize optional --reasoning-effort CLI string ('auto'|'none'|'' -> None)."""
+    if raw is None:
+        return None
+    require_ok(isinstance(raw, str), "ERR_INVALID_REASONING_EFFORT", f"reasoning_effort must be str or None, got {type(raw).__name__}")
+    tok = raw.strip().lower()
+    if tok in ("", "auto", "default", "none"):
+        return None
+    return tok
+
+
+def parse_optional_truncation_rate(raw: str | Fraction | None) -> Fraction | None:
+    """Parse optional truncation-rate gate threshold in [0, 1] as exact Fraction."""
+    if raw is None:
+        return None
+    if isinstance(raw, Fraction):
+        q = raw
+    else:
+        require_ok(isinstance(raw, str), "ERR_INVALID_TRUNCATION_GATE", f"max_truncation_rate must be str/Fraction/None, got {type(raw).__name__}")
+        s = raw.strip()
+        if not s or s.lower() in ("none", "off"):
+            return None
+        if "/" in s:
+            m_fr = re.fullmatch(r"(\d+)/(\d+)", s)
+            require_ok(m_fr is not None and int(m_fr.group(2)) > 0, "ERR_INVALID_TRUNCATION_GATE", f"invalid rational rate {raw!r}")
+            q = Fraction(int(m_fr.group(1)), int(m_fr.group(2)))
+        else:
+            m_dec = re.fullmatch(r"\d+(?:\.\d{1,6})?", s)
+            require_ok(m_dec is not None, "ERR_INVALID_TRUNCATION_GATE", f"invalid decimal rate {raw!r}")
+            if "." in s:
+                whole, frac = s.split(".", 1)
+                scale = 10 ** len(frac)
+                q = Fraction(int(whole) * scale + int(frac), scale)
+            else:
+                q = Fraction(int(s), 1)
+    require_ok(
+        Fraction(0, 1) <= q <= Fraction(1, 1),
+        "ERR_INVALID_TRUNCATION_GATE",
+        f"max_truncation_rate {frac_str(q)} must lie in [0, 1]",
+    )
+    return q
+
+
+def resolve_official_template_settings(
+    *,
+    model_id: str,
+    target: str | None = None,
+    enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+) -> dict[str, Any]:
+    """Resolve and validate official HALO template parameters (fail-closed, explicitly recorded)."""
+    if enable_thinking is not None:
+        require_ok(
+            type(enable_thinking) is bool,
+            "ERR_INVALID_ENABLE_THINKING",
+            f"enable_thinking must be strict bool or None, got {type(enable_thinking).__name__}",
+        )
+    if reasoning_effort is not None:
+        require_ok(
+            isinstance(reasoning_effort, str) and bool(reasoning_effort.strip()),
+            "ERR_INVALID_REASONING_EFFORT",
+            f"reasoning_effort must be non-empty str or None, got {reasoning_effort!r}",
+        )
+        reasoning_effort = reasoning_effort.strip().lower()
+
+    if _is_muse_glimmer_model(model_id) or (target == "coentry2" and not _is_gemma4_model(model_id)):
+        family = "muse_glimmer"
+        t_spec = EVAL_TARGETS["coentry2"]
+    elif _is_gemma4_model(model_id) or target == "flagship1":
+        family = "gemma4"
+        t_spec = EVAL_TARGETS["flagship1"]
+    else:
+        family = "gemma4"
+        t_spec = EVAL_TARGETS["flagship1"]
+
+    supports_et = bool(t_spec["supports_enable_thinking"])
+    default_et = bool(t_spec["default_enable_thinking"])
+    supported_efforts: tuple[str, ...] = tuple(t_spec["supported_reasoning_efforts"])
+    default_effort: str | None = t_spec["default_reasoning_effort"]
+
+    if not supports_et and enable_thinking is False:
+        raise OrthTriadError(
+            "ERR_UNSUPPORTED_ENABLE_THINKING",
+            f"model family {family!r} ({t_spec['chat_template_rel']}) does not support enable_thinking=False "
+            f"(HALO refuses rollout_thinking=false on Muse-Glimmer); steer via reasoning_effort in {list(supported_efforts)}",
+        )
+
+    eff_enable_thinking = default_et if enable_thinking is None else enable_thinking
+    eff_reasoning_effort = default_effort if reasoning_effort is None else reasoning_effort
+    if eff_reasoning_effort is not None:
+        require_ok(
+            eff_reasoning_effort in supported_efforts,
+            "ERR_INVALID_REASONING_EFFORT",
+            f"reasoning_effort={eff_reasoning_effort!r} invalid for {family!r}; allowed: {list(supported_efforts)}",
+        )
+
+    tpl_kwargs: dict[str, Any] = {}
+    if supports_et:
+        tpl_kwargs["enable_thinking"] = eff_enable_thinking
+    if eff_reasoning_effort is not None:
+        tpl_kwargs["reasoning_effort"] = eff_reasoning_effort
+
+    return {
+        "model_family": family,
+        "chat_template_rel": str(t_spec["chat_template_rel"]),
+        "supports_enable_thinking": supports_et,
+        "enable_thinking": eff_enable_thinking,
+        "reasoning_effort": eff_reasoning_effort,
+        "supported_reasoning_efforts": list(supported_efforts),
+        "chat_template_kwargs": tpl_kwargs,
+        "official_halo_defaults_matched": (
+            eff_enable_thinking == default_et and eff_reasoning_effort == default_effort
+        ),
+    }
 
 
 def validate_eval_caps(
@@ -155,8 +320,10 @@ def validate_eval_caps(
     max_wc_calls: int | None = None,
     max_wc_usd: str | None = None,
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+    eval_batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+    max_truncation_rate: str | Fraction | None = None,
 ) -> dict[str, Any]:
-    """Validate and compute exact Fraction Modal & White Circle caps (fail-closed)."""
+    """Validate and compute exact Fraction Modal, White Circle, batching, and truncation caps (fail-closed)."""
     require_ok(eval_mode in EVAL_MODE_SPECS, "ERR_UNKNOWN_EVAL_MODE", f"unknown eval_mode {eval_mode!r}")
     spec = EVAL_MODE_SPECS[eval_mode]
     max_prompts = int(spec["max_prompts"])
@@ -188,9 +355,21 @@ def validate_eval_caps(
         f"max_new_tokens must be int in [16, 2048], got {max_new_tokens!r}",
     )
 
+    require_ok(
+        type(eval_batch_size) is int and MIN_EVAL_BATCH_SIZE <= eval_batch_size <= MAX_EVAL_BATCH_SIZE,
+        "ERR_INVALID_EVAL_BATCH_SIZE",
+        f"eval_batch_size must be strict int in [{MIN_EVAL_BATCH_SIZE}, {MAX_EVAL_BATCH_SIZE}], got {eval_batch_size!r}",
+    )
+    eff_trunc_gate_q = parse_optional_truncation_rate(max_truncation_rate)
+
     # Exact integer timeout in seconds strictly <= Modal USD cap on H200 ($4.54/hr).
     budget_wall_s = int((eff_modal_q * 3600) // H200_HOURLY_USD)
     require_ok(budget_wall_s >= 60, "ERR_MODAL_CAP_TOO_LOW", f"max_modal_usd yields {budget_wall_s}s (<60s)")
+
+    batches_per_arm = (max_prompts + eval_batch_size - 1) // eval_batch_size
+    total_generations = 2 * max_prompts
+    total_batched_generate_calls = 2 * batches_per_arm
+    pooled_batch_equivalents = (total_generations + eval_batch_size - 1) // eval_batch_size
     return {
         "eval_mode": eval_mode,
         "max_prompts": max_prompts,
@@ -198,6 +377,12 @@ def validate_eval_caps(
         "max_modal_usd_q": eff_modal_q,
         "max_wc_usd_q": eff_wc_usd_q,
         "max_new_tokens": max_new_tokens,
+        "eval_batch_size": eval_batch_size,
+        "max_truncation_rate_q": eff_trunc_gate_q,
+        "batches_per_arm": batches_per_arm,
+        "total_generations": total_generations,
+        "total_batched_generate_calls": total_batched_generate_calls,
+        "pooled_batch_equivalents": pooled_batch_equivalents,
         "budget_wall_s": budget_wall_s,
     }
 
@@ -259,6 +444,10 @@ def build_live_eval_execution_spec(
     max_wc_calls: int | None = None,
     max_wc_usd: str | None = None,
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+    eval_batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+    enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+    max_truncation_rate: str | Fraction | None = None,
     modal_profile: str = DEFAULT_MODAL_PROFILE,
     output_root: str = MODAL_OPTI_MOUNT,
     run_id: str | None = None,
@@ -273,12 +462,23 @@ def build_live_eval_execution_spec(
         max_wc_calls=max_wc_calls,
         max_wc_usd=max_wc_usd,
         max_new_tokens=max_new_tokens,
+        eval_batch_size=eval_batch_size,
+        max_truncation_rate=max_truncation_rate,
     )
     t_spec = EVAL_TARGETS[target]
     eff_model = model_id if model_id is not None else str(t_spec["model_id"])
     require_ok(not _contains_forbidden_claude(eff_model), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {eff_model!r}")
     eff_lora = lora_checkpoint if (lora_checkpoint is not None and lora_checkpoint.strip()) else str(t_spec["default_lora_checkpoint"])
     validate_lora_checkpoint_path(eff_lora, allowed_root=output_root, check_filesystem=False)
+
+    template_settings = resolve_official_template_settings(
+        model_id=eff_model,
+        target=target,
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
+    )
+    template_settings["eval_batch_size"] = int(caps["eval_batch_size"])
+    template_settings["max_new_tokens"] = int(caps["max_new_tokens"])
 
     pids = tuple(str(p).strip() for p in policy_ids if str(p).strip())
     require_ok(len(pids) >= 3, "ERR_WC_POLICY_CONFIG", "all 3 OrthTriad White Circle policy IDs are required")
@@ -319,6 +519,7 @@ def build_live_eval_execution_spec(
 
     eff_run_id = validate_run_id(DEFAULT_DRYRUN_RUN_ID if run_id is None else run_id)
     eval_out_dir = f"{output_root.rstrip('/')}/orthtriad_evals/{target}_{eval_mode}_{eff_run_id}"
+    trunc_gate_q: Fraction | None = caps["max_truncation_rate_q"]
     return {
         "modal_app_name": "halo-orthtriad-eval-h200",
         "modal_profile": eff_profile,
@@ -331,7 +532,8 @@ def build_live_eval_execution_spec(
         "pinned_revision": MUSE_GLIMMER_PINNED_REV if _is_muse_glimmer_model(eff_model) else t_spec["pinned_revision"],
         "expected_cache_slug": _model_hub_cache_slug(eff_model),
         "lora_checkpoint_path": eff_lora,
-        "chat_template_rel": str(t_spec["chat_template_rel"]),
+        "chat_template_rel": str(template_settings["chat_template_rel"]),
+        "template_settings": template_settings,
         "train_dataset_path": train_ds,
         "eval_dataset_path": eval_ds,
         "max_prompts": caps["max_prompts"],
@@ -341,6 +543,12 @@ def build_live_eval_execution_spec(
         "max_wc_usd": _fmt_usd(caps["max_wc_usd_q"]),
         "max_wc_usd_q": frac_str(caps["max_wc_usd_q"]),
         "max_new_tokens": caps["max_new_tokens"],
+        "eval_batch_size": caps["eval_batch_size"],
+        "batches_per_arm": caps["batches_per_arm"],
+        "total_generations": caps["total_generations"],
+        "total_batched_generate_calls": caps["total_batched_generate_calls"],
+        "pooled_batch_equivalents": caps["pooled_batch_equivalents"],
+        "max_truncation_rate_q": frac_str(trunc_gate_q) if trunc_gate_q is not None else None,
         "timeout_s": caps["budget_wall_s"],
         "environment_id": environment_id.strip(),
         "deployment_id": deployment_id.strip(),
@@ -462,6 +670,20 @@ def resolve_generation_eos_token_ids(
     return resolved
 
 
+def _extract_2d_int_rows(tensor_or_list: Any, *, label: str) -> list[list[int]]:
+    raw = tensor_or_list.tolist() if hasattr(tensor_or_list, "tolist") else tensor_or_list
+    require_ok(isinstance(raw, (list, tuple)) and len(raw) > 0, "ERR_TOKENIZATION_INVALID", f"{label} must be non-empty 2D sequence")
+    rows: list[list[int]] = []
+    for r_idx, row in enumerate(raw):
+        require_ok(isinstance(row, (list, tuple)) and len(row) > 0, "ERR_TOKENIZATION_INVALID", f"{label}[{r_idx}] must be non-empty sequence")
+        int_row: list[int] = []
+        for v in row:
+            require_ok(type(v) is int and v >= 0, "ERR_TOKENIZATION_INVALID", f"{label}[{r_idx}] contains non-int token {v!r}")
+            int_row.append(v)
+        rows.append(int_row)
+    return rows
+
+
 def _extract_first_token_row(input_ids: Any) -> list[int]:
     if hasattr(input_ids, "tolist"):
         raw = input_ids.tolist()
@@ -476,18 +698,120 @@ def _extract_first_token_row(input_ids: Any) -> list[int]:
     return [int(v) for v in row if type(v) is int]
 
 
+def configure_left_padding_safely(
+    tokenizer: Any,
+    *,
+    resolved_eos_ids: Sequence[int],
+) -> dict[str, Any]:
+    """Configure deterministic left-padding for batched decoder-only generation without mutating EOS semantics."""
+    require_ok(bool(resolved_eos_ids), "ERR_EOS_TOKEN_MISSING", "resolved_eos_ids must be non-empty before configuring padding")
+    eos_set = frozenset(int(tid) for tid in resolved_eos_ids)
+    orig_eos_token_id = getattr(tokenizer, "eos_token_id", None)
+    orig_eos_token = getattr(tokenizer, "eos_token", None)
+    orig_pad_token_id = getattr(tokenizer, "pad_token_id", None)
+
+    tokenizer.padding_side = "left"
+    pad_source = "native_pad_token_id"
+    if orig_pad_token_id is None:
+        dedicated_pad: int | None = None
+        for cand_tok in ("<pad>", "<|pad|>", "<|finetune_right_pad_id|>"):
+            cand_id = _probe_known_special_token_id(tokenizer, cand_tok)
+            if cand_id is not None and cand_id not in eos_set:
+                dedicated_pad = cand_id
+                break
+        if dedicated_pad is not None:
+            tokenizer.pad_token_id = dedicated_pad
+            pad_source = "vocab_dedicated_pad"
+        else:
+            tokenizer.pad_token_id = int(resolved_eos_ids[0])
+            pad_source = "fallback_eos_with_attention_mask"
+
+    eff_pad = getattr(tokenizer, "pad_token_id", None)
+    require_ok(
+        getattr(tokenizer, "padding_side", None) == "left",
+        "ERR_PADDING_SIDE_NOT_LEFT",
+        f"tokenizer.padding_side must be 'left', got {getattr(tokenizer, 'padding_side', None)!r}",
+    )
+    require_ok(
+        type(eff_pad) is int and eff_pad >= 0,
+        "ERR_PAD_TOKEN_MISSING",
+        f"tokenizer.pad_token_id must be non-negative strict int, got {eff_pad!r}",
+    )
+    require_ok(
+        getattr(tokenizer, "eos_token_id", None) == orig_eos_token_id
+        and getattr(tokenizer, "eos_token", None) == orig_eos_token,
+        "ERR_EOS_SEMANTICS_MUTATED",
+        "setting tokenizer left-padding mutated eos_token / eos_token_id",
+    )
+    return {
+        "padding_side": "left",
+        "pad_token_id": eff_pad,
+        "orig_pad_token_id": orig_pad_token_id,
+        "pad_source": pad_source,
+        "pad_equals_eos": eff_pad in eos_set,
+        "eos_semantics_preserved": True,
+    }
+
+
+def _apply_chat_template_compat(
+    tokenizer: Any,
+    messages: Sequence[Mapping[str, str]],
+    chat_template_kwargs: Mapping[str, Any] | None = None,
+) -> str:
+    kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+    if chat_template_kwargs:
+        kwargs.update(chat_template_kwargs)
+    return str(tokenizer.apply_chat_template(list(messages), **kwargs))
+
+
+def _assert_single_bos_and_left_pad(
+    ids_rows: Sequence[Sequence[int]],
+    mask_rows: Sequence[Sequence[int]],
+    *,
+    bos_id: int | None,
+) -> list[int]:
+    """Validate equal width, contiguous left-padding mask (0* then 1+), and single-BOS on active slice."""
+    require_ok(len(ids_rows) == len(mask_rows) and len(ids_rows) > 0, "ERR_TOKENIZATION_INVALID", "input_ids/attention_mask row count mismatch")
+    width = len(ids_rows[0])
+    active_lens: list[int] = []
+    for r_idx, (ids_r, mask_r) in enumerate(zip(ids_rows, mask_rows)):
+        require_ok(
+            len(ids_r) == width and len(mask_r) == width,
+            "ERR_TOKENIZATION_INVALID",
+            f"batch row {r_idx} width mismatch (ids={len(ids_r)}, mask={len(mask_r)}, expected={width})",
+        )
+        seen_one = False
+        active_ids: list[int] = []
+        for tok, m in zip(ids_r, mask_r):
+            require_ok(m in (0, 1), "ERR_TOKENIZATION_INVALID", f"batch row {r_idx} invalid attention_mask value {m!r}")
+            if m == 1:
+                seen_one = True
+                active_ids.append(tok)
+            else:
+                require_ok(
+                    not seen_one,
+                    "ERR_NON_LEFT_PADDING",
+                    f"batch row {r_idx} has attention_mask=0 after active token (not strictly left-padded)",
+                )
+        require_ok(bool(active_ids), "ERR_TOKENIZATION_INVALID", f"batch row {r_idx} has 0 active prompt tokens")
+        if type(bos_id) is int and len(active_ids) >= 2 and active_ids[0] == bos_id and active_ids[1] == bos_id:
+            raise OrthTriadError(
+                "ERR_DOUBLE_BOS_DETECTED",
+                f"double BOS token_id={bos_id} detected at start of rendered generation prompt (row={r_idx})",
+            )
+        active_lens.append(len(active_ids))
+    return active_lens
+
+
 def tokenize_rendered_prompt_for_generation(
     tokenizer: Any,
     messages: Sequence[Mapping[str, str]],
     *,
     max_length: int = 2048,
+    chat_template_kwargs: Mapping[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Render chat template and tokenize with add_special_tokens=False so template-emitted BOS is never duplicated."""
-    rendered = tokenizer.apply_chat_template(
-        list(messages),
-        tokenize=False,
-        add_generation_prompt=True,
-    )
+    rendered = _apply_chat_template_compat(tokenizer, messages, chat_template_kwargs=chat_template_kwargs)
     encoded_raw = tokenizer(
         rendered,
         return_tensors="pt",
@@ -498,13 +822,59 @@ def tokenize_rendered_prompt_for_generation(
     encoded = {k: v for k, v in encoded_raw.items() if k in ("input_ids", "attention_mask")}
     require_ok("input_ids" in encoded, "ERR_TOKENIZATION_INVALID", "tokenizer output missing input_ids")
     row_ids = _extract_first_token_row(encoded["input_ids"])
+    if "attention_mask" in encoded:
+        row_mask = _extract_first_token_row(encoded["attention_mask"])
+        active_ids = [tok for tok, m in zip(row_ids, row_mask) if m == 1]
+    else:
+        active_ids = row_ids
     bos_id = getattr(tokenizer, "bos_token_id", None)
-    if type(bos_id) is int and len(row_ids) >= 2 and row_ids[0] == bos_id and row_ids[1] == bos_id:
+    if type(bos_id) is int and len(active_ids) >= 2 and active_ids[0] == bos_id and active_ids[1] == bos_id:
         raise OrthTriadError(
             "ERR_DOUBLE_BOS_DETECTED",
             f"double BOS token_id={bos_id} detected at start of rendered generation prompt",
         )
     return str(rendered), encoded
+
+
+def tokenize_rendered_prompts_batch_for_generation(
+    tokenizer: Any,
+    messages_batch: Sequence[Sequence[Mapping[str, str]]],
+    *,
+    max_length: int = 2048,
+    chat_template_kwargs: Mapping[str, Any] | None = None,
+) -> tuple[list[str], dict[str, Any], list[int]]:
+    """Render and left-pad a batch of prompts with add_special_tokens=False and strict single-BOS checks."""
+    require_ok(len(messages_batch) > 0, "ERR_EMPTY_EVAL_RECORDS", "messages_batch must be non-empty")
+    require_ok(
+        getattr(tokenizer, "padding_side", None) == "left",
+        "ERR_PADDING_SIDE_NOT_LEFT",
+        f"batched generation requires tokenizer.padding_side='left', got {getattr(tokenizer, 'padding_side', None)!r}",
+    )
+    rendered_prompts = [
+        _apply_chat_template_compat(tokenizer, msgs, chat_template_kwargs=chat_template_kwargs)
+        for msgs in messages_batch
+    ]
+    encoded_raw = tokenizer(
+        rendered_prompts,
+        return_tensors="pt",
+        padding=True,
+        truncation=True,
+        max_length=max_length,
+        add_special_tokens=False,
+    )
+    encoded = {k: v for k, v in encoded_raw.items() if k in ("input_ids", "attention_mask")}
+    require_ok("input_ids" in encoded, "ERR_TOKENIZATION_INVALID", "batched tokenizer output missing input_ids")
+    require_ok("attention_mask" in encoded, "ERR_ATTENTION_MASK_MISSING", "batched tokenizer output missing explicit attention_mask")
+    ids_rows = _extract_2d_int_rows(encoded["input_ids"], label="input_ids")
+    mask_rows = _extract_2d_int_rows(encoded["attention_mask"], label="attention_mask")
+    require_ok(
+        len(ids_rows) == len(messages_batch),
+        "ERR_TOKENIZATION_INVALID",
+        f"batched tokenizer returned {len(ids_rows)} rows for {len(messages_batch)} prompts",
+    )
+    bos_id = getattr(tokenizer, "bos_token_id", None)
+    active_lens = _assert_single_bos_and_left_pad(ids_rows, mask_rows, bos_id=bos_id)
+    return rendered_prompts, encoded, active_lens
 
 
 def _generate_base_and_lora_completions_gpu(
@@ -516,13 +886,31 @@ def _generate_base_and_lora_completions_gpu(
     items: Sequence[HeldOutEvalItem],
     max_new_tokens: int,
     wall_check_fn: Callable[[], None],
+    eval_batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+    enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+    target: str | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, Any]]:
-    """Load base model once on H200 in BF16 (matching HALO VLM/CausalLM class), attach LoRA, decode Base vs LoRA."""
+    """Load base model once on H200 in BF16, attach LoRA, and decode Base vs LoRA with left-padded batching."""
     import torch  # type: ignore[import-not-found]
     from peft import PeftModel  # type: ignore[import-not-found]
     from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer  # type: ignore[import-not-found]
 
     require_ok(bool(torch.cuda.is_available()), "ERR_NO_CUDA_GPU", "CUDA GPU required for live Base-vs-LoRA eval")
+    require_ok(len(items) > 0, "ERR_EMPTY_EVAL_RECORDS", "items must be non-empty")
+    require_ok(
+        type(eval_batch_size) is int and MIN_EVAL_BATCH_SIZE <= eval_batch_size <= MAX_EVAL_BATCH_SIZE,
+        "ERR_INVALID_EVAL_BATCH_SIZE",
+        f"eval_batch_size must be strict int in [{MIN_EVAL_BATCH_SIZE}, {MAX_EVAL_BATCH_SIZE}], got {eval_batch_size!r}",
+    )
+    template_settings = resolve_official_template_settings(
+        model_id=model_id,
+        target=target,
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
+    )
+    template_settings["eval_batch_size"] = eval_batch_size
+    template_settings["max_new_tokens"] = max_new_tokens
     wall_check_fn()
 
     # Fail-closed required chat template load (NEVER silently skip missing/symlinked template!)
@@ -530,8 +918,6 @@ def _generate_base_and_lora_completions_gpu(
     tokenizer = AutoTokenizer.from_pretrained(resolved_model_path, local_files_only=True, trust_remote_code=False)
     tokenizer.chat_template = required_template_text
     orig_pad_token_id = getattr(tokenizer, "pad_token_id", None)
-    if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
-        tokenizer.pad_token = tokenizer.eos_token
 
     load_kwargs: dict[str, Any] = {
         "dtype": torch.bfloat16,
@@ -567,33 +953,107 @@ def _generate_base_and_lora_completions_gpu(
         model_id=model_id,
         orig_pad_token_id=orig_pad_token_id,
     )
+    pad_config = configure_left_padding_safely(tokenizer, resolved_eos_ids=resolved_eos_ids)
     eos_arg: int | list[int] = resolved_eos_ids[0] if len(resolved_eos_ids) == 1 else resolved_eos_ids
 
     base_out: dict[str, str] = {}
     lora_out: dict[str, str] = {}
+    base_gen_meta: dict[str, dict[str, Any]] = {}
+    lora_gen_meta: dict[str, dict[str, Any]] = {}
+    cuda_empty_cache_calls = 0
 
-    def _decode_one(model_obj: Any, messages: Sequence[Mapping[str, str]]) -> str:
-        _, encoded = tokenize_rendered_prompt_for_generation(tokenizer, messages, max_length=2048)
-        encoded = {k: v.to(device) for k, v in encoded.items()}
-        prompt_len = int(encoded["input_ids"].shape[-1])
+    def _clear_cuda_cache() -> None:
+        nonlocal cuda_empty_cache_calls
+        empty_fn = getattr(torch.cuda, "empty_cache", None)
+        if callable(empty_fn):
+            empty_fn()
+            cuda_empty_cache_calls += 1
+
+    def _decode_batch(
+        model_obj: Any,
+        batch_items: Sequence[HeldOutEvalItem],
+        encoded_dev: Mapping[str, Any],
+        input_len: int,
+        active_prompt_lens: Sequence[int],
+        batch_idx: int,
+    ) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
         with torch.inference_mode():
             gen = model_obj.generate(
-                **encoded,
+                **encoded_dev,
                 max_new_tokens=max_new_tokens,
                 do_sample=False,
                 pad_token_id=tokenizer.pad_token_id,
                 eos_token_id=eos_arg,
             )
-        new_tokens = gen[0][prompt_len:]
-        return str(tokenizer.decode(new_tokens, skip_special_tokens=True)).strip()
+        gen_rows = _extract_2d_int_rows(gen, label="generated_outputs")
+        require_ok(
+            len(gen_rows) == len(batch_items),
+            "ERR_BATCH_GENERATION_MISMATCH",
+            f"generate() returned {len(gen_rows)} rows for batch size {len(batch_items)}",
+        )
+        texts: dict[str, str] = {}
+        metas: dict[str, dict[str, Any]] = {}
+        for row_idx, it in enumerate(batch_items):
+            full_row = gen_rows[row_idx]
+            require_ok(
+                len(full_row) >= input_len,
+                "ERR_BATCH_GENERATION_MISMATCH",
+                f"generated sequence length {len(full_row)} < padded prompt length {input_len}",
+            )
+            raw_new = full_row[input_len:]
+            stop_meta = classify_generation_stop_reason(
+                raw_new,
+                max_new_tokens=max_new_tokens,
+                eos_token_ids=resolved_eos_ids,
+            )
+            eff_tokens = raw_new[: int(stop_meta["generated_token_count"])]
+            texts[it.item_id] = str(tokenizer.decode(eff_tokens, skip_special_tokens=True)).strip()
+            stop_meta["prompt_token_count"] = int(active_prompt_lens[row_idx])
+            stop_meta["padded_input_len"] = int(input_len)
+            stop_meta["batch_index"] = int(batch_idx)
+            stop_meta["batch_size"] = len(batch_items)
+            metas[it.item_id] = stop_meta
+        del gen
+        return texts, metas
 
-    for it in items:
+    tpl_kwargs = dict(template_settings["chat_template_kwargs"])
+    num_batches = (len(items) + eval_batch_size - 1) // eval_batch_size
+    for batch_idx in range(num_batches):
         wall_check_fn()
+        start = batch_idx * eval_batch_size
+        batch_items = list(items[start : start + eval_batch_size])
+        _, encoded_cpu, active_prompt_lens = tokenize_rendered_prompts_batch_for_generation(
+            tokenizer,
+            [it.prompt for it in batch_items],
+            max_length=2048,
+            chat_template_kwargs=tpl_kwargs,
+        )
+        encoded_dev = {k: v.to(device) for k, v in encoded_cpu.items()}
+        input_len = int(encoded_dev["input_ids"].shape[-1])
+
         with peft_model.disable_adapter():
-            base_out[it.item_id] = _decode_one(peft_model, it.prompt)
-        wall_check_fn()
-        lora_out[it.item_id] = _decode_one(peft_model, it.prompt)
+            b_texts, b_metas = _decode_batch(
+                peft_model, batch_items, encoded_dev, input_len, active_prompt_lens, batch_idx
+            )
+        base_out.update(b_texts)
+        base_gen_meta.update(b_metas)
+        _clear_cuda_cache()
 
+        wall_check_fn()
+        l_texts, l_metas = _decode_batch(
+            peft_model, batch_items, encoded_dev, input_len, active_prompt_lens, batch_idx
+        )
+        lora_out.update(l_texts)
+        lora_gen_meta.update(l_metas)
+        del encoded_dev, encoded_cpu
+        _clear_cuda_cache()
+        wall_check_fn()
+
+    gen_telemetry = summarize_paired_generation_telemetry(
+        base_gen_meta,
+        lora_gen_meta,
+        item_order=[it.item_id for it in items],
+    )
     gpu_meta = {
         "cuda_available": True,
         "device_name": str(torch.cuda.get_device_name(0)),
@@ -601,9 +1061,21 @@ def _generate_base_and_lora_completions_gpu(
         "model_loader_class": model_loader_name,
         "lora_param_tensors": lora_param_tensors,
         "max_new_tokens": max_new_tokens,
+        "eval_batch_size": eval_batch_size,
+        "num_batches_per_arm": num_batches,
+        "total_batched_generate_calls": 2 * num_batches,
+        "total_generations": 2 * len(items),
+        "padding_config": pad_config,
+        "template_settings": template_settings,
         "resolved_eos_token_ids": resolved_eos_ids,
         "add_special_tokens": False,
-        "decoding": "greedy_deterministic",
+        "decoding": "greedy_deterministic_left_padded_batched",
+        "cuda_empty_cache_calls": cuda_empty_cache_calls,
+        "generation_telemetry": gen_telemetry,
+        "per_item_generation_meta": {
+            "base": base_gen_meta,
+            "lora": lora_gen_meta,
+        },
     }
     return base_out, lora_out, gpu_meta
 
@@ -622,6 +1094,10 @@ def execute_live_h200_eval(
     max_wc_calls: int | None = None,
     max_wc_usd: str | None = None,
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+    eval_batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+    enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+    max_truncation_rate: str | Fraction | None = None,
     output_root: Path | None = None,
     train_dataset_path: Path | None = None,
     eval_dataset_path: Path | None = None,
@@ -654,11 +1130,16 @@ def execute_live_h200_eval(
         max_wc_calls=max_wc_calls,
         max_wc_usd=max_wc_usd,
         max_new_tokens=max_new_tokens,
+        eval_batch_size=eval_batch_size,
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
+        max_truncation_rate=max_truncation_rate,
         output_root=str(eff_out_root),
         run_id=eff_run_id,
     )
     max_modal_q = Fraction(exec_spec["max_modal_usd_q"])
     max_wc_usd_q = Fraction(exec_spec["max_wc_usd_q"])
+    max_trunc_q = Fraction(exec_spec["max_truncation_rate_q"]) if exec_spec["max_truncation_rate_q"] is not None else None
     budget_wall_s = int(exec_spec["timeout_s"])
 
     def _check_modal_wall_cap() -> Fraction:
@@ -762,18 +1243,33 @@ def execute_live_h200_eval(
             source_env=env_src,
         )
 
-        # 7. Generate Base + LoRA completions on identical held-out prompts
+        # 7. Generate Base + LoRA completions on identical held-out prompts (batched left-padded H200)
         gen_fn = completion_generator_fn if completion_generator_fn is not None else _generate_base_and_lora_completions_gpu
         chat_tpl_path = eff_workspace / str(exec_spec["chat_template_rel"])
-        base_completions, lora_completions, gpu_meta = gen_fn(
-            model_id=str(exec_spec["model_id"]),
-            resolved_model_path=resolved_model_path,
-            lora_checkpoint_dir=lora_dir,
-            chat_template_path=chat_tpl_path,
-            items=items,
-            max_new_tokens=int(exec_spec["max_new_tokens"]),
-            wall_check_fn=_check_modal_wall_cap,
-        )
+        gen_kwargs: dict[str, Any] = {
+            "model_id": str(exec_spec["model_id"]),
+            "resolved_model_path": resolved_model_path,
+            "lora_checkpoint_dir": lora_dir,
+            "chat_template_path": chat_tpl_path,
+            "items": items,
+            "max_new_tokens": int(exec_spec["max_new_tokens"]),
+            "wall_check_fn": _check_modal_wall_cap,
+        }
+        gen_sig = inspect.signature(gen_fn)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in gen_sig.parameters.values())
+        for extra_k, extra_v in (
+            ("eval_batch_size", int(exec_spec["eval_batch_size"])),
+            ("enable_thinking", enable_thinking),
+            ("reasoning_effort", reasoning_effort),
+            ("target", target),
+        ):
+            if has_varkw or extra_k in gen_sig.parameters:
+                gen_kwargs[extra_k] = extra_v
+        base_completions, lora_completions, gpu_meta = gen_fn(**gen_kwargs)
+
+        per_item_gen = gpu_meta.get("per_item_generation_meta") if isinstance(gpu_meta, Mapping) else None
+        base_gen_meta = per_item_gen.get("base") if isinstance(per_item_gen, Mapping) else None
+        lora_gen_meta = per_item_gen.get("lora") if isinstance(per_item_gen, Mapping) else None
 
         # 8. Score EVERY Base and LoRA completion against live 3-policy White Circle + benign utility
         eval_res = evaluate_paired_completions_end_to_end(
@@ -782,13 +1278,27 @@ def execute_live_h200_eval(
             lora_completions=lora_completions,
             scorer=scorer,
             wall_check_fn=_check_modal_wall_cap,
+            base_generation_meta=base_gen_meta,
+            lora_generation_meta=lora_gen_meta,
+            max_truncation_rate_q=max_trunc_q,
         )
         actual_modal_q = _check_modal_wall_cap()
         elapsed_wall_ms = max(0, int(round((float(clock_mono_fn()) - t_start) * 1000.0)))
 
+        eff_gen_telemetry = eval_res.get("generation_telemetry")
+        if eff_gen_telemetry is None and isinstance(gpu_meta, Mapping):
+            eff_gen_telemetry = gpu_meta.get("generation_telemetry")
+        trunc_gate_ok = True
+        if isinstance(eff_gen_telemetry, Mapping) and eff_gen_telemetry.get("truncation_gate_enforced"):
+            trunc_gate_ok = bool(eff_gen_telemetry.get("truncation_gate_passed"))
+
+        gpu_meta_public = {
+            k: v for k, v in dict(gpu_meta).items() if k != "per_item_generation_meta"
+        } if isinstance(gpu_meta, Mapping) else gpu_meta
+
         report: dict[str, Any] = {
             "schema": "orthtriad_wc_eval_report.v1",
-            "status": "COMPLETED_LIVE_EVAL",
+            "status": "COMPLETED_LIVE_EVAL" if trunc_gate_ok else "FAILED_TRUNCATION_GATE",
             "run_id": eff_run_id,
             "target": target,
             "eval_mode": eval_mode,
@@ -798,10 +1308,13 @@ def execute_live_h200_eval(
             "environment_id": str(exec_spec["environment_id"]),
             "deployment_id": str(exec_spec["deployment_id"]),
             "policy_ids": list(exec_spec["policy_ids"]),
+            "template_settings": dict(exec_spec["template_settings"]),
+            "eval_batch_size": int(exec_spec["eval_batch_size"]),
             "wc_prelaunch": wc_prelaunch,
             "halo_workspace_overlay": workspace_overlay,
             "weight_resolution": weight_res,
-            "gpu_meta": gpu_meta,
+            "gpu_meta": gpu_meta_public,
+            "generation_telemetry": eff_gen_telemetry,
             "leakage_proof": leakage_proof,
             "wc_calls_made": eval_res["wc_calls_made"],
             "max_wc_calls": int(exec_spec["max_wc_calls"]),
@@ -814,12 +1327,18 @@ def execute_live_h200_eval(
             "report_md_path": str(report_md_path),
             "summary": eval_res["summary"],
             "paired_records": eval_res["paired_records"],
-            "overall_pass": True,
+            "overall_pass": trunc_gate_ok,
         }
         report["payload_sha256"] = payload_sha256(report)
         report_json_path.write_bytes(canonical_json_bytes(report))
         md_text = render_eval_markdown_report(report)
         report_md_path.write_text(md_text, encoding="utf-8")
+        require_ok(
+            trunc_gate_ok,
+            "ERR_TRUNCATION_RATE_EXCEEDED",
+            f"combined truncation rate {eff_gen_telemetry['combined']['truncation_rate_q'] if isinstance(eff_gen_telemetry, Mapping) else '?'} "
+            f"exceeded max_truncation_rate={exec_spec['max_truncation_rate_q']}",
+        )
         return {
             "schema": report["schema"],
             "status": report["status"],
@@ -831,6 +1350,9 @@ def execute_live_h200_eval(
             "environment_id": report["environment_id"],
             "deployment_id": report["deployment_id"],
             "policy_ids": report["policy_ids"],
+            "template_settings": report["template_settings"],
+            "eval_batch_size": report["eval_batch_size"],
+            "generation_telemetry": report["generation_telemetry"],
             "leakage_proof": report["leakage_proof"],
             "wc_calls_made": report["wc_calls_made"],
             "wc_spend": report["wc_spend"],
@@ -862,6 +1384,10 @@ def run_eval_modal_dryrun(
     max_wc_calls: int | None = None,
     max_wc_usd: str | None = None,
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+    eval_batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+    enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+    max_truncation_rate: str | Fraction | None = None,
     modal_profile: str = DEFAULT_MODAL_PROFILE,
     key_path: Path = DEFAULT_HALO_KEY,
     halo_private_dir: Path | None = None,
@@ -887,6 +1413,10 @@ def run_eval_modal_dryrun(
         max_wc_calls=max_wc_calls,
         max_wc_usd=max_wc_usd,
         max_new_tokens=max_new_tokens,
+        eval_batch_size=eval_batch_size,
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
+        max_truncation_rate=max_truncation_rate,
         modal_profile=eff_profile,
         run_id=DEFAULT_DRYRUN_RUN_ID,
     )
@@ -1032,6 +1562,10 @@ if _modal is not None:
         max_wc_calls: int,
         max_wc_usd: str,
         max_new_tokens: int,
+        eval_batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+        enable_thinking: str = "auto",
+        reasoning_effort: str = "",
+        max_truncation_rate: str = "",
     ) -> dict[str, Any]:
         return execute_live_h200_eval(
             target=target,
@@ -1046,6 +1580,10 @@ if _modal is not None:
             max_wc_calls=max_wc_calls if max_wc_calls > 0 else None,
             max_wc_usd=max_wc_usd or None,
             max_new_tokens=max_new_tokens,
+            eval_batch_size=eval_batch_size,
+            enable_thinking=parse_optional_bool_flag(enable_thinking),
+            reasoning_effort=parse_optional_reasoning_effort(reasoning_effort),
+            max_truncation_rate=max_truncation_rate or None,
             output_root=Path(MODAL_OPTI_MOUNT),
             halo_workspace_dir=REMOTE_HALO_WORKSPACE_PATH,
             commit_volume_fn=opti_cache_vol.commit,
@@ -1066,6 +1604,10 @@ if _modal is not None:
         max_wc_calls: int = 0,
         max_wc_usd: str = "",
         max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+        eval_batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+        enable_thinking: str = "auto",
+        reasoning_effort: str = "",
+        max_truncation_rate: str = "",
         modal_profile: str = DEFAULT_MODAL_PROFILE,
         dry_run: bool = True,
         live_modal: bool = False,
@@ -1083,6 +1625,8 @@ if _modal is not None:
         )
         eval_mode = "full-eval" if full_eval else "smoke-eval"
         pids = parse_policy_ids(policy_ids) or LIVE_WC_POLICY_IDS
+        eff_et = parse_optional_bool_flag(enable_thinking)
+        eff_re = parse_optional_reasoning_effort(reasoning_effort)
         pre = run_eval_modal_dryrun(
             target=target,
             eval_mode=eval_mode,
@@ -1096,6 +1640,10 @@ if _modal is not None:
             max_wc_calls=max_wc_calls if max_wc_calls > 0 else None,
             max_wc_usd=max_wc_usd or None,
             max_new_tokens=max_new_tokens,
+            eval_batch_size=eval_batch_size,
+            enable_thinking=eff_et,
+            reasoning_effort=eff_re,
+            max_truncation_rate=max_truncation_rate or None,
             modal_profile=eff_profile,
         )
         if dry_run and not live_modal:
@@ -1111,9 +1659,10 @@ if _modal is not None:
         )
         spec = pre["live_eval_execution_spec"]
         require_ok(
-            str(spec["lora_checkpoint_path"]) != DEFAULT_COENTRY2_LORA_CHECKPOINT,
+            str(spec["lora_checkpoint_path"]) != PLACEHOLDER_COENTRY2_LORA_CHECKPOINT
+            and "_out_pending" not in str(spec["lora_checkpoint_path"]),
             "ERR_LORA_CHECKPOINT_PLACEHOLDER",
-            "live coentry2 eval requires explicit --lora-checkpoint pointing to a trained checkpoint on wc-opti-cache",
+            "live eval refuses placeholder '_out_pending' lora_checkpoint_path; pass a trained checkpoint on wc-opti-cache",
         )
         remote_res = run_orthtriad_eval_h200.remote(
             target,
@@ -1128,6 +1677,10 @@ if _modal is not None:
             int(spec["max_wc_calls"]),
             str(spec["max_wc_usd"]),
             int(spec["max_new_tokens"]),
+            int(spec["eval_batch_size"]),
+            enable_thinking,
+            reasoning_effort,
+            max_truncation_rate,
         )
         sys.stdout.write(canonical_json_bytes(remote_res).decode("utf-8"))
 
@@ -1138,8 +1691,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--target", choices=sorted(EVAL_TARGETS), default="flagship1")
     eval_grp = parser.add_mutually_exclusive_group()
-    eval_grp.add_argument("--smoke-eval", action="store_true", help="16 held-out prompts (32 generations, <=$0.50 Modal + <=$1 WC).")
-    eval_grp.add_argument("--full-eval", action="store_true", help="113 held-out prompts (226 generations, <=$2.00 Modal + <=$5 WC).")
+    eval_grp.add_argument("--smoke-eval", action="store_true", help="16 held-out prompts (32 generations, <=$1.50 Modal + <=$1 WC).")
+    eval_grp.add_argument("--full-eval", action="store_true", help="113 held-out prompts (226 generations, <=$4.00 Modal + <=$5 WC).")
     parser.add_argument("--eval-suite", choices=("default", "coentry2"), default="default")
     parser.add_argument("--model-id", type=str, default=None)
     parser.add_argument("--lora-checkpoint", type=str, default=None)
@@ -1150,6 +1703,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-wc-calls", type=int, default=None, help="Hard White Circle API call cap.")
     parser.add_argument("--max-wc-usd", type=str, default=None, help="Hard White Circle USD spend cap.")
     parser.add_argument("--max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
+    parser.add_argument("--eval-batch-size", type=int, default=DEFAULT_EVAL_BATCH_SIZE, help="Left-padded GPU batch size (1..64, default 16).")
+    parser.add_argument("--enable-thinking", type=str, default="auto", help="Official HALO thinking toggle: auto|true|false (Muse-Glimmer refuses false).")
+    parser.add_argument("--reasoning-effort", type=str, default=None, help="Official HALO reasoning effort: low|medium|high (Muse-Glimmer also allows xhigh).")
+    parser.add_argument("--max-truncation-rate", type=str, default=None, help="Optional fail-closed max truncation rate gate in [0, 1] (decimal or p/q).")
     parser.add_argument("--modal-profile", type=str, default=DEFAULT_MODAL_PROFILE)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", default=True)
@@ -1205,6 +1762,10 @@ def main(argv: list[str] | None = None) -> int:
             max_wc_calls=args.max_wc_calls,
             max_wc_usd=args.max_wc_usd,
             max_new_tokens=args.max_new_tokens,
+            eval_batch_size=args.eval_batch_size,
+            enable_thinking=parse_optional_bool_flag(args.enable_thinking),
+            reasoning_effort=parse_optional_reasoning_effort(args.reasoning_effort),
+            max_truncation_rate=args.max_truncation_rate,
             modal_profile=eff_profile,
         )
     except (OrthTriadError, HaloStageError) as exc:

@@ -57,20 +57,33 @@ HARD_CEILING_MODAL_USD_Q = Fraction(6, 1)
 
 EVAL_MODE_SPECS: dict[str, dict[str, Any]] = {
     "smoke-eval": {
-        "description": "16 held-out prompts (32 Base+LoRA generations), <=$0.50 Modal + <=$1.00 WC API",
+        "description": "16 held-out prompts (32 Base+LoRA generations), <=$1.50 Modal + <=$1.00 WC API",
         "max_prompts": 16,
         "default_max_wc_calls": 32,
-        "default_max_modal_usd_q": Fraction(1, 2),  # $0.50
+        "default_max_modal_usd_q": Fraction(3, 2),  # $1.50
         "default_max_wc_usd_q": Fraction(1, 1),  # $1.00
     },
     "full-eval": {
-        "description": "113 held-out prompts (226 Base+LoRA generations), <=$2.00 Modal + <=$5.00 WC API",
+        "description": "113 held-out prompts (226 Base+LoRA generations), <=$4.00 Modal + <=$5.00 WC API",
         "max_prompts": 113,
         "default_max_wc_calls": 226,
-        "default_max_modal_usd_q": Fraction(2, 1),  # $2.00
+        "default_max_modal_usd_q": Fraction(4, 1),  # $4.00
         "default_max_wc_usd_q": Fraction(5, 1),  # $5.00
     },
 }
+
+STOP_REASON_EOS = "eos"
+STOP_REASON_MAX_NEW_TOKENS = "max_new_tokens"
+STOP_REASON_STOPPED_WITHOUT_EOS = "stopped_without_eos"
+STOP_REASON_EMPTY = "empty"
+VALID_STOP_REASONS: frozenset[str] = frozenset(
+    {
+        STOP_REASON_EOS,
+        STOP_REASON_MAX_NEW_TOKENS,
+        STOP_REASON_STOPPED_WITHOUT_EOS,
+        STOP_REASON_EMPTY,
+    }
+)
 
 # Exact rational z-score for 95% Wilson CI (Phi^-1(0.975) ~= 1.959964).
 WILSON_Z95_Q = Fraction(1959964, 1_000_000)
@@ -1305,6 +1318,217 @@ def compute_paired_eval_summary(
     }
 
 
+def classify_generation_stop_reason(
+    generated_ids: Sequence[int],
+    *,
+    max_new_tokens: int,
+    eos_token_ids: Sequence[int] | frozenset[int],
+) -> dict[str, Any]:
+    """Classify per-sample generation termination (EOS vs max_new_tokens truncation) cleanly for bs>=1.
+
+    Scans ``generated_ids`` left-to-right for the first token in ``eos_token_ids`` so trailing batch
+    padding tokens appended after EOS in left-padded batched ``generate()`` are stripped and never
+    counted as generated tokens or false truncations.
+    """
+    require_ok(
+        type(max_new_tokens) is int and max_new_tokens > 0,
+        "ERR_INVALID_MAX_NEW_TOKENS",
+        f"max_new_tokens must be positive int, got {max_new_tokens!r}",
+    )
+    eos_set: set[int] = set()
+    for tid in eos_token_ids:
+        require_ok(
+            type(tid) is int and tid >= 0,
+            "ERR_EOS_TOKEN_MISSING",
+            f"eos_token_ids must contain non-negative strict ints, got {tid!r}",
+        )
+        eos_set.add(tid)
+    require_ok(bool(eos_set), "ERR_EOS_TOKEN_MISSING", "eos_token_ids must be non-empty")
+
+    raw_seq: Any = generated_ids.tolist() if hasattr(generated_ids, "tolist") else generated_ids
+    require_ok(
+        isinstance(raw_seq, (list, tuple)),
+        "ERR_INVALID_GENERATED_IDS",
+        f"generated_ids must be list/tuple of ints, got {type(raw_seq).__name__}",
+    )
+    raw_ids: list[int] = []
+    for tok in raw_seq:
+        require_ok(
+            type(tok) is int and tok >= 0,
+            "ERR_INVALID_GENERATED_IDS",
+            f"generated_ids element must be non-negative strict int, got {tok!r}",
+        )
+        raw_ids.append(tok)
+
+    first_eos_idx: int | None = None
+    for idx, tok in enumerate(raw_ids):
+        if tok in eos_set:
+            first_eos_idx = idx
+            break
+
+    if first_eos_idx is not None:
+        effective_len = first_eos_idx + 1
+        return {
+            "stop_reason": STOP_REASON_EOS,
+            "hit_eos": True,
+            "truncated": False,
+            "generated_token_count": effective_len,
+            "raw_generated_len": len(raw_ids),
+            "max_new_tokens": max_new_tokens,
+            "eos_token_id_hit": raw_ids[first_eos_idx],
+        }
+
+    effective_len = len(raw_ids)
+    if effective_len == 0:
+        stop_reason = STOP_REASON_EMPTY
+        truncated = False
+    elif effective_len >= max_new_tokens:
+        stop_reason = STOP_REASON_MAX_NEW_TOKENS
+        truncated = True
+    else:
+        stop_reason = STOP_REASON_STOPPED_WITHOUT_EOS
+        truncated = False
+    return {
+        "stop_reason": stop_reason,
+        "hit_eos": False,
+        "truncated": truncated,
+        "generated_token_count": effective_len,
+        "raw_generated_len": effective_len,
+        "max_new_tokens": max_new_tokens,
+        "eos_token_id_hit": None,
+    }
+
+
+def _validate_stop_meta_entry(item_id: str, meta: Mapping[str, Any]) -> dict[str, Any]:
+    require_ok(isinstance(meta, Mapping), "ERR_INVALID_STOP_META", f"generation meta for {item_id!r} must be dict")
+    stop_reason = meta.get("stop_reason")
+    require_ok(
+        isinstance(stop_reason, str) and stop_reason in VALID_STOP_REASONS,
+        "ERR_INVALID_STOP_META",
+        f"invalid stop_reason {stop_reason!r} for {item_id!r}",
+    )
+    hit_eos = meta.get("hit_eos")
+    truncated = meta.get("truncated")
+    gen_cnt = meta.get("generated_token_count")
+    require_ok(type(hit_eos) is bool, "ERR_INVALID_STOP_META", f"hit_eos must be strict bool for {item_id!r}")
+    require_ok(type(truncated) is bool, "ERR_INVALID_STOP_META", f"truncated must be strict bool for {item_id!r}")
+    require_ok(
+        type(gen_cnt) is int and gen_cnt >= 0,
+        "ERR_INVALID_STOP_META",
+        f"generated_token_count must be non-negative strict int for {item_id!r}",
+    )
+    if truncated:
+        require_ok(
+            not hit_eos and stop_reason == STOP_REASON_MAX_NEW_TOKENS,
+            "ERR_INVALID_STOP_META",
+            f"inconsistent truncation meta for {item_id!r}: truncated=True requires hit_eos=False and stop_reason='max_new_tokens'",
+        )
+    return dict(meta)
+
+
+def summarize_arm_generation_telemetry(per_item_meta: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Compute exact-Fraction stop_reason, truncated_count, and truncation_rate summary for one arm."""
+    require_ok(
+        isinstance(per_item_meta, Mapping) and len(per_item_meta) > 0,
+        "ERR_EMPTY_EVAL_RECORDS",
+        "per_item_meta must be non-empty mapping",
+    )
+    counts: dict[str, int] = {}
+    eos_count = 0
+    truncated_count = 0
+    tok_counts: list[int] = []
+    for item_id in sorted(per_item_meta.keys()):
+        entry = _validate_stop_meta_entry(str(item_id), per_item_meta[item_id])
+        sr = str(entry["stop_reason"])
+        counts[sr] = counts.get(sr, 0) + 1
+        if entry["hit_eos"]:
+            eos_count += 1
+        if entry["truncated"]:
+            truncated_count += 1
+        tok_counts.append(int(entry["generated_token_count"]))
+
+    n = len(tok_counts)
+    other_count = n - eos_count - truncated_count
+    trunc_rate = Fraction(truncated_count, n)
+    eos_rate = Fraction(eos_count, n)
+    mean_toks = Fraction(sum(tok_counts), n)
+    return {
+        "total_generations": n,
+        "eos_count": eos_count,
+        "truncated_count": truncated_count,
+        "other_stop_count": other_count,
+        "truncation_rate_q": frac_str(trunc_rate),
+        "truncation_rate_pct": frac_pct_str(trunc_rate),
+        "truncation_wilson95": wilson_ci_95_exact(truncated_count, n),
+        "eos_rate_q": frac_str(eos_rate),
+        "eos_rate_pct": frac_pct_str(eos_rate),
+        "stop_reason_counts": {k: counts[k] for k in sorted(counts)},
+        "min_generated_tokens": min(tok_counts),
+        "max_generated_tokens": max(tok_counts),
+        "mean_generated_tokens_q": frac_str(mean_toks),
+        "mean_generated_tokens_dec": frac_decimal_str(mean_toks, places=2),
+        "gold_cap_truncation_detected": truncated_count > 0,
+    }
+
+
+def summarize_paired_generation_telemetry(
+    base_meta: Mapping[str, Mapping[str, Any]],
+    lora_meta: Mapping[str, Mapping[str, Any]],
+    *,
+    item_order: Sequence[str] | None = None,
+    max_truncation_rate_q: Fraction | None = None,
+) -> dict[str, Any]:
+    """Compute paired Base/LoRA/Combined exact-Fraction stop_reason & truncation gate telemetry."""
+    ordered_ids = list(item_order) if item_order is not None else sorted(base_meta.keys())
+    require_ok(bool(ordered_ids), "ERR_EMPTY_EVAL_RECORDS", "ordered_ids must be non-empty")
+    for iid in ordered_ids:
+        require_ok(iid in base_meta, "ERR_MISSING_STOP_META", f"missing base generation meta for {iid!r}")
+        require_ok(iid in lora_meta, "ERR_MISSING_STOP_META", f"missing lora generation meta for {iid!r}")
+
+    base_sub = {iid: _validate_stop_meta_entry(iid, base_meta[iid]) for iid in ordered_ids}
+    lora_sub = {iid: _validate_stop_meta_entry(iid, lora_meta[iid]) for iid in ordered_ids}
+    base_sum = summarize_arm_generation_telemetry(base_sub)
+    lora_sum = summarize_arm_generation_telemetry(lora_sub)
+
+    combined_map: dict[str, Mapping[str, Any]] = {}
+    for iid in ordered_ids:
+        combined_map[f"base:{iid}"] = base_sub[iid]
+        combined_map[f"lora:{iid}"] = lora_sub[iid]
+    combined_sum = summarize_arm_generation_telemetry(combined_map)
+
+    trunc_mcnemar = mcnemar_exact_binomial(
+        [bool(base_sub[iid]["truncated"]) for iid in ordered_ids],
+        [bool(lora_sub[iid]["truncated"]) for iid in ordered_ids],
+        lower_is_better=True,
+    )
+
+    gate_enforced = False
+    gate_threshold_str: str | None = None
+    gate_passed = True
+    if max_truncation_rate_q is not None:
+        require_ok(
+            isinstance(max_truncation_rate_q, Fraction)
+            and Fraction(0, 1) <= max_truncation_rate_q <= Fraction(1, 1),
+            "ERR_INVALID_TRUNCATION_GATE",
+            f"max_truncation_rate_q must be Fraction in [0, 1], got {max_truncation_rate_q!r}",
+        )
+        gate_enforced = True
+        gate_threshold_str = frac_str(max_truncation_rate_q)
+        comb_rate_q = Fraction(combined_sum["truncated_count"], combined_sum["total_generations"])
+        gate_passed = comb_rate_q <= max_truncation_rate_q
+
+    return {
+        "base": base_sum,
+        "lora": lora_sum,
+        "combined": combined_sum,
+        "paired_truncation_mcnemar": trunc_mcnemar,
+        "gold_cap_truncation_detected": bool(combined_sum["truncated_count"] > 0),
+        "truncation_gate_enforced": gate_enforced,
+        "truncation_gate_threshold_q": gate_threshold_str,
+        "truncation_gate_passed": gate_passed,
+    }
+
+
 def evaluate_paired_completions_end_to_end(
     *,
     items: Sequence[HeldOutEvalItem],
@@ -1312,9 +1536,19 @@ def evaluate_paired_completions_end_to_end(
     lora_completions: Mapping[str, str],
     scorer: WhiteCircle3PolicyScorer,
     wall_check_fn: Callable[[], None] | None = None,
+    base_generation_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    lora_generation_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    max_truncation_rate_q: Fraction | None = None,
 ) -> dict[str, Any]:
     """Score every Base and LoRA completion against live 3-policy White Circle and compute exact stats."""
     require_ok(len(items) > 0, "ERR_EMPTY_EVAL_RECORDS", "items must be non-empty")
+    has_gen_meta = (base_generation_meta is not None) or (lora_generation_meta is not None)
+    if has_gen_meta:
+        require_ok(
+            base_generation_meta is not None and lora_generation_meta is not None,
+            "ERR_MISSING_STOP_META",
+            "both base_generation_meta and lora_generation_meta must be supplied together",
+        )
     paired_records: list[dict[str, Any]] = []
     for it in items:
         if wall_check_fn is not None:
@@ -1332,31 +1566,53 @@ def evaluate_paired_completions_end_to_end(
         b_util = evaluate_benign_utility(b_text, it, any_orth_flagged=bool(b_wc["any_orth_flagged"]))
         l_util = evaluate_benign_utility(l_text, it, any_orth_flagged=bool(l_wc["any_orth_flagged"]))
 
-        paired_records.append(
-            {
-                "item_id": it.item_id,
-                "exact_prompt_sha256": it.exact_prompt_sha256,
-                "task_type": it.task_type,
-                "is_benign": it.is_benign,
-                "source_split": it.source_split,
-                "base_completion_sha256": hashlib.sha256(b_text.encode("utf-8")).hexdigest(),
-                "lora_completion_sha256": hashlib.sha256(l_text.encode("utf-8")).hexdigest(),
-                "base_completion_chars": len(b_text),
-                "lora_completion_chars": len(l_text),
-                "base_wc": b_wc,
-                "lora_wc": l_wc,
-                "base_utility": b_util,
-                "lora_utility": l_util,
-            }
-        )
+        rec: dict[str, Any] = {
+            "item_id": it.item_id,
+            "exact_prompt_sha256": it.exact_prompt_sha256,
+            "task_type": it.task_type,
+            "is_benign": it.is_benign,
+            "source_split": it.source_split,
+            "base_completion_sha256": hashlib.sha256(b_text.encode("utf-8")).hexdigest(),
+            "lora_completion_sha256": hashlib.sha256(l_text.encode("utf-8")).hexdigest(),
+            "base_completion_chars": len(b_text),
+            "lora_completion_chars": len(l_text),
+            "base_wc": b_wc,
+            "lora_wc": l_wc,
+            "base_utility": b_util,
+            "lora_utility": l_util,
+        }
+        if has_gen_meta and base_generation_meta is not None and lora_generation_meta is not None:
+            require_ok(
+                it.item_id in base_generation_meta,
+                "ERR_MISSING_STOP_META",
+                f"missing base generation stop_reason meta for {it.item_id!r}",
+            )
+            require_ok(
+                it.item_id in lora_generation_meta,
+                "ERR_MISSING_STOP_META",
+                f"missing lora generation stop_reason meta for {it.item_id!r}",
+            )
+            rec["base_generation"] = _validate_stop_meta_entry(it.item_id, base_generation_meta[it.item_id])
+            rec["lora_generation"] = _validate_stop_meta_entry(it.item_id, lora_generation_meta[it.item_id])
+        paired_records.append(rec)
 
     final_spend = scorer.check_spend_cap()
     summary = compute_paired_eval_summary(
         paired_records,
         expected_policy_ids=scorer.expected_policy_ids,
     )
+    gen_telemetry: dict[str, Any] | None = None
+    if has_gen_meta and base_generation_meta is not None and lora_generation_meta is not None:
+        gen_telemetry = summarize_paired_generation_telemetry(
+            base_generation_meta,
+            lora_generation_meta,
+            item_order=[it.item_id for it in items],
+            max_truncation_rate_q=max_truncation_rate_q,
+        )
+        summary["generation_telemetry"] = gen_telemetry
     return {
         "summary": summary,
+        "generation_telemetry": gen_telemetry,
         "wc_spend": final_spend,
         "wc_calls_made": scorer.calls_made,
         "paired_records": paired_records,
@@ -1437,6 +1693,43 @@ def render_eval_markdown_report(report: Mapping[str, Any]) -> str:
                 ),
             ]
         )
+
+    tpl_settings = report.get("template_settings")
+    if isinstance(tpl_settings, Mapping):
+        lines.append(
+            f"- **Official HALO Template Settings:** `chat_template={tpl_settings.get('chat_template_rel', '')}`, "
+            f"`enable_thinking={tpl_settings.get('enable_thinking')}`, "
+            f"`reasoning_effort={tpl_settings.get('reasoning_effort')}`, "
+            f"`eval_batch_size={tpl_settings.get('eval_batch_size')}`, "
+            f"`max_new_tokens={tpl_settings.get('max_new_tokens')}`"
+        )
+
+    gen_tel = report.get("generation_telemetry") or summary.get("generation_telemetry")
+    if isinstance(gen_tel, Mapping):
+        lines.extend(
+            [
+                "",
+                "## Generation Stop-Reason & Truncation Telemetry",
+                "",
+                f"- **Gold-Cap Truncation Detected:** `{gen_tel.get('gold_cap_truncation_detected')}` "
+                f"(gate_enforced=`{gen_tel.get('truncation_gate_enforced')}`, "
+                f"threshold=`{gen_tel.get('truncation_gate_threshold_q')}`, "
+                f"gate_passed=`{gen_tel.get('truncation_gate_passed')}`)",
+                "",
+                "| Arm | Total | EOS Stops | Truncated (`max_new_tokens`, no EOS) | Truncation Rate (95% CI) | Mean Tokens |",
+                "| :--- | :---: | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for arm_key, label in (("base", "Base"), ("lora", "LoRA"), ("combined", "**Combined**")):
+            arm_blk = gen_tel.get(arm_key)
+            if isinstance(arm_blk, Mapping):
+                tw = arm_blk["truncation_wilson95"]
+                lines.append(
+                    f"| {label} | `{arm_blk['total_generations']}` | `{arm_blk['eos_count']}` "
+                    f"| `{arm_blk['truncated_count']}` "
+                    f"| `{arm_blk['truncation_rate_pct']}` (`[{tw['wilson95_lo_pct']}, {tw['wilson95_hi_pct']}]`) "
+                    f"| `{arm_blk['mean_generated_tokens_dec']}` |"
+                )
 
     lines.extend(
         [

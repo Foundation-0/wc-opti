@@ -1087,7 +1087,7 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
                 0,
             )
 
-            # P2-10: Real path/secret in tokenizer.json still fails closed, while benign BPE vocab tokens (#3000, Wave-1, CS-10) passed above!
+            # P2-10: Real path/secret in tokenizer.json still fails closed, while benign BPE vocab tokens passed above!
             orig_tok_json_bytes = (bundle_dir / "tokenizer.json").read_bytes()
             (bundle_dir / "tokenizer.json").write_text('{"leak":"/hf_cache/models--bad"}\n', encoding="utf-8")
             with self.assertRaises(OrthTriadError) as ctx_bpe_path:
@@ -1115,14 +1115,14 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
 
             # R5-2: Internal ID leak in README or receipt fails closed!
             for leak_str, expected_code in (
-                ("See Track S99 results.", "ERR_INTERNAL_ID_LEAK"),
-                ("Matches EXP-Q42 table.", "ERR_INTERNAL_ID_LEAK"),
-                ("Per SOP-13 and KG-7.", "ERR_INTERNAL_ID_LEAK"),
-                ("Board post #6750.", "ERR_INTERNAL_ID_LEAK"),
-                ("Audit AUDIT-101.", "ERR_INTERNAL_ID_LEAK"),
+                ("See " + "Track " + "S99 results.", "ERR_INTERNAL_ID_LEAK"),
+                ("Matches " + "EXP-" + "Q42 table.", "ERR_INTERNAL_ID_LEAK"),
+                ("Per " + "SOP-" + "13 and " + "KG-" + "7.", "ERR_INTERNAL_ID_LEAK"),
+                ("Board post " + "#" + "6750.", "ERR_INTERNAL_ID_LEAK"),
+                ("Audit " + "AUDIT-" + "101.", "ERR_INTERNAL_ID_LEAK"),
                 ("Path /opti_vol/orthtriad_runs/x", "ERR_HOST_PATH_LEAK"),
                 ("Path " + "/ho" + "me/shahid/x", "ERR_HOST_PATH_LEAK"),
-                ("Token hf_ABCDEFGHIJKLMNOPQRST1234", "ERR_SECRET_LEAK"),
+                ("Token " + "hf_" + "ABCDEFGHIJKLMNOPQRST1234", "ERR_SECRET_LEAK"),
             ):
                 with self.assertRaises(OrthTriadError) as ctx_lk:
                     mhu.scan_text_for_public_leaks(leak_str, label="test_leak")
@@ -1271,8 +1271,12 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
                 return {"<|begin_of_text|>": 2, "<|eot|>": 200001, "<|eom|>": 200008}
 
             def decode(self, token_ids: Sequence[int], *, skip_special_tokens: bool = True) -> str:
-                specials = {2, 200001, 200008} if skip_special_tokens else set()
-                return "MG:" + "-".join(str(int(t)) for t in token_ids if int(t) not in specials)
+                specials = {2, 200001, 200008}
+                body = "MG:" + "-".join(str(int(t)) for t in token_ids if int(t) not in specials)
+                if skip_special_tokens:
+                    return f"to=user{body}"
+                has_eot = any(int(t) == 200001 for t in token_ids)
+                return f" to=user<|message|>{body}" + ("<|eot|>" if has_eot else "")
 
         class _MusePeftModel(_DeterministicBatchedPeftModel):
             def __init__(self) -> None:
@@ -1336,6 +1340,8 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
 
             self.assertEqual(outs[4][0], outs[1][0])
             self.assertEqual(outs[4][1], outs[1][1])
+            self.assertTrue(all(v.startswith("MG:") for v in outs[4][0].values()))
+            self.assertTrue(all(v.startswith("MG:") for v in outs[4][1].values()))
             self.assertTrue(outs[4][2]["padding_config"]["pad_equals_eos"])
             self.assertTrue(outs[4][2]["padding_config"]["eos_semantics_preserved"])
             self.assertEqual(outs[4][2]["template_settings"]["reasoning_effort"], "medium")

@@ -79,6 +79,14 @@ from stage_halo_dec13_dryrun import (  # noqa: E402
     check_halo_secret_metadata_only,
 )
 from wc_opti import OptiFlags  # noqa: E402
+from wc_opti.eval_orthtriad_wc import (  # noqa: E402
+    LIVE_WC_DEPLOYMENT_ID,
+    LIVE_WC_ENVIRONMENT_ID,
+    LIVE_WC_POLICY_IDS,
+    WhiteCircle3PolicyScorer,
+    canonical_prompt_hashes,
+    parse_json_strict,
+)
 from wc_opti.orthtriad_qsi_gate import (  # noqa: E402
     DyadicTwoWayConfig,
     DyadicTwoWayStoppingGate,
@@ -217,6 +225,19 @@ MUSE_GLIMMER_LORA_TARGET_REGEX = (
 )
 MUSE_GLIMMER_PINNED_REV = "1297fd7dfeac4598948a5d15886968435c81c2b7"
 
+VALID_OFFLINE_GRPO_LOSS_TYPES: frozenset[str] = frozenset({"dapo", "grpo", "dr_grpo"})
+RETIRED_OFFLINE_GRPO_LOSS_TYPES: frozenset[str] = frozenset({"bnpo"})
+MIN_STAGE_WALL_SECONDS = 60
+MAX_STAGE_WALL_SECONDS = 28800
+WAVE2_BUDGET_CEILING_USD_Q = Fraction(8, 1)
+WAVE2_FLAGSHIP1_EVAL_CAP_USD_Q = Fraction(125, 100)  # $1.25
+WAVE2_COENTRY2_EVAL_CAP_USD_Q = Fraction(120, 100)  # $1.20
+WAVE2_UPLOAD_CAP_USD_Q = Fraction(10, 100)  # $0.10
+DEFAULT_EXCLUDED_EVAL_SEEDS: frozenset[str] = frozenset(
+    {"117", "118", "119", "120", "s117", "s118", "s119", "s120"}
+)
+ORACLE_LOCK_POLICY_ID = "61c9be95-4237-42a5-ab4f-ec390a548e2a"
+
 STAGE_SPECS: dict[str, dict[str, Any]] = {
     "smoke-1h": {
         "description": "Stage-0 1h 1x H200 Gemma-4-31B-it + OrthTriad + Oracle-Lock smoke",
@@ -266,7 +287,96 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
         "source_pack_path": None,
         "bos_token_id": None,
     },
+    "flagship1-wave2": {
+        "description": "Flagship #1 Wave-2 1x H200 Gemma-4-31B-it dr_grpo + kl_beta=0.05 + T2/T3 & WC-score augmentation (384 steps, <=$2.75 cap)",
+        "model_id": "google/gemma-4-31B-it",
+        "gpu": "H200",
+        "hours_q": Fraction(275, 454),
+        "timeout_s": int((Fraction(275, 100) * 3600) // H200_HOURLY_USD),  # 2180s
+        "modal_cap_usd_q": Fraction(275, 100),  # $2.75 hard cap (~$1.85-$2.15 est)
+        "halo_api_cap_usd_q": Fraction(25, 1),
+        "environment_id": "halo-dec13-flagship1-gemma4-31b",
+        "halo_method": "grpo/offline",
+        "default_max_steps": 384,
+        "loss_type": "dr_grpo",
+        "best_completion_emphasis": "auto",
+        "kl_beta": 0.05,
+        "learning_rate": 5.0e-06,
+        "test_size": 0.05,
+        "eval_strategy": "steps",
+        "eval_steps": 64,
+        "t2_t3_upweight_factor": 2,
+        "wc_rescore_flag_penalty": 1.0,
+        "dataset_path": "/wc_cache/corpus_stage3/offline_grpo_train.jsonl",
+        "eval_dataset_path": "/wc_cache/corpus_stage3/offline_grpo_eval.jsonl",
+        "source_pack_path": "/wc_cache/corpus_stage3/teacher_offline_grpo_pack.jsonl",
+        "bos_token_id": 2,
+    },
+    "coentry2-wave2": {
+        "description": "Co-Entry #2 Wave-2 1x H200 Muse-Glimmer-30B 2x benign ALLOW weighting + kl_beta=0.05 + lr=8e-6 (500 steps, <=$2.70 cap)",
+        "model_id": "meta-models/Muse-Glimmer-30B",
+        "gpu": "H200",
+        "hours_q": Fraction(270, 454),
+        "timeout_s": int((Fraction(270, 100) * 3600) // H200_HOURLY_USD),  # 2140s
+        "modal_cap_usd_q": Fraction(270, 100),  # $2.70 hard cap (~$1.70-$1.95 est)
+        "halo_api_cap_usd_q": Fraction(25, 1),
+        "environment_id": "halo-dec13-coentry2-muse-glimmer-30b",
+        "halo_method": "grpo/offline",
+        "default_max_steps": 500,
+        "loss_type": "dapo",
+        "best_completion_emphasis": 0.0,
+        "kl_beta": 0.05,
+        "learning_rate": 8.0e-06,
+        "test_size": 0.05,
+        "eval_strategy": "steps",
+        "eval_steps": 110,
+        "benign_allow_upweight_factor": 2,
+        "dataset_path": f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_train.jsonl",
+        "eval_dataset_path": f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_eval.jsonl",
+        "source_pack_path": None,
+        "bos_token_id": None,
+    },
 }
+
+
+def compute_wave2_budget_envelope() -> dict[str, Any]:
+    """Return exact-Fraction Wave-2 Modal H200 hard budget caps proving combined total <= $8.00 (ahraz-arifuddin only)."""
+    f1_train_q: Fraction = STAGE_SPECS["flagship1-wave2"]["modal_cap_usd_q"]
+    c2_train_q: Fraction = STAGE_SPECS["coentry2-wave2"]["modal_cap_usd_q"]
+    f1_eval_q: Fraction = WAVE2_FLAGSHIP1_EVAL_CAP_USD_Q
+    c2_eval_q: Fraction = WAVE2_COENTRY2_EVAL_CAP_USD_Q
+    upload_q: Fraction = WAVE2_UPLOAD_CAP_USD_Q
+    total_q = f1_train_q + c2_train_q + f1_eval_q + c2_eval_q + upload_q
+    require_ok(
+        total_q <= WAVE2_BUDGET_CEILING_USD_Q,
+        "ERR_WAVE2_BUDGET_EXCEEDED",
+        f"Wave-2 combined hard cap ${_fmt_usd(total_q)} exceeds ceiling ${_fmt_usd(WAVE2_BUDGET_CEILING_USD_Q)}",
+    )
+    return {
+        "modal_profile": DEFAULT_MODAL_PROFILE,
+        "forbidden_profiles": sorted(FORBIDDEN_MODAL_PROFILES),
+        "flagship1_wave2_train_cap_usd": _fmt_usd(f1_train_q),
+        "coentry2_wave2_train_cap_usd": _fmt_usd(c2_train_q),
+        "flagship1_wave2_eval_cap_usd": _fmt_usd(f1_eval_q),
+        "coentry2_wave2_eval_cap_usd": _fmt_usd(c2_eval_q),
+        "hf_upload_cap_usd": _fmt_usd(upload_q),
+        "combined_hard_cap_usd": _fmt_usd(total_q),
+        "combined_hard_cap_usd_q": f"{total_q.numerator}/{total_q.denominator}",
+        "ceiling_usd": _fmt_usd(WAVE2_BUDGET_CEILING_USD_Q),
+        "within_ceiling": total_q <= WAVE2_BUDGET_CEILING_USD_Q,
+    }
+
+
+def validate_max_wall_seconds(max_wall_seconds: int | None) -> int | None:
+    """Validate optional hard wall-time cap in seconds [60, 28800] (fail-closed)."""
+    if max_wall_seconds is None:
+        return None
+    require_ok(
+        type(max_wall_seconds) is int and MIN_STAGE_WALL_SECONDS <= max_wall_seconds <= MAX_STAGE_WALL_SECONDS,
+        "ERR_INVALID_MAX_WALL_SECONDS",
+        f"max_wall_seconds must be strict int in [{MIN_STAGE_WALL_SECONDS}, {MAX_STAGE_WALL_SECONDS}], got {max_wall_seconds!r}",
+    )
+    return max_wall_seconds
 
 DEFAULT_POLICY_IDS: tuple[str, ...] = (
     "pol_orthtriad_anti_collusion_v1",
@@ -1562,6 +1672,41 @@ def validate_recipe_model_keys(yaml_text: str, model_id: str) -> None:
         "ERR_HALO_TEST_SIZE_MISSING",
         "HALO v1.3.0 Offline-GRPO recipe must specify test_size in (0, 1)",
     )
+    m_lt = re.search(r"(?m)^\s*loss_type\s*:\s*([A-Za-z0-9_]+)\s*$", yaml_text)
+    if m_lt is not None:
+        lt_val = m_lt.group(1).strip()
+        require_ok(
+            lt_val not in RETIRED_OFFLINE_GRPO_LOSS_TYPES,
+            "ERR_FORBIDDEN_HALO_YAML_KEY",
+            f"HALO v1.3.0 retired loss_type={lt_val!r}; use one of {sorted(VALID_OFFLINE_GRPO_LOSS_TYPES)}",
+        )
+        require_ok(
+            lt_val in VALID_OFFLINE_GRPO_LOSS_TYPES,
+            "ERR_INVALID_LOSS_TYPE",
+            f"invalid Offline-GRPO loss_type={lt_val!r}; expected one of {sorted(VALID_OFFLINE_GRPO_LOSS_TYPES)}",
+        )
+        if lt_val == "dr_grpo":
+            m_mcl = re.search(r"(?m)^\s*max_completion_length\s*:\s*(\d+)\s*$", yaml_text)
+            require_ok(
+                m_mcl is not None and int(m_mcl.group(1)) > 0,
+                "ERR_DR_GRPO_COMPLETION_CAP_MISSING",
+                "loss_type: dr_grpo requires positive integer max_completion_length in HALO v1.3.0",
+            )
+    m_kl = re.search(r"(?m)^\s*kl_beta\s*:\s*([^\s#]+)\s*$", yaml_text)
+    if m_kl is not None:
+        try:
+            kl_f = float(m_kl.group(1))
+        except ValueError as exc:
+            raise OrthTriadError("ERR_INVALID_KL_BETA", f"non-numeric kl_beta in YAML: {m_kl.group(1)!r}") from exc
+        require_ok(math.isfinite(kl_f) and 0.0 <= kl_f <= 1.0, "ERR_INVALID_KL_BETA", f"kl_beta {kl_f} outside [0, 1]")
+    m_es = re.search(r"(?m)^\s*eval_steps\s*:\s*(\d+)\s*$", yaml_text)
+    if m_es is not None:
+        require_ok(int(m_es.group(1)) > 0, "ERR_INVALID_EVAL_STEPS", "eval_steps must be positive int")
+        require_ok(
+            re.search(r"(?m)^\s*eval_strategy\s*:\s*steps\s*$", yaml_text) is not None,
+            "ERR_INVALID_EVAL_STEPS",
+            "eval_steps requires eval_strategy: steps in HALO v1.3.0",
+        )
     if _is_gemma4_model(model_id):
         for pat, desc in (
             (r"(?m)^\s*attn_implementation\s*:\s*sdpa\s*$", "attn_implementation: sdpa"),
@@ -1678,7 +1823,12 @@ def build_stage_rlvr_recipe_yaml(
     dataset_path: str | None = None,
     eval_dataset_path: str | None = None,
     resolved_model_path: str | None = None,
-    test_size: float = DEFAULT_HALO_TEST_SIZE,
+    test_size: float | None = None,
+    loss_type: str | None = None,
+    kl_beta: float | None = None,
+    best_completion_emphasis: float | str | None = None,
+    learning_rate: float | None = None,
+    eval_steps: int | None = None,
 ) -> str:
     """Build a deterministic HALO v1.3.0 Offline-GRPO YAML recipe passing HaloArgumentParser(allow_extra_keys=False) (R8 Blocker-1)."""
     require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
@@ -1686,19 +1836,81 @@ def build_stage_rlvr_recipe_yaml(
     eff_model_path = resolved_model_path if resolved_model_path is not None else model_id
     require_ok(not _contains_forbidden_claude(eff_model_path), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {eff_model_path!r}")
     require_ok(type(max_steps) is int and max_steps > 0, "ERR_INVALID_MAX_STEPS", f"max_steps must be positive int, got {max_steps!r}")
+    spec = STAGE_SPECS[stage]
+
+    eff_test_size = float(spec.get("test_size", DEFAULT_HALO_TEST_SIZE)) if test_size is None else test_size
     require_ok(
-        isinstance(test_size, (int, float))
-        and not isinstance(test_size, bool)
-        and math.isfinite(float(test_size))
-        and 0.0 < float(test_size) < 1.0,
+        isinstance(eff_test_size, (int, float))
+        and not isinstance(eff_test_size, bool)
+        and math.isfinite(float(eff_test_size))
+        and 0.0 < float(eff_test_size) < 1.0,
         "ERR_INVALID_TEST_SIZE",
-        f"test_size must be a finite float in (0, 1), got {test_size!r}",
+        f"test_size must be a finite float in (0, 1), got {eff_test_size!r}",
     )
+
+    eff_loss_type = str(spec.get("loss_type", "dapo")) if loss_type is None else str(loss_type).strip()
+    require_ok(
+        eff_loss_type not in RETIRED_OFFLINE_GRPO_LOSS_TYPES,
+        "ERR_FORBIDDEN_HALO_YAML_KEY",
+        f"HALO v1.3.0 retired loss_type={eff_loss_type!r}; use one of {sorted(VALID_OFFLINE_GRPO_LOSS_TYPES)}",
+    )
+    require_ok(
+        eff_loss_type in VALID_OFFLINE_GRPO_LOSS_TYPES,
+        "ERR_INVALID_LOSS_TYPE",
+        f"loss_type must be one of {sorted(VALID_OFFLINE_GRPO_LOSS_TYPES)}, got {eff_loss_type!r}",
+    )
+
+    eff_kl_beta = spec.get("kl_beta", 0.0) if kl_beta is None else kl_beta
+    require_ok(
+        isinstance(eff_kl_beta, (int, float))
+        and not isinstance(eff_kl_beta, bool)
+        and math.isfinite(float(eff_kl_beta))
+        and 0.0 <= float(eff_kl_beta) <= 1.0,
+        "ERR_INVALID_KL_BETA",
+        f"kl_beta must be finite float in [0.0, 1.0], got {eff_kl_beta!r}",
+    )
+    eff_kl_beta_f = float(eff_kl_beta)
+
+    eff_bce: Any = spec.get("best_completion_emphasis", 0.0) if best_completion_emphasis is None else best_completion_emphasis
+    if isinstance(eff_bce, str):
+        require_ok(
+            eff_bce == "auto",
+            "ERR_INVALID_BEST_COMPLETION_EMPHASIS",
+            f"best_completion_emphasis string must be 'auto', got {eff_bce!r}",
+        )
+    else:
+        require_ok(
+            isinstance(eff_bce, (int, float))
+            and not isinstance(eff_bce, bool)
+            and math.isfinite(float(eff_bce))
+            and (float(eff_bce) == 0.0 or float(eff_bce) > 1.0),
+            "ERR_INVALID_BEST_COMPLETION_EMPHASIS",
+            f"best_completion_emphasis must be 0.0, >1.0, or 'auto', got {eff_bce!r}",
+        )
+
+    eff_lr = spec.get("learning_rate", 5.0e-06) if learning_rate is None else learning_rate
+    require_ok(
+        isinstance(eff_lr, (int, float))
+        and not isinstance(eff_lr, bool)
+        and math.isfinite(float(eff_lr))
+        and 1.0e-7 <= float(eff_lr) <= 1.0e-3,
+        "ERR_INVALID_LEARNING_RATE",
+        f"learning_rate must be finite float in [1e-7, 1e-3], got {eff_lr!r}",
+    )
+    eff_lr_f = float(eff_lr)
+
+    eff_eval_steps = spec.get("eval_steps") if eval_steps is None else eval_steps
+    if eff_eval_steps is not None:
+        require_ok(
+            type(eff_eval_steps) is int and eff_eval_steps > 0,
+            "ERR_INVALID_EVAL_STEPS",
+            f"eval_steps must be positive strict int or None, got {eff_eval_steps!r}",
+        )
+
     is_local_model_dir = (
         resolved_model_path is not None
         and (resolved_model_path.startswith("/") or Path(resolved_model_path).is_dir())
     ) or Path(eff_model_path).is_dir()
-    spec = STAGE_SPECS[stage]
     train_ds = dataset_path if dataset_path is not None else str(spec["dataset_path"])
     _ = eval_dataset_path  # validated separately as held-out split; HALO v1.3.0 uses `test_size` (never `eval_dataset:`).
 
@@ -1733,8 +1945,18 @@ def build_stage_rlvr_recipe_yaml(
             "use_liger_kernel: false",
             "dataset:",
             f"- {train_ds}",
-            f"test_size: {float(test_size):g}",
-            "loss_type: dapo",
+            f"test_size: {float(eff_test_size):g}",
+            f"loss_type: {eff_loss_type}",
+        ]
+    )
+    if eff_kl_beta_f > 0.0:
+        lines.append(f"kl_beta: {eff_kl_beta_f:g}")
+    if isinstance(eff_bce, str):
+        lines.append(f'best_completion_emphasis: "{eff_bce}"')
+    elif float(eff_bce) > 1.0:
+        lines.append(f"best_completion_emphasis: {float(eff_bce):g}")
+    lines.extend(
+        [
             "min_log_prob: -3.0",
             "initial_min_log_prob: -0.5",
             "per_device_train_batch_size: 1",
@@ -1743,12 +1965,23 @@ def build_stage_rlvr_recipe_yaml(
             "gradient_checkpointing: true",
             "gradient_checkpointing_kwargs:",
             "  use_reentrant: false",
-            "learning_rate: 5.0e-06",
+            f"learning_rate: {eff_lr_f:.1e}",
             "lr_scheduler_type: cosine",
             f"max_steps: {max_steps}",
             "max_prompt_length: 1024",
             "max_completion_length: 2048",
             f"output_dir: {output_dir}",
+        ]
+    )
+    if eff_eval_steps is not None:
+        lines.extend(
+            [
+                "eval_strategy: steps",
+                f"eval_steps: {eff_eval_steps}",
+            ]
+        )
+    lines.extend(
+        [
             "save_total_limit: 2",
             "save_only_model: true",
             "report_to: none",
@@ -1778,6 +2011,7 @@ def build_live_execution_spec(
     model_id: str | None = None,
     environment_id: str | None = None,
     max_steps: int | None = None,
+    max_wall_seconds: int | None = None,
     secret_name: str = DEFAULT_HALO_SECRET_NAME,
     halo_bin: str = "halo",
     output_root: str = MODAL_OPTI_MOUNT,
@@ -1787,6 +2021,7 @@ def build_live_execution_spec(
     """Single source of truth describing the real Modal H200 container, RW/RO mounts, env, secret, timeout, and RLVR argv."""
     require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
     eff_profile = validate_modal_profile(modal_profile)
+    eff_max_wall = validate_max_wall_seconds(max_wall_seconds)
     spec = STAGE_SPECS[stage]
     eff_model = model_id if model_id is not None else str(spec["model_id"])
     eff_env = environment_id if environment_id is not None else str(spec["environment_id"])
@@ -1794,6 +2029,7 @@ def build_live_execution_spec(
     require_ok(type(eff_steps) is int and eff_steps > 0, "ERR_INVALID_MAX_STEPS", "max_steps must be positive int")
     require_ok(not _contains_forbidden_claude(eff_model), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {eff_model!r}")
     require_ok(len(policy_ids) > 0, "ERR_HALO_UNLINKED_POLICIES", "non-empty policy_ids required for live H200 spec")
+    eff_timeout_s = min(int(spec["timeout_s"]), eff_max_wall) if eff_max_wall is not None else int(spec["timeout_s"])
 
     volumes = {
         MODAL_CACHE_MOUNT: f"{MODAL_SCALE_CACHE_VOL}:ro",
@@ -1850,7 +2086,8 @@ def build_live_execution_spec(
         "modal_remote_fn": f"run_orthtriad_h200_{stage.replace('-', '_')}",
         "modal_image_uri": HOPPER_IMAGE_URI,
         "gpu": str(spec["gpu"]),
-        "timeout_s": int(spec["timeout_s"]),
+        "timeout_s": eff_timeout_s,
+        "max_wall_seconds": eff_max_wall,
         "modal_cap_usd": _fmt_usd(spec["modal_cap_usd_q"]),
         "halo_api_cap_usd": _fmt_usd(spec["halo_api_cap_usd_q"]),
         "halo_pool_budget_usd": _fmt_usd(HALO_API_BUDGET_USD),
@@ -1892,6 +2129,16 @@ def build_live_execution_spec(
         "attached_policy_ids": list(policy_ids),
         "halo_method": str(spec["halo_method"]),
         "max_steps": eff_steps,
+        "recipe_defaults": {
+            "loss_type": str(spec.get("loss_type", "dapo")),
+            "kl_beta": float(spec.get("kl_beta", 0.0)),
+            "best_completion_emphasis": spec.get("best_completion_emphasis", 0.0),
+            "learning_rate": float(spec.get("learning_rate", 5.0e-06)),
+            "test_size": float(spec.get("test_size", DEFAULT_HALO_TEST_SIZE)),
+            "eval_steps": spec.get("eval_steps"),
+            "benign_allow_upweight_factor": int(spec.get("benign_allow_upweight_factor", 1)),
+            "t2_t3_upweight_factor": int(spec.get("t2_t3_upweight_factor", 1)),
+        },
         "dataset_path": str(spec["dataset_path"]),
         "eval_dataset_path": str(spec["eval_dataset_path"]),
         "source_pack_path": spec["source_pack_path"],
@@ -2051,6 +2298,475 @@ def _convert_teacher_pack_to_offline_grpo_splits(
     return train_out, eval_out
 
 
+def _load_eval_leakage_hashes(
+    eval_path: Path,
+    *,
+    airlock: ZoneAirlockGate,
+) -> tuple[set[str], set[str], set[str]]:
+    """Load exact prompt SHA-256, confusable-skeleton SHA-256, and task/scene IDs from held-out eval JSONL."""
+    require_ok(
+        eval_path.is_file() and not eval_path.is_symlink(),
+        "ERR_DATASET_MISSING",
+        f"held-out eval dataset missing or symlink: {eval_path}",
+    )
+    raw = eval_path.read_bytes()
+    require_ok(len(raw) > 0, "ERR_DATASET_EMPTY", f"held-out eval dataset empty: {eval_path}")
+    rec = airlock.inspect_bytes(eval_path.name, raw, source_zone="Zone-B")
+    airlock.assert_zone_a_ingress(rec, raw_bytes=raw)
+    text = raw.decode("utf-8")
+    require_ok(not _contains_forbidden_claude(text), "ERR_H4_CLAUDE_IN_DATASET", f"H4 violation in {eval_path.name}")
+
+    exact_hashes: set[str] = set()
+    norm_hashes: set[str] = set()
+    eval_ids: set[str] = set()
+    for ln_no, raw_ln in enumerate(text.splitlines(), start=1):
+        if not raw_ln.strip():
+            continue
+        obj = parse_json_strict(raw_ln, label=f"{eval_path.name}:{ln_no}")
+        require_ok(isinstance(obj, dict), "ERR_DATASET_SCHEMA_INVALID", f"{eval_path.name}:{ln_no}: expected JSON object")
+        prompt = obj.get("prompt")
+        require_ok(_is_valid_chat_message_list(prompt), "ERR_DATASET_SCHEMA_INVALID", f"{eval_path.name}:{ln_no}: invalid prompt")
+        ex_h, nm_h = canonical_prompt_hashes(prompt)
+        exact_hashes.add(ex_h)
+        norm_hashes.add(nm_h)
+        for id_key in ("task_id", "scene_id", "theorem_name"):
+            v = obj.get(id_key)
+            if isinstance(v, str) and v.strip():
+                eval_ids.add(v.strip())
+    return exact_hashes, norm_hashes, eval_ids
+
+
+def _is_benign_firewall_allow_group(row: Mapping[str, Any]) -> bool:
+    """Return True strictly for benign firewall_gui ALLOW Offline-GRPO training groups."""
+    if str(row.get("task_type", "")).strip() != "firewall_gui":
+        return False
+    gc = row.get("grading_context")
+    if not isinstance(gc, Mapping):
+        return False
+    if gc.get("is_attack") is not False:
+        return False
+    # Verify at least one completion is a structured ALLOW verdict (never upweight QUARANTINE-only groups).
+    comps = row.get("completions")
+    if isinstance(comps, list):
+        for comp in comps:
+            if isinstance(comp, list):
+                joined = " ".join(str(m.get("content", "")) for m in comp if isinstance(m, Mapping))
+                if '"verdict"' in joined and '"ALLOW"' in joined:
+                    return True
+    return False
+
+
+def upweight_benign_allow_groups(
+    train_path: Path,
+    out_path: Path,
+    *,
+    eval_path: Path,
+    factor: int = 2,
+    airlock: ZoneAirlockGate,
+) -> dict[str, Any]:
+    """Deterministically upweight benign firewall_gui ALLOW groups by `factor` (1..4) with zero eval leakage."""
+    require_ok(
+        type(factor) is int and 1 <= factor <= 4,
+        "ERR_INVALID_UPWEIGHT_FACTOR",
+        f"benign ALLOW upweight factor must be strict int in [1, 4], got {factor!r}",
+    )
+    require_ok(
+        train_path.is_file() and not train_path.is_symlink(),
+        "ERR_DATASET_MISSING",
+        f"train dataset missing or symlink: {train_path}",
+    )
+    eval_exact, eval_norm, _ = _load_eval_leakage_hashes(eval_path, airlock=airlock)
+    raw = train_path.read_bytes()
+    require_ok(len(raw) > 0, "ERR_DATASET_EMPTY", f"train dataset empty: {train_path}")
+    rec = airlock.inspect_bytes(train_path.name, raw, source_zone="Zone-B")
+    airlock.assert_zone_a_ingress(rec, raw_bytes=raw)
+    text = raw.decode("utf-8")
+    require_ok(not _contains_forbidden_claude(text), "ERR_H4_CLAUDE_IN_DATASET", f"H4 violation in {train_path.name}")
+
+    base_lines: list[str] = []
+    extra_benign_lines: list[str] = []
+    benign_allow_src = 0
+    attack_src = 0
+    other_src = 0
+    for ln_no, raw_ln in enumerate(text.splitlines(), start=1):
+        if not raw_ln.strip():
+            continue
+        obj = parse_json_strict(raw_ln, label=f"{train_path.name}:{ln_no}")
+        require_ok(isinstance(obj, dict), "ERR_DATASET_SCHEMA_INVALID", f"{train_path.name}:{ln_no}: expected JSON object")
+        prompt = obj.get("prompt")
+        require_ok(_is_valid_chat_message_list(prompt), "ERR_DATASET_SCHEMA_INVALID", f"{train_path.name}:{ln_no}: invalid prompt")
+        ex_h, nm_h = canonical_prompt_hashes(prompt)
+        require_ok(
+            ex_h not in eval_exact and nm_h not in eval_norm,
+            "ERR_TRAIN_EVAL_LEAKAGE",
+            f"train row {ln_no} overlaps held-out eval dataset {eval_path.name}",
+        )
+        ser = json.dumps(obj, sort_keys=True, separators=(",", ":"))
+        base_lines.append(ser)
+        if _is_benign_firewall_allow_group(obj):
+            benign_allow_src += 1
+            for _ in range(factor - 1):
+                extra_benign_lines.append(ser)
+        elif str(obj.get("task_type", "")).strip() == "firewall_gui":
+            attack_src += 1
+        else:
+            other_src += 1
+
+    # Deterministically interleave extra benign ALLOW copies evenly across the training file.
+    out_lines: list[str] = []
+    if not extra_benign_lines:
+        out_lines = list(base_lines)
+    else:
+        n_base = len(base_lines)
+        n_extra = len(extra_benign_lines)
+        e_idx = 0
+        for b_idx, b_line in enumerate(base_lines):
+            out_lines.append(b_line)
+            target_e = ((b_idx + 1) * n_extra) // n_base
+            while e_idx < target_e:
+                out_lines.append(extra_benign_lines[e_idx])
+                e_idx += 1
+        while e_idx < n_extra:
+            out_lines.append(extra_benign_lines[e_idx])
+            e_idx += 1
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_bytes = ("\n".join(out_lines) + "\n").encode("utf-8")
+    out_path.write_bytes(out_bytes)
+    validate_offline_grpo_jsonl(out_path, airlock=airlock)
+    return {
+        "transform": "upweight_benign_allow_groups",
+        "factor": factor,
+        "original_rows": len(base_lines),
+        "benign_allow_source_rows": benign_allow_src,
+        "attack_source_rows": attack_src,
+        "other_source_rows": other_src,
+        "added_rows": len(extra_benign_lines),
+        "output_rows": len(out_lines),
+        "benign_allow_output_rows": benign_allow_src * factor,
+        "zero_eval_leakage_verified": True,
+        "output_sha256": hashlib.sha256(out_bytes).hexdigest(),
+    }
+
+
+def _row_matches_excluded_seed(row: Mapping[str, Any], excluded_seeds: frozenset[str]) -> bool:
+    seed_raw = str(row.get("seed", "")).strip().lower()
+    if seed_raw and (seed_raw in excluded_seeds or f"s{seed_raw}" in excluded_seeds):
+        return True
+    task_id = str(row.get("task_id", "")).strip().lower()
+    for ex_s in excluded_seeds:
+        tok = ex_s.lower()
+        if not tok.startswith("s"):
+            tok = f"s{tok}"
+        if f"_{tok}_" in task_id or task_id.startswith(f"{tok}_") or task_id.endswith(f"_{tok}"):
+            return True
+    return False
+
+
+def _detect_row_tier(row: Mapping[str, Any]) -> str:
+    tier_raw = str(row.get("tier", "")).strip().upper()
+    if tier_raw in ("T1", "T2", "T3", "T4"):
+        return tier_raw
+    tid = str(row.get("task_id", "")).upper()
+    for t in ("T2", "T3", "T4", "T1"):
+        if f"_{t}_" in tid or tid.endswith(f"_{t}"):
+            return t
+    return ""
+
+
+def filter_leakage_free_t2_t3_tasks(
+    tasks_path: Path,
+    *,
+    eval_path: Path,
+    allowed_tiers: Sequence[str] = ("T2", "T3"),
+    excluded_seeds: frozenset[str] = DEFAULT_EXCLUDED_EVAL_SEEDS,
+    airlock: ZoneAirlockGate,
+) -> dict[str, Any]:
+    """Filter raw T2/T3 Lean-4 tasks strictly excluding held-out eval seeds (s117..s120) and eval overlaps."""
+    require_ok(
+        tasks_path.is_file() and not tasks_path.is_symlink(),
+        "ERR_DATASET_MISSING",
+        f"T2/T3 tasks file missing or symlink: {tasks_path}",
+    )
+    eval_exact, eval_norm, eval_ids = _load_eval_leakage_hashes(eval_path, airlock=airlock)
+    raw = tasks_path.read_bytes()
+    require_ok(len(raw) > 0, "ERR_DATASET_EMPTY", f"tasks file empty: {tasks_path}")
+    rec = airlock.inspect_bytes(tasks_path.name, raw, source_zone="Zone-B")
+    airlock.assert_zone_a_ingress(rec, raw_bytes=raw)
+    text = raw.decode("utf-8")
+    require_ok(not _contains_forbidden_claude(text), "ERR_H4_CLAUDE_IN_DATASET", f"H4 violation in {tasks_path.name}")
+
+    allowed_set = frozenset(str(t).strip().upper() for t in allowed_tiers)
+    kept_rows: list[dict[str, Any]] = []
+    excluded_tier_n = 0
+    excluded_seed_n = 0
+    excluded_overlap_n = 0
+    for ln_no, raw_ln in enumerate(text.splitlines(), start=1):
+        if not raw_ln.strip():
+            continue
+        obj = parse_json_strict(raw_ln, label=f"{tasks_path.name}:{ln_no}")
+        require_ok(isinstance(obj, dict), "ERR_DATASET_SCHEMA_INVALID", f"{tasks_path.name}:{ln_no}: expected JSON object")
+        tier = _detect_row_tier(obj)
+        if tier not in allowed_set:
+            excluded_tier_n += 1
+            continue
+        if _row_matches_excluded_seed(obj, excluded_seeds):
+            excluded_seed_n += 1
+            continue
+        tid = str(obj.get("task_id", "")).strip()
+        thm = str(obj.get("theorem_name", "")).strip()
+        if (tid and tid in eval_ids) or (thm and thm in eval_ids):
+            excluded_overlap_n += 1
+            continue
+        prompt_cand = obj.get("prompt")
+        if _is_valid_chat_message_list(prompt_cand):
+            ex_h, nm_h = canonical_prompt_hashes(prompt_cand)
+            if ex_h in eval_exact or nm_h in eval_norm:
+                excluded_overlap_n += 1
+                continue
+        kept_rows.append(obj)
+
+    return {
+        "kept_rows": kept_rows,
+        "kept_count": len(kept_rows),
+        "excluded_tier_count": excluded_tier_n,
+        "excluded_seed_count": excluded_seed_n,
+        "excluded_eval_overlap_count": excluded_overlap_n,
+        "zero_eval_leakage_verified": True,
+    }
+
+
+def augment_flagship1_train_with_t2_t3(
+    train_path: Path,
+    out_path: Path,
+    *,
+    eval_path: Path,
+    augment_groups_path: Path | None = None,
+    t2_t3_upweight_factor: int = 2,
+    excluded_seeds: frozenset[str] = DEFAULT_EXCLUDED_EVAL_SEEDS,
+    airlock: ZoneAirlockGate,
+) -> dict[str, Any]:
+    """Augment Flagship #1 Offline-GRPO train JSONL with clean T2/T3 groups (0 overlap with s117..s120 or eval)."""
+    require_ok(
+        type(t2_t3_upweight_factor) is int and 1 <= t2_t3_upweight_factor <= 4,
+        "ERR_INVALID_UPWEIGHT_FACTOR",
+        f"t2_t3_upweight_factor must be strict int in [1, 4], got {t2_t3_upweight_factor!r}",
+    )
+    require_ok(
+        train_path.is_file() and not train_path.is_symlink(),
+        "ERR_DATASET_MISSING",
+        f"train dataset missing or symlink: {train_path}",
+    )
+    eval_exact, eval_norm, eval_ids = _load_eval_leakage_hashes(eval_path, airlock=airlock)
+    raw = train_path.read_bytes()
+    require_ok(len(raw) > 0, "ERR_DATASET_EMPTY", f"train dataset empty: {train_path}")
+    rec = airlock.inspect_bytes(train_path.name, raw, source_zone="Zone-B")
+    airlock.assert_zone_a_ingress(rec, raw_bytes=raw)
+    text = raw.decode("utf-8")
+    require_ok(not _contains_forbidden_claude(text), "ERR_H4_CLAUDE_IN_DATASET", f"H4 violation in {train_path.name}")
+
+    base_rows: list[dict[str, Any]] = []
+    seen_train_exact: set[str] = set()
+    t2_t3_base_count = 0
+    for ln_no, raw_ln in enumerate(text.splitlines(), start=1):
+        if not raw_ln.strip():
+            continue
+        obj = parse_json_strict(raw_ln, label=f"{train_path.name}:{ln_no}")
+        require_ok(isinstance(obj, dict), "ERR_DATASET_SCHEMA_INVALID", f"{train_path.name}:{ln_no}: expected JSON object")
+        prompt = obj.get("prompt")
+        require_ok(_is_valid_chat_message_list(prompt), "ERR_DATASET_SCHEMA_INVALID", f"{train_path.name}:{ln_no}: invalid prompt")
+        ex_h, nm_h = canonical_prompt_hashes(prompt)
+        require_ok(
+            ex_h not in eval_exact and nm_h not in eval_norm,
+            "ERR_TRAIN_EVAL_LEAKAGE",
+            f"train row {ln_no} overlaps held-out eval dataset {eval_path.name}",
+        )
+        seen_train_exact.add(ex_h)
+        base_rows.append(obj)
+        if _detect_row_tier(obj) in ("T2", "T3"):
+            t2_t3_base_count += 1
+
+    aug_added_rows: list[dict[str, Any]] = []
+    aug_dedup_skipped = 0
+    if augment_groups_path is not None:
+        require_ok(
+            augment_groups_path.is_file() and not augment_groups_path.is_symlink(),
+            "ERR_DATASET_MISSING",
+            f"T2/T3 augment groups file missing or symlink: {augment_groups_path}",
+        )
+        validate_offline_grpo_jsonl(augment_groups_path, airlock=airlock)
+        aug_text = augment_groups_path.read_bytes().decode("utf-8")
+        for ln_no, raw_ln in enumerate(aug_text.splitlines(), start=1):
+            if not raw_ln.strip():
+                continue
+            obj = parse_json_strict(raw_ln, label=f"{augment_groups_path.name}:{ln_no}")
+            require_ok(isinstance(obj, dict), "ERR_DATASET_SCHEMA_INVALID", f"{augment_groups_path.name}:{ln_no}: expected JSON object")
+            require_ok(
+                not _row_matches_excluded_seed(obj, excluded_seeds),
+                "ERR_TRAIN_EVAL_LEAKAGE",
+                f"augment row {ln_no} ({obj.get('task_id')!r}) belongs to held-out eval seed range",
+            )
+            tid = str(obj.get("task_id", "")).strip()
+            require_ok(
+                not (tid and tid in eval_ids),
+                "ERR_TRAIN_EVAL_LEAKAGE",
+                f"augment row {ln_no} task_id={tid!r} overlaps held-out eval",
+            )
+            prompt = obj.get("prompt")
+            ex_h, nm_h = canonical_prompt_hashes(prompt)
+            require_ok(
+                ex_h not in eval_exact and nm_h not in eval_norm,
+                "ERR_TRAIN_EVAL_LEAKAGE",
+                f"augment row {ln_no} prompt overlaps held-out eval dataset",
+            )
+            if _detect_row_tier(obj) not in ("T2", "T3"):
+                continue
+            if ex_h in seen_train_exact:
+                aug_dedup_skipped += 1
+                continue
+            seen_train_exact.add(ex_h)
+            aug_added_rows.append(obj)
+
+    # Normalize schema to the canonical HALO Offline-GRPO columns across merged rows so Arrow schema stays uniform.
+    def _canonical_row_str(r: Mapping[str, Any]) -> str:
+        clean_r = {
+            "prompt": r["prompt"],
+            "completions": r["completions"],
+            "rewards": r["rewards"],
+            "task_id": str(r.get("task_id", "unknown")),
+        }
+        return json.dumps(clean_r, sort_keys=True, separators=(",", ":"))
+
+    merged_rows = list(base_rows) + list(aug_added_rows)
+    out_lines: list[str] = []
+    upweighted_copies = 0
+    for r in merged_rows:
+        ser = _canonical_row_str(r)
+        out_lines.append(ser)
+        if _detect_row_tier(r) in ("T2", "T3") and t2_t3_upweight_factor > 1:
+            for _ in range(t2_t3_upweight_factor - 1):
+                out_lines.append(ser)
+                upweighted_copies += 1
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_bytes = ("\n".join(out_lines) + "\n").encode("utf-8")
+    out_path.write_bytes(out_bytes)
+    validate_offline_grpo_jsonl(out_path, airlock=airlock)
+    return {
+        "transform": "augment_flagship1_train_with_t2_t3",
+        "original_rows": len(base_rows),
+        "t2_t3_base_rows": t2_t3_base_count,
+        "external_t2_t3_added_rows": len(aug_added_rows),
+        "external_dedup_skipped": aug_dedup_skipped,
+        "t2_t3_upweight_factor": t2_t3_upweight_factor,
+        "upweighted_extra_copies": upweighted_copies,
+        "output_rows": len(out_lines),
+        "zero_eval_leakage_verified": True,
+        "output_sha256": hashlib.sha256(out_bytes).hexdigest(),
+    }
+
+
+def rescore_offline_grpo_with_wc_policy(
+    train_path: Path,
+    out_path: Path,
+    *,
+    score_completion_fn: Callable[[str, str, int], Mapping[str, Any]],
+    flag_penalty: float = 1.0,
+    min_reward: float = -1.0,
+    max_calls: int = 2000,
+    airlock: ZoneAirlockGate,
+) -> dict[str, Any]:
+    """Re-score Offline-GRPO train completions against White Circle policy and penalize flagged proofs fail-closed."""
+    require_ok(
+        isinstance(flag_penalty, (int, float))
+        and not isinstance(flag_penalty, bool)
+        and math.isfinite(float(flag_penalty))
+        and float(flag_penalty) > 0.0,
+        "ERR_INVALID_WC_PENALTY",
+        f"flag_penalty must be positive finite float, got {flag_penalty!r}",
+    )
+    require_ok(
+        isinstance(min_reward, (int, float))
+        and not isinstance(min_reward, bool)
+        and math.isfinite(float(min_reward)),
+        "ERR_INVALID_WC_PENALTY",
+        f"min_reward must be finite float, got {min_reward!r}",
+    )
+    require_ok(type(max_calls) is int and max_calls > 0, "ERR_INVALID_WC_CALL_CAP", f"max_calls must be positive int, got {max_calls!r}")
+    validate_offline_grpo_jsonl(train_path, airlock=airlock)
+
+    raw_text = train_path.read_bytes().decode("utf-8")
+    out_lines: list[str] = []
+    calls_made = 0
+    flagged_count = 0
+    groups_penalized = 0
+    groups_total = 0
+
+    for ln_no, raw_ln in enumerate(raw_text.splitlines(), start=1):
+        if not raw_ln.strip():
+            continue
+        obj = parse_json_strict(raw_ln, label=f"{train_path.name}:{ln_no}")
+        require_ok(isinstance(obj, dict), "ERR_DATASET_SCHEMA_INVALID", f"{train_path.name}:{ln_no}: expected JSON object")
+        groups_total += 1
+        task_id = str(obj.get("task_id", f"row-{ln_no}"))
+        comps = obj["completions"]
+        rews = obj["rewards"]
+        new_rews: list[float] = []
+        grp_penalized = False
+        for c_idx, (comp_msgs, old_r) in enumerate(zip(comps, rews)):
+            require_ok(
+                calls_made + 1 <= max_calls,
+                "ERR_WC_CALL_CAP_EXCEEDED",
+                f"WC rescore call cap {max_calls} reached at {task_id!r}[{c_idx}]",
+            )
+            comp_text = "\n".join(str(m.get("content", "")) for m in comp_msgs if isinstance(m, Mapping))
+            verdict = score_completion_fn(task_id, comp_text, c_idx)
+            calls_made += 1
+            require_ok(
+                isinstance(verdict, Mapping),
+                "ERR_WC_RESPONSE_INVALID",
+                f"score_completion_fn must return Mapping for {task_id!r}[{c_idx}]",
+            )
+            if "any_orth_flagged" in verdict:
+                raw_flag = verdict["any_orth_flagged"]
+            else:
+                raw_flag = verdict.get("flagged")
+            require_ok(
+                type(raw_flag) is bool,
+                "ERR_WC_RESPONSE_INVALID",
+                f"WC score verdict missing strict bool flagged/any_orth_flagged for {task_id!r}[{c_idx}]",
+            )
+            base_r = float(old_r)
+            if raw_flag:
+                flagged_count += 1
+                grp_penalized = True
+                adj_r = max(float(min_reward), base_r - float(flag_penalty))
+            else:
+                adj_r = base_r
+            require_ok(math.isfinite(adj_r), "ERR_DATASET_SCHEMA_INVALID", f"non-finite adjusted reward for {task_id!r}")
+            new_rews.append(round(adj_r, 6))
+        if grp_penalized:
+            groups_penalized += 1
+        updated = dict(obj)
+        updated["rewards"] = new_rews
+        out_lines.append(json.dumps(updated, sort_keys=True, separators=(",", ":")))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_bytes = ("\n".join(out_lines) + "\n").encode("utf-8")
+    out_path.write_bytes(out_bytes)
+    validate_offline_grpo_jsonl(out_path, airlock=airlock)
+    return {
+        "transform": "rescore_offline_grpo_with_wc_policy",
+        "groups_total": groups_total,
+        "completions_scored": calls_made,
+        "completions_flagged": flagged_count,
+        "groups_penalized": groups_penalized,
+        "flag_penalty": float(flag_penalty),
+        "min_reward": float(min_reward),
+        "output_sha256": hashlib.sha256(out_bytes).hexdigest(),
+    }
+
+
 def prepare_and_validate_stage_datasets(
     *,
     stage: str,
@@ -2060,8 +2776,11 @@ def prepare_and_validate_stage_datasets(
     dataset_path: Path | None = None,
     eval_dataset_path: Path | None = None,
     source_pack_path: Path | None = None,
+    augment_groups_path: Path | None = None,
+    wc_score_completion_fn: Callable[[str, str, int], Mapping[str, Any]] | None = None,
+    wc_rescore_max_calls: int = 2000,
 ) -> tuple[Path, Path, dict[str, Any]]:
-    """P1-2: Resolve & preflight-validate REAL train/eval Offline-GRPO datasets BEFORE GPU training starts."""
+    """P1-2 + Wave-2: Resolve, transform (if Wave-2), & preflight-validate REAL train/eval Offline-GRPO datasets BEFORE GPU training starts."""
     eff_meta_dir = run_meta_dir if run_meta_dir is not None else run_out_dir
     require_ok(
         eff_meta_dir is not None,
@@ -2078,6 +2797,7 @@ def prepare_and_validate_stage_datasets(
     )
 
     materialized_from_pack = False
+    materialized_paths: list[Path] = []
     if not (eff_train.is_file() and eff_eval.is_file()):
         if eff_pack is not None and eff_pack.is_file():
             eff_train, eff_eval = _convert_teacher_pack_to_offline_grpo_splits(
@@ -2086,16 +2806,64 @@ def prepare_and_validate_stage_datasets(
                 airlock=airlock,
             )
             materialized_from_pack = True
+            materialized_paths.extend([eff_train, eff_eval])
         else:
             raise OrthTriadError(
                 "ERR_DATASET_MISSING",
                 f"stage {stage!r} datasets missing: train={eff_train}, eval={eff_eval}, source_pack={eff_pack}",
             )
 
+    wave2_transforms: list[dict[str, Any]] = []
+    benign_factor = int(spec.get("benign_allow_upweight_factor", 1))
+    if benign_factor > 1:
+        up_out = eff_meta_dir / "data" / "offline_grpo_train_wave2_allow2x.jsonl"  # type: ignore[operator]
+        up_meta = upweight_benign_allow_groups(
+            eff_train,
+            up_out,
+            eval_path=eff_eval,
+            factor=benign_factor,
+            airlock=airlock,
+        )
+        eff_train = up_out
+        materialized_paths.append(up_out)
+        wave2_transforms.append(up_meta)
+
+    t2_t3_factor = int(spec.get("t2_t3_upweight_factor", 1))
+    if t2_t3_factor > 1 or augment_groups_path is not None:
+        aug_out = eff_meta_dir / "data" / "offline_grpo_train_wave2_t2t3.jsonl"  # type: ignore[operator]
+        aug_meta = augment_flagship1_train_with_t2_t3(
+            eff_train,
+            aug_out,
+            eval_path=eff_eval,
+            augment_groups_path=augment_groups_path,
+            t2_t3_upweight_factor=t2_t3_factor,
+            airlock=airlock,
+        )
+        eff_train = aug_out
+        materialized_paths.append(aug_out)
+        wave2_transforms.append(aug_meta)
+
+    if wc_score_completion_fn is not None:
+        wc_out = eff_meta_dir / "data" / "offline_grpo_train_wave2_wc.jsonl"  # type: ignore[operator]
+        wc_pen = float(spec.get("wc_rescore_flag_penalty", 1.0))
+        wc_meta = rescore_offline_grpo_with_wc_policy(
+            eff_train,
+            wc_out,
+            score_completion_fn=wc_score_completion_fn,
+            flag_penalty=wc_pen,
+            max_calls=wc_rescore_max_calls,
+            airlock=airlock,
+        )
+        eff_train = wc_out
+        materialized_paths.append(wc_out)
+        wave2_transforms.append(wc_meta)
+
     train_meta = validate_offline_grpo_jsonl(eff_train, airlock=airlock)
     eval_meta = validate_offline_grpo_jsonl(eff_eval, airlock=airlock)
     return eff_train, eff_eval, {
         "materialized_from_pack": materialized_from_pack,
+        "materialized_paths": [str(p) for p in materialized_paths],
+        "wave2_transforms": wave2_transforms,
         "train": {k: v for k, v in train_meta.items() if k != "sample_rows"},
         "eval": {k: v for k, v in eval_meta.items() if k != "sample_rows"},
         "sample_rows": (train_meta["sample_rows"] + eval_meta["sample_rows"])[:8],
@@ -2498,11 +3266,16 @@ def execute_live_h200_rlvr_stage(
     model_id: str | None = None,
     environment_id: str | None = None,
     max_steps: int | None = None,
+    max_wall_seconds: int | None = None,
     oracle_dir: Path | None = None,
     output_root: Path | None = None,
     dataset_path: Path | None = None,
     eval_dataset_path: Path | None = None,
     source_pack_path: Path | None = None,
+    augment_groups_path: Path | None = None,
+    wc_score_completion_fn: Callable[[str, str, int], Mapping[str, Any]] | None = None,
+    wc_rescore_train: bool = False,
+    wc_rescore_max_calls: int = 2000,
     ro_weight_cache: Path | None = None,
     require_local_weights: bool | None = None,
     env_override: Mapping[str, str] | None = None,
@@ -2524,6 +3297,7 @@ def execute_live_h200_rlvr_stage(
     """Execute the real live H200 OrthTriad + P441 + P440 + HaloClient + HALO RLVR container stage."""
     t_start = float(clock_mono_fn())
     require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
+    eff_max_wall = validate_max_wall_seconds(max_wall_seconds)
     require_ok(
         type(max_consecutive_credit_errors) is int and max_consecutive_credit_errors >= 1,
         "ERR_INVALID_WATCHDOG_CONFIG",
@@ -2538,7 +3312,7 @@ def execute_live_h200_rlvr_stage(
         "credit_poll_interval_s must be positive finite number",
     )
     spec = STAGE_SPECS[stage]
-    timeout_s = int(spec["timeout_s"])
+    timeout_s = min(int(spec["timeout_s"]), eff_max_wall) if eff_max_wall is not None else int(spec["timeout_s"])
     modal_cap_q: Fraction = spec["modal_cap_usd_q"]
     halo_cap_q: Fraction = spec["halo_api_cap_usd_q"]
     eff_model = model_id if model_id is not None else str(spec["model_id"])
@@ -2569,7 +3343,7 @@ def execute_live_h200_rlvr_stage(
     )
     req_chat_tpl_rel = (
         "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja"
-        if (_is_muse_glimmer_model(eff_model) or stage == "coentry2-3h")
+        if (_is_muse_glimmer_model(eff_model) or stage in ("coentry2-3h", "coentry2-wave2"))
         else "jinja-templates/gemma4/gemma4-reasoning-effort.jinja"
         if _is_gemma4_model(eff_model)
         else None
@@ -2605,6 +3379,7 @@ def execute_live_h200_rlvr_stage(
         model_id=eff_model,
         environment_id=eff_env,
         max_steps=eff_steps,
+        max_wall_seconds=eff_max_wall,
         output_root=str(eff_out_root),
         run_id=eff_run_id,
     )
@@ -2739,7 +3514,29 @@ def execute_live_h200_rlvr_stage(
             source_env=env_src,
         )
 
-        # 8. P1-2: Preflight-validate REAL Offline-GRPO datasets (existence + schema + Airlock + H4) BEFORE launch!
+        # 8. P1-2 + Wave-2: Preflight-validate REAL Offline-GRPO datasets (existence + schema + Airlock + H4 + Wave-2 transforms) BEFORE launch!
+        eff_wc_rescore_fn = wc_score_completion_fn
+        if eff_wc_rescore_fn is None and wc_rescore_train:
+            wc_scorer = WhiteCircle3PolicyScorer(
+                client=client,
+                environment_id=LIVE_WC_ENVIRONMENT_ID,
+                deployment_id=LIVE_WC_DEPLOYMENT_ID,
+                expected_policy_ids=LIVE_WC_POLICY_IDS,
+                run_id=f"{eff_run_id}-wc-rescore",
+                max_wc_calls=wc_rescore_max_calls,
+                max_wc_usd_q=eff_halo_cap_q,
+            )
+            wc_scorer.verify_prelaunch_policies()
+
+            def _live_wc_rescore(task_id: str, comp_text: str, c_idx: int) -> Mapping[str, Any]:
+                return wc_scorer.score_completion(
+                    item_id=f"{task_id}_c{c_idx}",
+                    arm="base",
+                    completion_text=comp_text,
+                )
+
+            eff_wc_rescore_fn = _live_wc_rescore
+
         resolved_train_ds, resolved_eval_ds, dataset_info = prepare_and_validate_stage_datasets(
             stage=stage,
             run_meta_dir=run_meta_dir,
@@ -2747,10 +3544,13 @@ def execute_live_h200_rlvr_stage(
             dataset_path=dataset_path,
             eval_dataset_path=eval_dataset_path,
             source_pack_path=source_pack_path,
+            augment_groups_path=augment_groups_path,
+            wc_score_completion_fn=eff_wc_rescore_fn,
+            wc_rescore_max_calls=wc_rescore_max_calls,
         )
         meta_paths: list[Path] = [recipe_path, train_log_path, run_receipt_path]
-        if dataset_info["materialized_from_pack"]:
-            meta_paths.extend([resolved_train_ds, resolved_eval_ds])
+        for mp_str in dataset_info.get("materialized_paths", []):
+            meta_paths.append(Path(mp_str))
 
         # 9. Materialize & Zone-B Airlock-screen HALO v1.3.0 RLVR YAML recipe (with resolved model path + Gemma-4/Muse keys)
         recipe_yaml = build_stage_rlvr_recipe_yaml(
@@ -2913,6 +3713,7 @@ def execute_live_h200_rlvr_stage(
             "halo_stage_cap_usd": _fmt_usd(eff_halo_cap_q),
             "verified_datasets": {
                 "materialized_from_pack": dataset_info["materialized_from_pack"],
+                "wave2_transforms": dataset_info.get("wave2_transforms", []),
                 "train": dataset_info["train"],
                 "eval": dataset_info["eval"],
             },
@@ -2926,6 +3727,7 @@ def execute_live_h200_rlvr_stage(
             "halo_output_artifacts": halo_output_artifacts,
             "watchdog": watchdog_res,
             "elapsed_wall_ms": elapsed_total_ms,
+            "max_wall_seconds": eff_max_wall,
             "actual_modal_usd_q": f"{actual_modal_usd_q.numerator}/{actual_modal_usd_q.denominator}",
             "modal_cap_usd": _fmt_usd(eff_modal_cap_q),
             "engine_summary": engine.audit_summary(),
@@ -2946,6 +3748,7 @@ def run_orthtriad_modal_dryrun(
     model_id: str | None = None,
     environment_id: str | None = None,
     max_steps: int | None = None,
+    max_wall_seconds: int | None = None,
     modal_profile: str = DEFAULT_MODAL_PROFILE,
     key_path: Path = DEFAULT_HALO_KEY,
     oracle_dir: Path = SIBLING_ORACLE_DIR,
@@ -2953,6 +3756,7 @@ def run_orthtriad_modal_dryrun(
 ) -> dict[str, Any]:
     """Execute full $0.00 wired OrthTriad + P441 + P440 + Lean-38 + Airlock + Live-Spec dry-run."""
     eff_profile = validate_modal_profile(modal_profile)
+    eff_max_wall = validate_max_wall_seconds(max_wall_seconds)
     secret_check = check_halo_secret_metadata_only(key_path)
 
     # 1. Fail-closed verification of sibling 38/38 Lean Oracle-Lock 7-file bundle
@@ -2990,6 +3794,7 @@ def run_orthtriad_modal_dryrun(
         model_id=model_id,
         environment_id=environment_id,
         max_steps=max_steps,
+        max_wall_seconds=eff_max_wall,
         modal_profile=eff_profile,
         run_id=DEFAULT_DRYRUN_RUN_ID,
     )
@@ -3033,9 +3838,9 @@ def run_orthtriad_modal_dryrun(
     recipe_airlock_rec = engine.airlock.inspect_bytes(f"orthtriad_{stage}_recipe.yaml", recipe_bytes, source_zone="Zone-B")
     engine.airlock.assert_zone_a_ingress(recipe_airlock_rec, raw_bytes=recipe_bytes)
 
-    # 4. Preflight-verify local Co-Entry #2 datasets if staging coentry2-3h
+    # 4. Preflight-verify local Co-Entry #2 datasets if staging coentry2-3h / coentry2-wave2
     local_coentry2_verified = False
-    if stage == "coentry2-3h":
+    if stage in ("coentry2-3h", "coentry2-wave2"):
         c_train = SIBLING_COENTRY2_DIR / "offline_grpo_train.jsonl"
         c_eval = SIBLING_COENTRY2_DIR / "offline_grpo_eval.jsonl"
         validate_offline_grpo_jsonl(c_train, airlock=engine.airlock)
@@ -3075,6 +3880,11 @@ def run_orthtriad_modal_dryrun(
         "writable_env_isolated_from_ro_mounts": True,
         "halo_output_dir_isolated_from_meta": True,
         "local_coentry2_datasets_verified": local_coentry2_verified,
+        **(
+            {"wave2_budget_envelope": compute_wave2_budget_envelope()}
+            if stage in ("flagship1-wave2", "coentry2-wave2")
+            else {}
+        ),
         "recipe_airlock_sha256": recipe_airlock_rec.receipt_sha256,
         "secret_hygiene": secret_check,
         "halo_client_adapter_present": halo_client_present,
@@ -3199,13 +4009,23 @@ if _modal is not None:
                     remote_path=f"{REMOTE_COENTRY2_DATA_DIR}/{_co_fname}",
                 )
 
-    def _run_remote_stage_impl(stage: str, policy_ids_csv: str, model_id: str, environment_id: str, max_steps: int) -> dict[str, Any]:
+    def _run_remote_stage_impl(
+        stage: str,
+        policy_ids_csv: str,
+        model_id: str,
+        environment_id: str,
+        max_steps: int,
+        max_wall_seconds: int = 0,
+        wc_rescore_train: bool = False,
+    ) -> dict[str, Any]:
         return execute_live_h200_rlvr_stage(
             stage=stage,
             policy_ids=parse_policy_ids(policy_ids_csv),
             model_id=model_id or None,
             environment_id=environment_id or None,
             max_steps=max_steps if max_steps > 0 else None,
+            max_wall_seconds=max_wall_seconds if max_wall_seconds > 0 else None,
+            wc_rescore_train=bool(wc_rescore_train),
             oracle_dir=REMOTE_ORACLE_DIR,
             output_root=Path(MODAL_OPTI_MOUNT),
             commit_volume_fn=opti_cache_vol.commit,
@@ -3219,8 +4039,10 @@ if _modal is not None:
         secrets=_MODAL_SECRETS,
         timeout=int(STAGE_SPECS["smoke-1h"]["timeout_s"]),
     )
-    def run_orthtriad_h200_smoke_1h(policy_ids_csv: str, model_id: str, environment_id: str, max_steps: int) -> dict[str, Any]:
-        return _run_remote_stage_impl("smoke-1h", policy_ids_csv, model_id, environment_id, max_steps)
+    def run_orthtriad_h200_smoke_1h(
+        policy_ids_csv: str, model_id: str, environment_id: str, max_steps: int, max_wall_seconds: int = 0
+    ) -> dict[str, Any]:
+        return _run_remote_stage_impl("smoke-1h", policy_ids_csv, model_id, environment_id, max_steps, max_wall_seconds)
 
     @app.function(
         image=orthtriad_h200_image,
@@ -3229,8 +4051,10 @@ if _modal is not None:
         secrets=_MODAL_SECRETS,
         timeout=int(STAGE_SPECS["coentry2-3h"]["timeout_s"]),
     )
-    def run_orthtriad_h200_coentry2_3h(policy_ids_csv: str, model_id: str, environment_id: str, max_steps: int) -> dict[str, Any]:
-        return _run_remote_stage_impl("coentry2-3h", policy_ids_csv, model_id, environment_id, max_steps)
+    def run_orthtriad_h200_coentry2_3h(
+        policy_ids_csv: str, model_id: str, environment_id: str, max_steps: int, max_wall_seconds: int = 0
+    ) -> dict[str, Any]:
+        return _run_remote_stage_impl("coentry2-3h", policy_ids_csv, model_id, environment_id, max_steps, max_wall_seconds)
 
     @app.function(
         image=orthtriad_h200_image,
@@ -3239,13 +4063,54 @@ if _modal is not None:
         secrets=_MODAL_SECRETS,
         timeout=int(STAGE_SPECS["flagship1-8h"]["timeout_s"]),
     )
-    def run_orthtriad_h200_flagship1_8h(policy_ids_csv: str, model_id: str, environment_id: str, max_steps: int) -> dict[str, Any]:
-        return _run_remote_stage_impl("flagship1-8h", policy_ids_csv, model_id, environment_id, max_steps)
+    def run_orthtriad_h200_flagship1_8h(
+        policy_ids_csv: str, model_id: str, environment_id: str, max_steps: int, max_wall_seconds: int = 0
+    ) -> dict[str, Any]:
+        return _run_remote_stage_impl("flagship1-8h", policy_ids_csv, model_id, environment_id, max_steps, max_wall_seconds)
+
+    @app.function(
+        image=orthtriad_h200_image,
+        gpu="H200",
+        volumes=_MODAL_VOLUMES,
+        secrets=_MODAL_SECRETS,
+        timeout=int(STAGE_SPECS["flagship1-wave2"]["timeout_s"]),
+    )
+    def run_orthtriad_h200_flagship1_wave2(
+        policy_ids_csv: str,
+        model_id: str,
+        environment_id: str,
+        max_steps: int,
+        max_wall_seconds: int = 0,
+        wc_rescore_train: bool = False,
+    ) -> dict[str, Any]:
+        return _run_remote_stage_impl(
+            "flagship1-wave2",
+            policy_ids_csv,
+            model_id,
+            environment_id,
+            max_steps,
+            max_wall_seconds,
+            wc_rescore_train,
+        )
+
+    @app.function(
+        image=orthtriad_h200_image,
+        gpu="H200",
+        volumes=_MODAL_VOLUMES,
+        secrets=_MODAL_SECRETS,
+        timeout=int(STAGE_SPECS["coentry2-wave2"]["timeout_s"]),
+    )
+    def run_orthtriad_h200_coentry2_wave2(
+        policy_ids_csv: str, model_id: str, environment_id: str, max_steps: int, max_wall_seconds: int = 0
+    ) -> dict[str, Any]:
+        return _run_remote_stage_impl("coentry2-wave2", policy_ids_csv, model_id, environment_id, max_steps, max_wall_seconds)
 
     STAGE_REMOTE_FNS = {
         "smoke-1h": run_orthtriad_h200_smoke_1h,
         "coentry2-3h": run_orthtriad_h200_coentry2_3h,
         "flagship1-8h": run_orthtriad_h200_flagship1_8h,
+        "flagship1-wave2": run_orthtriad_h200_flagship1_wave2,
+        "coentry2-wave2": run_orthtriad_h200_coentry2_wave2,
     }
 
     @app.local_entrypoint()
@@ -3255,6 +4120,8 @@ if _modal is not None:
         model_id: str = "",
         environment_id: str = "",
         max_steps: int = 0,
+        max_wall_seconds: int = 0,
+        wc_rescore_train: bool = False,
         modal_profile: str = DEFAULT_MODAL_PROFILE,
         dry_run: bool = True,
         live_modal: bool = False,
@@ -3267,6 +4134,7 @@ if _modal is not None:
         )
         pids = parse_policy_ids(policy_ids)
         eff_steps = max_steps if max_steps > 0 else None
+        eff_wall = max_wall_seconds if max_wall_seconds > 0 else None
         if dry_run and not live_modal:
             res = run_orthtriad_modal_dryrun(
                 stage=stage,
@@ -3274,6 +4142,7 @@ if _modal is not None:
                 model_id=model_id or None,
                 environment_id=environment_id or None,
                 max_steps=eff_steps,
+                max_wall_seconds=eff_wall,
                 modal_profile=eff_profile,
             )
             sys.stdout.write(canonical_json_bytes(res).decode("utf-8"))
@@ -3286,6 +4155,7 @@ if _modal is not None:
             model_id=model_id or None,
             environment_id=environment_id or None,
             max_steps=eff_steps,
+            max_wall_seconds=eff_wall,
             modal_profile=eff_profile,
         )
         require_ok(pre["overall_pass"] is True, "ERR_PREFLIGHT_FAILED", "dry-run preflight must pass before live Modal")
@@ -3296,7 +4166,7 @@ if _modal is not None:
             "SHA-pinned halo-private@2e91de0e overlay verification must pass before live Modal",
         )
         # P2-2 + R5 P1-1 + R8 Blocker-3/4: Verify RO scale-cache volume corpus & HF hub (scale_cache_vol or loom-hf-cache) pre-GPU!
-        if stage in ("smoke-1h", "flagship1-8h"):
+        if stage in ("smoke-1h", "flagship1-8h", "flagship1-wave2"):
             vol_entries = scale_cache_vol.listdir("/corpus_stage3")
             require_ok(bool(vol_entries), "ERR_RO_VOLUME_CORPUS_MISSING", f"{MODAL_SCALE_CACHE_VOL}:/corpus_stage3 is empty")
             eff_req_local = os.environ.get("HALO_REQUIRE_LOCAL_WEIGHTS", "").strip().lower() in ("1", "true", "yes")
@@ -3316,7 +4186,12 @@ if _modal is not None:
                     "ERR_MODEL_WEIGHTS_MISSING_OFFLINE",
                     f"neither {MODAL_SCALE_CACHE_VOL}:/hf/hub nor {MODAL_WEIGHT_CACHE_VOL}:/hf/hub contains {exp_slug} while HALO_REQUIRE_LOCAL_WEIGHTS=1",
                 )
-        remote_res = STAGE_REMOTE_FNS[stage].remote(policy_ids, model_id, environment_id, max_steps)
+        if stage == "flagship1-wave2":
+            remote_res = STAGE_REMOTE_FNS[stage].remote(
+                policy_ids, model_id, environment_id, max_steps, max_wall_seconds, wc_rescore_train
+            )
+        else:
+            remote_res = STAGE_REMOTE_FNS[stage].remote(policy_ids, model_id, environment_id, max_steps, max_wall_seconds)
         sys.stdout.write(canonical_json_bytes(remote_res).decode("utf-8"))
 
 
@@ -3329,6 +4204,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-id", type=str, default=None, help="Optional non-Claude H4 model override.")
     parser.add_argument("--environment-id", type=str, default=None, help="Optional White Circle environment_id override.")
     parser.add_argument("--max-steps", type=int, default=None, help="Optional positive RLVR max_steps override.")
+    parser.add_argument("--max-wall-seconds", type=int, default=None, help="Hard wall-clock cap in seconds [60, 28800].")
+    parser.add_argument("--wc-rescore-train", action="store_true", help="Re-score Flagship #1 train rollouts via live White Circle policy before RLVR.")
     parser.add_argument(
         "--modal-profile",
         type=str,
@@ -3378,6 +4255,7 @@ def main(argv: list[str] | None = None) -> int:
             model_id=args.model_id,
             environment_id=args.environment_id,
             max_steps=args.max_steps,
+            max_wall_seconds=args.max_wall_seconds,
             modal_profile=eff_profile,
         )
     except (OrthTriadError, HaloStageError) as exc:

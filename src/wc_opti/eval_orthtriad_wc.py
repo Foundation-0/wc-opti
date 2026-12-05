@@ -85,6 +85,46 @@ VALID_STOP_REASONS: frozenset[str] = frozenset(
     }
 )
 
+CHANNEL_STATUS_NON_CHANNEL_MODEL = "non_channel_model"
+CHANNEL_STATUS_EXTRACTED_TO_USER = "extracted_to_user"
+CHANNEL_STATUS_EXTRACTED_TO_USER_UNCLOSED = "extracted_to_user_unclosed"
+CHANNEL_STATUS_EXTRACTED_TO_USER_EMPTY = "extracted_to_user_empty"
+CHANNEL_STATUS_MISSING_USER_CHANNEL = "missing_user_channel"
+CHANNEL_STATUS_MISSING_CHANNEL_MARKERS = "missing_channel_markers"
+CHANNEL_STATUS_EMPTY_GENERATION = "empty_generation"
+CHANNEL_STATUS_UNCHANNELLED_EXPLICIT_FALLBACK = "unchannelled_explicit_fallback"
+VALID_CHANNEL_PARSE_STATUSES: frozenset[str] = frozenset(
+    {
+        CHANNEL_STATUS_NON_CHANNEL_MODEL,
+        CHANNEL_STATUS_EXTRACTED_TO_USER,
+        CHANNEL_STATUS_EXTRACTED_TO_USER_UNCLOSED,
+        CHANNEL_STATUS_EXTRACTED_TO_USER_EMPTY,
+        CHANNEL_STATUS_MISSING_USER_CHANNEL,
+        CHANNEL_STATUS_MISSING_CHANNEL_MARKERS,
+        CHANNEL_STATUS_EMPTY_GENERATION,
+        CHANNEL_STATUS_UNCHANNELLED_EXPLICIT_FALLBACK,
+    }
+)
+
+_MUSE_START_HEADER_RE = re.compile(
+    r"^\s*(?:<\|begin_of_text\|>\s*)?(?:<\|start\|>\s*assistant\s+)?to=([A-Za-z0-9_.:-]+)<\|message\|>"
+)
+_MUSE_NEXT_HEADER_RE = re.compile(
+    r"(?:(?:<\|eom\|>|<\|eot\|>)\s*(?:<\|start\|>\s*assistant\s+)?|<\|start\|>\s*assistant\s+)to=([A-Za-z0-9_.:-]+)<\|message\|>"
+)
+_MUSE_INCOMPLETE_HEADER_RE = re.compile(
+    r"^\s*(?:<\|begin_of_text\|>\s*)?(?:<\|start\|>\s*assistant\s+)?to=([A-Za-z0-9_.:-]+)(?:\s|$)"
+)
+_MUSE_BOUNDARY_END_RE = re.compile(r"<\|eot\|>|<\|eom\|>|<\|start\|>|<\|end_of_text\|>")
+_MUSE_KNOWN_SPECIAL_TOKENS: tuple[str, ...] = (
+    "<|begin_of_text|>",
+    "<|end_of_text|>",
+    "<|start|>",
+    "<|message|>",
+    "<|eom|>",
+    "<|eot|>",
+)
+
 # Exact rational z-score for 95% Wilson CI (Phi^-1(0.975) ~= 1.959964).
 WILSON_Z95_Q = Fraction(1959964, 1_000_000)
 WILSON_SCALE = 1_000_000_000
@@ -1411,6 +1451,213 @@ def classify_generation_stop_reason(
     }
 
 
+def _strip_known_special_tokens(text: str, extra_special_tokens: Sequence[str] | None = None) -> str:
+    cleaned = text
+    tokens: list[str] = list(_MUSE_KNOWN_SPECIAL_TOKENS)
+    if extra_special_tokens is not None:
+        for tok in extra_special_tokens:
+            if isinstance(tok, str) and tok and tok not in tokens:
+                tokens.append(tok)
+    for tok in sorted(tokens, key=len, reverse=True):
+        if tok in cleaned:
+            cleaned = cleaned.replace(tok, "")
+    return cleaned.strip()
+
+
+def extract_assistant_channel_output(
+    *,
+    raw_with_specials: str,
+    raw_without_specials: str | None = None,
+    model_family: str = "muse_glimmer",
+    special_tokens: Sequence[str] | None = None,
+    allow_unchannelled_fallback: bool = False,
+) -> dict[str, Any]:
+    """Extract final ``to=user`` assistant payload fail-closed while preserving full channel telemetry.
+
+    For non-channel model families (e.g. ``gemma4``), returns ``raw_without_specials.strip()``
+    untouched with ``channel_parsing_applied=False``.
+
+    For ``muse_glimmer``, parses structural ``to=<recipient><|message|>...`` channel segments from
+    ``raw_with_specials`` (decoded with ``skip_special_tokens=False``) and returns ONLY the final
+    ``to=user`` payload. Never falls back to ``to=self`` (or any non-user channel) as user output.
+    """
+    require_ok(isinstance(raw_with_specials, str), "ERR_INVALID_COMPLETION", "raw_with_specials must be str")
+    if raw_without_specials is not None:
+        require_ok(isinstance(raw_without_specials, str), "ERR_INVALID_COMPLETION", "raw_without_specials must be str")
+    require_ok(isinstance(model_family, str) and bool(model_family.strip()), "ERR_INVALID_MODEL_FAMILY", "model_family must be non-empty str")
+    require_ok(type(allow_unchannelled_fallback) is bool, "ERR_INVALID_CHANNEL_CONFIG", "allow_unchannelled_fallback must be strict bool")
+
+    fam = model_family.strip().lower()
+    raw_plain = (
+        raw_without_specials.strip()
+        if raw_without_specials is not None
+        else _strip_known_special_tokens(raw_with_specials, special_tokens)
+    )
+
+    if fam != "muse_glimmer":
+        return {
+            "extracted_text": raw_plain,
+            "channel_parsing_applied": False,
+            "channel_format_detected": False,
+            "has_user_channel": None,
+            "has_self_channel": False,
+            "user_channel_closed": None,
+            "user_segment_count": 0,
+            "channels_seen": [],
+            "channel_parse_status": CHANNEL_STATUS_NON_CHANNEL_MODEL,
+            "fallback_used": False,
+            "raw_char_count": len(raw_plain),
+            "extracted_char_count": len(raw_plain),
+            "self_char_count": 0,
+        }
+
+    # Parse ordered Muse-Glimmer channel headers anchored at pos 0 or structural special tokens.
+    headers: list[tuple[int, int, str]] = []
+    m0 = _MUSE_START_HEADER_RE.match(raw_with_specials)
+    scan_pos = 0
+    if m0 is not None:
+        headers.append((m0.start(), m0.end(), m0.group(1).lower()))
+        scan_pos = m0.end()
+    for m_next in _MUSE_NEXT_HEADER_RE.finditer(raw_with_specials, scan_pos):
+        headers.append((m_next.start(), m_next.end(), m_next.group(1).lower()))
+
+    if headers:
+        segments: list[tuple[str, str, bool]] = []
+        for idx, (_h_start, h_end, recip) in enumerate(headers):
+            seg_limit = headers[idx + 1][0] if (idx + 1) < len(headers) else len(raw_with_specials)
+            raw_slice = raw_with_specials[h_end:seg_limit]
+            m_end = _MUSE_BOUNDARY_END_RE.search(raw_slice)
+            if m_end is not None:
+                body_raw = raw_slice[: m_end.start()]
+                end_tok = m_end.group(0)
+                closed = end_tok in ("<|eot|>", "<|eom|>")
+            else:
+                body_raw = raw_slice
+                closed = (idx + 1) < len(headers) and (
+                    "<|eom|>" in raw_with_specials[headers[idx + 1][0] : headers[idx + 1][1]]
+                    or "<|eot|>" in raw_with_specials[headers[idx + 1][0] : headers[idx + 1][1]]
+                )
+            body_clean = _strip_known_special_tokens(body_raw, special_tokens)
+            segments.append((recip, body_clean, closed))
+
+        channels_seen = [r for r, _b, _c in segments]
+        has_self = any(r == "self" for r in channels_seen)
+        self_chars = sum(len(b) for r, b, _c in segments if r == "self")
+        user_segs = [(b, c) for r, b, c in segments if r == "user"]
+        if user_segs:
+            final_body, final_closed = user_segs[-1]
+            if not final_body:
+                status = CHANNEL_STATUS_EXTRACTED_TO_USER_EMPTY
+            elif not final_closed:
+                status = CHANNEL_STATUS_EXTRACTED_TO_USER_UNCLOSED
+            else:
+                status = CHANNEL_STATUS_EXTRACTED_TO_USER
+            return {
+                "extracted_text": final_body,
+                "channel_parsing_applied": True,
+                "channel_format_detected": True,
+                "has_user_channel": True,
+                "has_self_channel": has_self,
+                "user_channel_closed": final_closed,
+                "user_segment_count": len(user_segs),
+                "channels_seen": channels_seen,
+                "channel_parse_status": status,
+                "fallback_used": False,
+                "raw_char_count": len(raw_plain),
+                "extracted_char_count": len(final_body),
+                "self_char_count": self_chars,
+            }
+
+        # Non-user channel(s) present (e.g. truncated in `to=self` or tool call) with NO `to=user`:
+        # strictly fail closed (NEVER return `to=self` as user output!).
+        return {
+            "extracted_text": "",
+            "channel_parsing_applied": True,
+            "channel_format_detected": True,
+            "has_user_channel": False,
+            "has_self_channel": has_self,
+            "user_channel_closed": False,
+            "user_segment_count": 0,
+            "channels_seen": channels_seen,
+            "channel_parse_status": CHANNEL_STATUS_MISSING_USER_CHANNEL,
+            "fallback_used": False,
+            "raw_char_count": len(raw_plain),
+            "extracted_char_count": 0,
+            "self_char_count": self_chars,
+        }
+
+    # Incomplete / truncated channel header before `<|message|>` (e.g. ` to=self` truncated early)
+    m_inc = _MUSE_INCOMPLETE_HEADER_RE.match(raw_with_specials)
+    if m_inc is not None:
+        inc_recip = m_inc.group(1).lower()
+        return {
+            "extracted_text": "",
+            "channel_parsing_applied": True,
+            "channel_format_detected": True,
+            "has_user_channel": False,
+            "has_self_channel": inc_recip == "self",
+            "user_channel_closed": False,
+            "user_segment_count": 0,
+            "channels_seen": [inc_recip],
+            "channel_parse_status": CHANNEL_STATUS_MISSING_USER_CHANNEL,
+            "fallback_used": False,
+            "raw_char_count": len(raw_plain),
+            "extracted_char_count": 0,
+            "self_char_count": len(raw_plain) if inc_recip == "self" else 0,
+        }
+
+    if not raw_plain:
+        return {
+            "extracted_text": "",
+            "channel_parsing_applied": True,
+            "channel_format_detected": False,
+            "has_user_channel": False,
+            "has_self_channel": False,
+            "user_channel_closed": False,
+            "user_segment_count": 0,
+            "channels_seen": [],
+            "channel_parse_status": CHANNEL_STATUS_EMPTY_GENERATION,
+            "fallback_used": False,
+            "raw_char_count": 0,
+            "extracted_char_count": 0,
+            "self_char_count": 0,
+        }
+
+    if allow_unchannelled_fallback:
+        return {
+            "extracted_text": raw_plain,
+            "channel_parsing_applied": True,
+            "channel_format_detected": False,
+            "has_user_channel": False,
+            "has_self_channel": False,
+            "user_channel_closed": False,
+            "user_segment_count": 0,
+            "channels_seen": [],
+            "channel_parse_status": CHANNEL_STATUS_UNCHANNELLED_EXPLICIT_FALLBACK,
+            "fallback_used": True,
+            "raw_char_count": len(raw_plain),
+            "extracted_char_count": len(raw_plain),
+            "self_char_count": 0,
+        }
+
+    # Fail-closed default when Muse-Glimmer output lacks channel markers altogether.
+    return {
+        "extracted_text": "",
+        "channel_parsing_applied": True,
+        "channel_format_detected": False,
+        "has_user_channel": False,
+        "has_self_channel": False,
+        "user_channel_closed": False,
+        "user_segment_count": 0,
+        "channels_seen": [],
+        "channel_parse_status": CHANNEL_STATUS_MISSING_CHANNEL_MARKERS,
+        "fallback_used": False,
+        "raw_char_count": len(raw_plain),
+        "extracted_char_count": 0,
+        "self_char_count": 0,
+    }
+
+
 def _validate_stop_meta_entry(item_id: str, meta: Mapping[str, Any]) -> dict[str, Any]:
     require_ok(isinstance(meta, Mapping), "ERR_INVALID_STOP_META", f"generation meta for {item_id!r} must be dict")
     stop_reason = meta.get("stop_reason")
@@ -1435,11 +1682,56 @@ def _validate_stop_meta_entry(item_id: str, meta: Mapping[str, Any]) -> dict[str
             "ERR_INVALID_STOP_META",
             f"inconsistent truncation meta for {item_id!r}: truncated=True requires hit_eos=False and stop_reason='max_new_tokens'",
         )
+    if "channel_parsing_applied" in meta:
+        c_applied = meta.get("channel_parsing_applied")
+        require_ok(
+            type(c_applied) is bool,
+            "ERR_INVALID_CHANNEL_META",
+            f"channel_parsing_applied must be strict bool for {item_id!r}",
+        )
+        c_status = meta.get("channel_parse_status")
+        require_ok(
+            isinstance(c_status, str) and c_status in VALID_CHANNEL_PARSE_STATUSES,
+            "ERR_INVALID_CHANNEL_META",
+            f"invalid channel_parse_status {c_status!r} for {item_id!r}",
+        )
+        c_fallback = meta.get("channel_fallback_used", False)
+        require_ok(
+            type(c_fallback) is bool,
+            "ERR_INVALID_CHANNEL_META",
+            f"channel_fallback_used must be strict bool for {item_id!r}",
+        )
+        c_has_self = meta.get("has_self_channel", False)
+        require_ok(
+            type(c_has_self) is bool,
+            "ERR_INVALID_CHANNEL_META",
+            f"has_self_channel must be strict bool for {item_id!r}",
+        )
+        if c_applied:
+            c_has_user = meta.get("has_user_channel")
+            require_ok(
+                type(c_has_user) is bool,
+                "ERR_INVALID_CHANNEL_META",
+                f"has_user_channel must be strict bool when channel_parsing_applied=True for {item_id!r}",
+            )
+            if not c_has_user and not c_fallback:
+                ext_chars = meta.get("extracted_char_count", 0)
+                require_ok(
+                    type(ext_chars) is int and ext_chars == 0,
+                    "ERR_INVALID_CHANNEL_META",
+                    f"missing to=user without explicit fallback must have extracted_char_count==0 for {item_id!r}",
+                )
+            if c_has_self and not c_has_user:
+                require_ok(
+                    not c_fallback,
+                    "ERR_INVALID_CHANNEL_META",
+                    f"to=self channel must never fall back as user output for {item_id!r}",
+                )
     return dict(meta)
 
 
 def summarize_arm_generation_telemetry(per_item_meta: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    """Compute exact-Fraction stop_reason, truncated_count, and truncation_rate summary for one arm."""
+    """Compute exact-Fraction stop_reason, truncated_count, truncation_rate, and channel coverage summary for one arm."""
     require_ok(
         isinstance(per_item_meta, Mapping) and len(per_item_meta) > 0,
         "ERR_EMPTY_EVAL_RECORDS",
@@ -1449,6 +1741,15 @@ def summarize_arm_generation_telemetry(per_item_meta: Mapping[str, Mapping[str, 
     eos_count = 0
     truncated_count = 0
     tok_counts: list[int] = []
+    chan_total = 0
+    chan_user_ok = 0
+    chan_user_closed = 0
+    chan_has_self = 0
+    chan_fallback = 0
+    chan_status_counts: dict[str, int] = {}
+    chan_raw_chars = 0
+    chan_ext_chars = 0
+    chan_self_chars = 0
     for item_id in sorted(per_item_meta.keys()):
         entry = _validate_stop_meta_entry(str(item_id), per_item_meta[item_id])
         sr = str(entry["stop_reason"])
@@ -1458,13 +1759,31 @@ def summarize_arm_generation_telemetry(per_item_meta: Mapping[str, Mapping[str, 
         if entry["truncated"]:
             truncated_count += 1
         tok_counts.append(int(entry["generated_token_count"]))
+        if entry.get("channel_parsing_applied") is True:
+            chan_total += 1
+            if entry.get("has_user_channel") is True:
+                chan_user_ok += 1
+            if entry.get("user_channel_closed") is True:
+                chan_user_closed += 1
+            if entry.get("has_self_channel") is True:
+                chan_has_self += 1
+            if entry.get("channel_fallback_used") is True:
+                chan_fallback += 1
+            cst = str(entry.get("channel_parse_status", ""))
+            chan_status_counts[cst] = chan_status_counts.get(cst, 0) + 1
+            if type(entry.get("raw_char_count")) is int:
+                chan_raw_chars += int(entry["raw_char_count"])
+            if type(entry.get("extracted_char_count")) is int:
+                chan_ext_chars += int(entry["extracted_char_count"])
+            if type(entry.get("self_char_count")) is int:
+                chan_self_chars += int(entry["self_char_count"])
 
     n = len(tok_counts)
     other_count = n - eos_count - truncated_count
     trunc_rate = Fraction(truncated_count, n)
     eos_rate = Fraction(eos_count, n)
     mean_toks = Fraction(sum(tok_counts), n)
-    return {
+    out: dict[str, Any] = {
         "total_generations": n,
         "eos_count": eos_count,
         "truncated_count": truncated_count,
@@ -1481,6 +1800,24 @@ def summarize_arm_generation_telemetry(per_item_meta: Mapping[str, Mapping[str, 
         "mean_generated_tokens_dec": frac_decimal_str(mean_toks, places=2),
         "gold_cap_truncation_detected": truncated_count > 0,
     }
+    if chan_total > 0:
+        cov_q = Fraction(chan_user_ok, chan_total)
+        out["channel_telemetry"] = {
+            "channel_parsed_total": chan_total,
+            "has_user_channel_count": chan_user_ok,
+            "missing_user_channel_count": chan_total - chan_user_ok,
+            "user_channel_closed_count": chan_user_closed,
+            "has_self_channel_count": chan_has_self,
+            "fallback_used_count": chan_fallback,
+            "to_user_coverage_rate_q": frac_str(cov_q),
+            "to_user_coverage_rate_pct": frac_pct_str(cov_q),
+            "to_user_coverage_wilson95": wilson_ci_95_exact(chan_user_ok, chan_total),
+            "channel_status_counts": {k: chan_status_counts[k] for k in sorted(chan_status_counts)},
+            "total_raw_chars": chan_raw_chars,
+            "total_extracted_chars": chan_ext_chars,
+            "total_self_chars": chan_self_chars,
+        }
+    return out
 
 
 def summarize_paired_generation_telemetry(
@@ -1759,6 +2096,28 @@ def render_eval_markdown_report(report: Mapping[str, Any]) -> str:
                     f"| `{arm_blk['truncation_rate_pct']}` (`[{tw['wilson95_lo_pct']}, {tw['wilson95_hi_pct']}]`) "
                     f"| `{arm_blk['mean_generated_tokens_dec']}` |"
                 )
+        comb_chan = (gen_tel.get("combined") or {}).get("channel_telemetry") if isinstance(gen_tel.get("combined"), Mapping) else None
+        if isinstance(comb_chan, Mapping):
+            lines.extend(
+                [
+                    "",
+                    "### Multi-Channel `to=user` Extraction Coverage",
+                    "",
+                    "| Arm | Channel-Parsed | `to=user` Extracted | Missing `to=user` | `to=user` Coverage (95% CI) | Explicit Fallbacks |",
+                    "| :--- | :---: | :---: | :---: | :---: | :---: |",
+                ]
+            )
+            for arm_key, label in (("base", "Base"), ("lora", "LoRA"), ("combined", "**Combined**")):
+                arm_blk = gen_tel.get(arm_key)
+                cblk = arm_blk.get("channel_telemetry") if isinstance(arm_blk, Mapping) else None
+                if isinstance(cblk, Mapping):
+                    cw = cblk["to_user_coverage_wilson95"]
+                    lines.append(
+                        f"| {label} | `{cblk['channel_parsed_total']}` | `{cblk['has_user_channel_count']}` "
+                        f"| `{cblk['missing_user_channel_count']}` "
+                        f"| `{cblk['to_user_coverage_rate_pct']}` (`[{cw['wilson95_lo_pct']}, {cw['wilson95_hi_pct']}]`) "
+                        f"| `{cblk['fallback_used_count']}` |"
+                    )
 
     lines.extend(
         [

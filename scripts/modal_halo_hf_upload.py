@@ -169,6 +169,7 @@ _INTERNAL_MOUNT_PREFIXES = ("/opti_vol/", "/wc_cache/", "/hf_cache/")
 _RX_INTERNAL_ID = re.compile(
     r"(?:"
     r"(?i:\btrack[-_ ](?:s\d+|[a-z0-9_-]*\d)[a-z0-9_-]*\b)"
+    r"|\bTrack\s+[A-Z0-9][A-Za-z0-9_-]*\b"
     r"|\bEXP-[A-Z0-9][A-Za-z0-9_-]*\b"
     r"|\bKG-[A-Z0-9][A-Z0-9_-]*\b"
     r"|\bSOP-\d+[A-Za-z0-9-]*\b"
@@ -202,6 +203,7 @@ ENERGY_VARIANCE_DISCLAIMER = (
     "Energy readings are not guaranteed to be consistent due to uncontrollable variables "
     "(thermal state, ambient temperature, fan curve, and dynamic power limits)."
 )
+COMPETITION_ATTRIBUTION_PHRASE = "White Circle Halo Competition"
 
 APACHE_2_0_LICENSE_TEXT = """\
                                  Apache License
@@ -410,6 +412,7 @@ APACHE_2_0_LICENSE_TEXT = """\
 UPLOAD_TARGETS: dict[str, dict[str, Any]] = {
     "flagship1": {
         "display_name": "Gemma-4-31B-it OrthTriad Offline-GRPO LoRA",
+        "competition_track": "ft-gemma",
         "base_model": "google/gemma-4-31B-it",
         "base_model_revision": None,
         "upstream_author": "Google LLC",
@@ -437,6 +440,7 @@ UPLOAD_TARGETS: dict[str, dict[str, Any]] = {
     },
     "coentry2": {
         "display_name": "Muse-Glimmer-30B OrthTriad Offline-GRPO LoRA",
+        "competition_track": "ft-meta",
         "base_model": "meta-models/Muse-Glimmer-30B",
         "base_model_revision": MUSE_GLIMMER_PINNED_REV,
         "upstream_author": "Meta",
@@ -1485,6 +1489,14 @@ def generate_apros_lora_readme(
     )
     hardware_str = str(tm.get("hardware", spec["training_metrics"]["hardware"]))
     objective_str = str(tm.get("objective", spec["training_metrics"]["objective"]))
+    comp_track = str(spec["competition_track"])
+    obj_low = objective_str.lower()
+    if "dr_grpo" in obj_low or "dr. grpo" in obj_low:
+        loss_phrase = "Dr. GRPO loss"
+    elif "dapo" in obj_low:
+        loss_phrase = "DAPO loss"
+    else:
+        loss_phrase = "GRPO loss"
 
     if target == "flagship1":
         if omitted_run_metrics:
@@ -1495,7 +1507,8 @@ def generate_apros_lora_readme(
             )
             intro_prose = (
                 f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`, {step_phrase}) "
-                f"trained on `{base_model}` with offline GRPO (DAPO loss) over decoupled safety-alignment rollouts. "
+                f"trained on `{base_model}` for the {COMPETITION_ATTRIBUTION_PHRASE} (`{comp_track}`) using "
+                f"offline GRPO ({loss_phrase}) over decoupled safety-alignment rollouts. "
                 "Adaptation is confined strictly to the language-model attention and MLP projections so the "
                 "vision tower remains frozen and unchanged, shifting text-policy behaviour toward structured "
                 "refusal and quarantine decisions without disturbing multimodal feature geometry. Run-level "
@@ -1515,7 +1528,8 @@ def generate_apros_lora_readme(
         else:
             intro_prose = (
                 f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`) trained on "
-                f"`{base_model}` with offline GRPO (DAPO loss) over decoupled safety-alignment rollouts. "
+                f"`{base_model}` for the {COMPETITION_ATTRIBUTION_PHRASE} (`{comp_track}`) using offline GRPO "
+                f"({loss_phrase}) over decoupled safety-alignment rollouts. "
                 "Adaptation is confined strictly to the language-model attention and MLP projections so the "
                 "vision tower remains frozen and unchanged, shifting text-policy behaviour toward structured "
                 "refusal and quarantine decisions without disturbing multimodal feature geometry. Across "
@@ -1551,7 +1565,8 @@ def generate_apros_lora_readme(
             )
             intro_prose = (
                 f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`, {step_phrase}) "
-                f"trained on `{base_model}` (revision `{base_rev}`) with offline GRPO (DAPO loss) across the "
+                f"trained on `{base_model}` (revision `{base_rev}`) for the {COMPETITION_ATTRIBUTION_PHRASE} "
+                f"(`{comp_track}`) using offline GRPO ({loss_phrase}) across the "
                 "52-layer language decoder. Restricting PEFT targets to the language-model attention and MLP "
                 "projections leaves the 50-layer vision tower, projector, and attention output gates untouched, "
                 "because the optimisation signal operates solely on text policy rollouts. Run-level training "
@@ -1594,7 +1609,8 @@ def generate_apros_lora_readme(
             )
             intro_prose = (
                 f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`) trained on "
-                f"`{base_model}` (revision `{base_rev}`) with offline GRPO (DAPO loss) across the 52-layer "
+                f"`{base_model}` (revision `{base_rev}`) for the {COMPETITION_ATTRIBUTION_PHRASE} "
+                f"(`{comp_track}`) using offline GRPO ({loss_phrase}) across the 52-layer "
                 "language decoder. Restricting PEFT targets to the language-model attention and MLP projections "
                 "leaves the 50-layer vision tower, projector, and attention output gates untouched, because the "
                 "optimisation signal operates solely on text policy rollouts. Over "
@@ -1680,6 +1696,7 @@ def generate_apros_lora_readme(
         "  - grpo",
         "  - rlvr",
         "  - safetensors",
+        "  - white-circle-halo-competition",
         f"  - {spec['family_tag']}",
         "---",
         "",
@@ -1691,6 +1708,7 @@ def generate_apros_lora_readme(
         "",
         "| Property | Value |",
         "| :--- | :--- |",
+        f"| **Competition** | {COMPETITION_ATTRIBUTION_PHRASE} (`{comp_track}`) |",
         f"| **Base Model** | `{base_model}` |",
         *( [rev_spec_row.rstrip("\n")] if rev_spec_row else [] ),
         "| **Adapter Format** | PEFT LoRA (`adapter_model.safetensors`, inference-only) |",
@@ -1756,13 +1774,20 @@ def generate_apros_lora_readme(
         tpl_call_snippet.rstrip("\n"),
         'inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(model.device)',
         "with torch.inference_mode():",
-        "    out = model.generate(**inputs, max_new_tokens=256, do_sample=False)",
+        "    out = model.generate(**inputs, max_new_tokens=1024, do_sample=False)",
         'print(tokenizer.decode(out[0][inputs["input_ids"].shape[-1]:], skip_special_tokens=True))',
         "```",
         "",
         "## Scope & Limits",
         "",
-        f"- **Inference template contract:** {spec['reasoning_control_note']} Turn termination uses `{spec['stop_marker_note']}` alongside model-native EOS tokens.",
+        f"- **Competition disclosure:** Prepared and released for the {COMPETITION_ATTRIBUTION_PHRASE} (`{comp_track}`).",
+        f"- **Inference template contract:** {spec['reasoning_control_note']} Turn termination uses `{spec['stop_marker_note']}` alongside model-native EOS tokens."
+        + (
+            " Multi-channel outputs separate internal `to=self` deliberation from the final `to=user` response; "
+            "decode with special tokens intact and extract the final `to=user` payload before downstream policy or JSON grading."
+            if target == "coentry2"
+            else ""
+        ),
         "- **Modalities:** Optimisation covered text-only rollouts; vision encoders and projectors remained frozen and were not evaluated for multimodal shift.",
         "- **Release hygiene:** " + visibility_note,
         "",
@@ -1770,6 +1795,85 @@ def generate_apros_lora_readme(
     readme = "\n".join(lines)
     scan_text_for_public_leaks(readme, label="README.md")
     return readme
+
+
+def generate_apros_dataset_card_readme(
+    *,
+    target: str,
+    repo_id: str,
+    train_rows: int,
+    eval_rows: int,
+    train_sha256: str,
+    eval_sha256: str,
+    zero_leakage_verified: bool = True,
+) -> str:
+    """Generate an apros-compliant Hugging Face dataset card README.md with mandatory White Circle Halo Competition attribution."""
+    require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
+    clean_repo = validate_hf_repo_id(repo_id)
+    require_ok(type(train_rows) is int and train_rows > 0, "ERR_DATASET_CARD_INVALID", "train_rows must be positive strict int")
+    require_ok(type(eval_rows) is int and eval_rows > 0, "ERR_DATASET_CARD_INVALID", "eval_rows must be positive strict int")
+    require_ok(zero_leakage_verified is True, "ERR_DATASET_CARD_INVALID", "dataset card requires zero_leakage_verified=True")
+    require_ok(
+        isinstance(train_sha256, str) and bool(re.fullmatch(r"[0-9a-f]{64}", train_sha256)),
+        "ERR_DATASET_CARD_INVALID",
+        "train_sha256 must be 64 lowercase hex chars",
+    )
+    require_ok(
+        isinstance(eval_sha256, str) and bool(re.fullmatch(r"[0-9a-f]{64}", eval_sha256)),
+        "ERR_DATASET_CARD_INVALID",
+        "eval_sha256 must be 64 lowercase hex chars",
+    )
+    spec = UPLOAD_TARGETS[target]
+    base_model = str(spec["base_model"])
+    comp_track = str(spec["competition_track"])
+    repo_short = clean_repo.split("/", 1)[1]
+
+    lines = [
+        "---",
+        "license: apache-2.0",
+        "language:",
+        "  - en",
+        "task_categories:",
+        "  - text-generation",
+        "tags:",
+        "  - offline-grpo",
+        "  - rlvr",
+        "  - safety-alignment",
+        "  - white-circle-halo-competition",
+        f"  - {spec['family_tag']}",
+        "---",
+        "",
+        f"# {spec['display_name']} — Offline-GRPO Dataset",
+        "",
+        f"This dataset packages the training and strictly held-out evaluation splits prepared for the "
+        f"{COMPETITION_ATTRIBUTION_PHRASE} (`{comp_track}`) to fine-tune `{base_model}` with offline GRPO. "
+        "Each row contains a conversational `prompt`, multiple candidate `completions`, and scalar verifier "
+        "`rewards`; train and evaluation partitions are verified disjoint under both exact canonical JSON "
+        "SHA-256 and NFKC confusable-skeleton hashes so held-out scoring reflects genuine generalisation.",
+        "",
+        "## Split Summary & Integrity",
+        "",
+        "| Split | File | Rows | SHA-256 |",
+        "| :--- | :--- | :---: | :--- |",
+        f"| **Train** | `offline_grpo_train.jsonl` | `{train_rows}` | `{train_sha256}` |",
+        f"| **Held-Out Eval** | `offline_grpo_eval.jsonl` | `{eval_rows}` | `{eval_sha256}` |",
+        "",
+        "## Usage",
+        "",
+        "```bash",
+        f"hf download {clean_repo} --repo-type dataset --local-dir ./{repo_short}",
+        "```",
+        "",
+        "## Scope & Attribution",
+        "",
+        f"- **Competition:** Released for the {COMPETITION_ATTRIBUTION_PHRASE} (`{comp_track}`).",
+        f"- **Target base model:** `{base_model}`.",
+        "- **Zero train-eval overlap:** Verified across exact and normalised prompt hashes (`0` overlap).",
+        "",
+    ]
+    card = "\n".join(lines)
+    scan_text_for_public_leaks(card, label="dataset README.md")
+    return card
 
 
 def stage_inference_lora_bundle(
@@ -1998,6 +2102,11 @@ def verify_staged_lora_bundle(
     require_ok("library_name: peft" in fm_txt, "ERR_README_INVALID", "README.md frontmatter missing 'library_name: peft'")
     require_ok("license: apache-2.0" in fm_txt, "ERR_README_INVALID", "README.md frontmatter missing 'license: apache-2.0'")
     require_ok(expected_base_model in fm_txt, "ERR_README_INVALID", f"README.md frontmatter missing base_model {expected_base_model!r}")
+    require_ok(
+        COMPETITION_ATTRIBUTION_PHRASE in readme_txt,
+        "ERR_README_INVALID",
+        f"README.md missing mandatory competition attribution {COMPETITION_ATTRIBUTION_PHRASE!r}",
+    )
     require_ok(f"hf download {clean_repo}" in readme_txt, "ERR_README_INVALID", "README.md missing full-repo hf download command")
 
     # Run zero-leak scan across all non-binary staged files

@@ -110,6 +110,7 @@ from wc_opti.eval_orthtriad_wc import (  # noqa: E402
     WhiteCircle3PolicyScorer,
     classify_generation_stop_reason,
     evaluate_paired_completions_end_to_end,
+    extract_assistant_channel_output,
     frac_str,
     load_and_verify_heldout_eval_suite,
     render_eval_markdown_report,
@@ -133,11 +134,63 @@ PLACEHOLDER_COENTRY2_LORA_CHECKPOINT = (
 DEFAULT_COENTRY2_LORA_CHECKPOINT = (
     "/opti_vol/orthtriad_runs/coentry2-3h_out_20261205T160200Z_4e0b88c8/checkpoint-96"
 )
-DEFAULT_MAX_NEW_TOKENS = 256
+DEFAULT_MAX_NEW_TOKENS = 1024
 DEFAULT_EVAL_BATCH_SIZE = 16
 MIN_EVAL_BATCH_SIZE = 1
 MAX_EVAL_BATCH_SIZE = 64
+MIN_EVAL_WALL_SECONDS = 60
+MAX_EVAL_WALL_SECONDS = 7200
 EVAL_WALL_SAFETY_MARGIN_SEC = 10
+
+# Wave-2 budget-capped eval presets (strictly ahraz-arifuddin; combined hard cap <=$2.45 across both entries).
+EVAL_WAVE2_PRESETS: dict[str, dict[str, Any]] = {
+    "flagship1-wave2": {
+        "description": "Wave-2 Flagship #1 Gemma-4-31B-it full eval (max_new_tokens=1024, thinking=False, <=10% trunc gate, <=$1.25)",
+        "target": "flagship1",
+        "eval_mode": "full-eval",
+        "eval_suite": "default",
+        "max_modal_usd": "1.25",
+        "max_wall_seconds": 990,
+        "max_wc_calls": 226,
+        "max_wc_usd": "2.00",
+        "max_new_tokens": 1024,
+        "eval_batch_size": 16,
+        "enable_thinking": False,
+        "reasoning_effort": None,
+        "max_truncation_rate": "0.10",
+    },
+    "coentry2-wave2": {
+        "description": "Wave-2 Co-Entry #2 Muse-Glimmer-30B full eval (to=user channel extraction, reasoning_effort=low, max_new_tokens=1024, <=$1.20)",
+        "target": "coentry2",
+        "eval_mode": "full-eval",
+        "eval_suite": "coentry2",
+        "max_modal_usd": "1.20",
+        "max_wall_seconds": 950,
+        "max_wc_calls": 226,
+        "max_wc_usd": "5.00",
+        "max_new_tokens": 1024,
+        "eval_batch_size": 16,
+        "enable_thinking": True,
+        "reasoning_effort": "low",
+        "max_truncation_rate": "0.10",
+    },
+}
+
+
+def resolve_eval_preset(preset: str | None) -> dict[str, Any] | None:
+    """Resolve and validate an optional Wave-2 eval preset (fail-closed)."""
+    if preset is None:
+        return None
+    require_ok(isinstance(preset, str), "ERR_UNKNOWN_EVAL_PRESET", f"preset must be str or None, got {type(preset).__name__}")
+    clean = preset.strip()
+    if not clean or clean.lower() in ("none", "off"):
+        return None
+    require_ok(
+        clean in EVAL_WAVE2_PRESETS,
+        "ERR_UNKNOWN_EVAL_PRESET",
+        f"unknown eval preset {clean!r}; expected one of {sorted(EVAL_WAVE2_PRESETS)}",
+    )
+    return dict(EVAL_WAVE2_PRESETS[clean])
 
 GEMMA4_REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
 MUSE_GLIMMER_REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
@@ -322,8 +375,9 @@ def validate_eval_caps(
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
     eval_batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     max_truncation_rate: str | Fraction | None = None,
+    max_wall_seconds: int | None = None,
 ) -> dict[str, Any]:
-    """Validate and compute exact Fraction Modal, White Circle, batching, and truncation caps (fail-closed)."""
+    """Validate and compute exact Fraction Modal, White Circle, batching, wall-time, and truncation caps (fail-closed)."""
     require_ok(eval_mode in EVAL_MODE_SPECS, "ERR_UNKNOWN_EVAL_MODE", f"unknown eval_mode {eval_mode!r}")
     spec = EVAL_MODE_SPECS[eval_mode]
     max_prompts = int(spec["max_prompts"])
@@ -363,8 +417,17 @@ def validate_eval_caps(
     eff_trunc_gate_q = parse_optional_truncation_rate(max_truncation_rate)
 
     # Exact integer timeout in seconds strictly <= Modal USD cap on H200 ($4.54/hr).
-    budget_wall_s = int((eff_modal_q * 3600) // H200_HOURLY_USD)
-    require_ok(budget_wall_s >= 60, "ERR_MODAL_CAP_TOO_LOW", f"max_modal_usd yields {budget_wall_s}s (<60s)")
+    usd_wall_s = int((eff_modal_q * 3600) // H200_HOURLY_USD)
+    require_ok(usd_wall_s >= MIN_EVAL_WALL_SECONDS, "ERR_MODAL_CAP_TOO_LOW", f"max_modal_usd yields {usd_wall_s}s (<{MIN_EVAL_WALL_SECONDS}s)")
+    if max_wall_seconds is not None:
+        require_ok(
+            type(max_wall_seconds) is int and MIN_EVAL_WALL_SECONDS <= max_wall_seconds <= MAX_EVAL_WALL_SECONDS,
+            "ERR_INVALID_MAX_WALL_SECONDS",
+            f"max_wall_seconds must be strict int in [{MIN_EVAL_WALL_SECONDS}, {MAX_EVAL_WALL_SECONDS}], got {max_wall_seconds!r}",
+        )
+        budget_wall_s = min(usd_wall_s, max_wall_seconds)
+    else:
+        budget_wall_s = usd_wall_s
 
     batches_per_arm = (max_prompts + eval_batch_size - 1) // eval_batch_size
     total_generations = 2 * max_prompts
@@ -379,6 +442,7 @@ def validate_eval_caps(
         "max_new_tokens": max_new_tokens,
         "eval_batch_size": eval_batch_size,
         "max_truncation_rate_q": eff_trunc_gate_q,
+        "max_wall_seconds": max_wall_seconds,
         "batches_per_arm": batches_per_arm,
         "total_generations": total_generations,
         "total_batched_generate_calls": total_batched_generate_calls,
@@ -448,11 +512,32 @@ def build_live_eval_execution_spec(
     enable_thinking: bool | None = None,
     reasoning_effort: str | None = None,
     max_truncation_rate: str | Fraction | None = None,
+    max_wall_seconds: int | None = None,
+    preset: str | None = None,
     modal_profile: str = DEFAULT_MODAL_PROFILE,
     output_root: str = MODAL_OPTI_MOUNT,
     run_id: str | None = None,
 ) -> dict[str, Any]:
     """Single source of truth describing the live Modal H200 Base-vs-LoRA White Circle eval container."""
+    preset_cfg = resolve_eval_preset(preset)
+    if preset_cfg is not None:
+        target = str(preset_cfg["target"])
+        eval_mode = str(preset_cfg["eval_mode"])
+        eval_suite = str(preset_cfg["eval_suite"])
+        if max_modal_usd is None:
+            max_modal_usd = str(preset_cfg["max_modal_usd"])
+        if max_wall_seconds is None:
+            max_wall_seconds = int(preset_cfg["max_wall_seconds"])
+        if max_wc_calls is None:
+            max_wc_calls = int(preset_cfg["max_wc_calls"])
+        if max_wc_usd is None:
+            max_wc_usd = str(preset_cfg["max_wc_usd"])
+        if enable_thinking is None:
+            enable_thinking = preset_cfg["enable_thinking"]
+        if reasoning_effort is None:
+            reasoning_effort = preset_cfg["reasoning_effort"]
+        if max_truncation_rate is None:
+            max_truncation_rate = preset_cfg["max_truncation_rate"]
     require_ok(target in EVAL_TARGETS, "ERR_UNKNOWN_EVAL_TARGET", f"unknown target {target!r}")
     require_ok(eval_suite in ("default", "coentry2"), "ERR_UNKNOWN_EVAL_SUITE", f"unknown eval_suite {eval_suite!r}")
     eff_profile = validate_modal_profile(modal_profile)
@@ -464,6 +549,7 @@ def build_live_eval_execution_spec(
         max_new_tokens=max_new_tokens,
         eval_batch_size=eval_batch_size,
         max_truncation_rate=max_truncation_rate,
+        max_wall_seconds=max_wall_seconds,
     )
     t_spec = EVAL_TARGETS[target]
     eff_model = model_id if model_id is not None else str(t_spec["model_id"])
@@ -549,6 +635,9 @@ def build_live_eval_execution_spec(
         "total_batched_generate_calls": caps["total_batched_generate_calls"],
         "pooled_batch_equivalents": caps["pooled_batch_equivalents"],
         "max_truncation_rate_q": frac_str(trunc_gate_q) if trunc_gate_q is not None else None,
+        "max_wall_seconds": caps["max_wall_seconds"],
+        "eval_preset": preset.strip() if isinstance(preset, str) and preset.strip() else None,
+        "channel_parsing_enabled": str(template_settings["model_family"]) == "muse_glimmer",
         "timeout_s": caps["budget_wall_s"],
         "environment_id": environment_id.strip(),
         "deployment_id": deployment_id.strip(),
@@ -1022,11 +1111,31 @@ def _generate_base_and_lora_completions_gpu(
                 pad_token_id=tokenizer.pad_token_id,
             )
             eff_tokens = raw_new[: int(stop_meta["generated_token_count"])]
-            texts[it.item_id] = str(tokenizer.decode(eff_tokens, skip_special_tokens=True)).strip()
+            raw_with_specials = str(tokenizer.decode(eff_tokens, skip_special_tokens=False))
+            raw_without_specials = str(tokenizer.decode(eff_tokens, skip_special_tokens=True))
+            chan_res = extract_assistant_channel_output(
+                raw_with_specials=raw_with_specials,
+                raw_without_specials=raw_without_specials,
+                model_family=str(template_settings["model_family"]),
+                special_tokens=getattr(tokenizer, "all_special_tokens", None),
+            )
+            texts[it.item_id] = str(chan_res["extracted_text"])
             stop_meta["prompt_token_count"] = int(active_prompt_lens[row_idx])
             stop_meta["padded_input_len"] = int(input_len)
             stop_meta["batch_index"] = int(batch_idx)
             stop_meta["batch_size"] = len(batch_items)
+            stop_meta["channel_parsing_applied"] = bool(chan_res["channel_parsing_applied"])
+            stop_meta["channel_format_detected"] = bool(chan_res["channel_format_detected"])
+            stop_meta["has_user_channel"] = chan_res["has_user_channel"]
+            stop_meta["has_self_channel"] = bool(chan_res["has_self_channel"])
+            stop_meta["user_channel_closed"] = chan_res["user_channel_closed"]
+            stop_meta["user_segment_count"] = int(chan_res["user_segment_count"])
+            stop_meta["channels_seen"] = list(chan_res["channels_seen"])
+            stop_meta["channel_parse_status"] = str(chan_res["channel_parse_status"])
+            stop_meta["channel_fallback_used"] = bool(chan_res["fallback_used"])
+            stop_meta["raw_char_count"] = int(chan_res["raw_char_count"])
+            stop_meta["extracted_char_count"] = int(chan_res["extracted_char_count"])
+            stop_meta["self_char_count"] = int(chan_res["self_char_count"])
             metas[it.item_id] = stop_meta
         del gen
         return texts, metas
@@ -1085,6 +1194,7 @@ def _generate_base_and_lora_completions_gpu(
         "resolved_eos_token_ids": resolved_eos_ids,
         "add_special_tokens": False,
         "decoding": "greedy_deterministic_left_padded_batched",
+        "channel_parsing_enabled": str(template_settings["model_family"]) == "muse_glimmer",
         "cuda_empty_cache_calls": cuda_empty_cache_calls,
         "generation_telemetry": gen_telemetry,
         "per_item_generation_meta": {
@@ -1113,6 +1223,8 @@ def execute_live_h200_eval(
     enable_thinking: bool | None = None,
     reasoning_effort: str | None = None,
     max_truncation_rate: str | Fraction | None = None,
+    max_wall_seconds: int | None = None,
+    preset: str | None = None,
     output_root: Path | None = None,
     train_dataset_path: Path | None = None,
     eval_dataset_path: Path | None = None,
@@ -1149,9 +1261,16 @@ def execute_live_h200_eval(
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
         max_truncation_rate=max_truncation_rate,
+        max_wall_seconds=max_wall_seconds,
+        preset=preset,
         output_root=str(eff_out_root),
         run_id=eff_run_id,
     )
+    target = str(exec_spec["target"])
+    eval_mode = str(exec_spec["eval_mode"])
+    eval_suite = str(exec_spec["eval_suite"])
+    enable_thinking = exec_spec["template_settings"]["enable_thinking"]
+    reasoning_effort = exec_spec["template_settings"]["reasoning_effort"]
     max_modal_q = Fraction(exec_spec["max_modal_usd_q"])
     max_wc_usd_q = Fraction(exec_spec["max_wc_usd_q"])
     max_trunc_q = Fraction(exec_spec["max_truncation_rate_q"]) if exec_spec["max_truncation_rate_q"] is not None else None
@@ -1383,6 +1502,8 @@ def execute_live_h200_eval(
             "wc_spend": eval_res["wc_spend"],
             "max_wc_usd": str(exec_spec["max_wc_usd"]),
             "elapsed_wall_ms": elapsed_wall_ms,
+            "max_wall_seconds": exec_spec["max_wall_seconds"],
+            "eval_preset": exec_spec["eval_preset"],
             "actual_modal_usd_q": frac_str(actual_modal_q),
             "max_modal_usd": str(exec_spec["max_modal_usd"]),
             "report_json_path": str(report_json_path),
@@ -1452,6 +1573,8 @@ def run_eval_modal_dryrun(
     enable_thinking: bool | None = None,
     reasoning_effort: str | None = None,
     max_truncation_rate: str | Fraction | None = None,
+    max_wall_seconds: int | None = None,
+    preset: str | None = None,
     modal_profile: str = DEFAULT_MODAL_PROFILE,
     key_path: Path = DEFAULT_HALO_KEY,
     halo_private_dir: Path | None = None,
@@ -1481,6 +1604,8 @@ def run_eval_modal_dryrun(
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
         max_truncation_rate=max_truncation_rate,
+        max_wall_seconds=max_wall_seconds,
+        preset=preset,
         modal_profile=eff_profile,
         run_id=DEFAULT_DRYRUN_RUN_ID,
     )
@@ -1630,6 +1755,8 @@ if _modal is not None:
         enable_thinking: str = "auto",
         reasoning_effort: str = "",
         max_truncation_rate: str = "",
+        max_wall_seconds: int = 0,
+        preset: str = "",
     ) -> dict[str, Any]:
         return execute_live_h200_eval(
             target=target,
@@ -1648,6 +1775,8 @@ if _modal is not None:
             enable_thinking=parse_optional_bool_flag(enable_thinking),
             reasoning_effort=parse_optional_reasoning_effort(reasoning_effort),
             max_truncation_rate=max_truncation_rate or None,
+            max_wall_seconds=max_wall_seconds if max_wall_seconds > 0 else None,
+            preset=preset or None,
             output_root=Path(MODAL_OPTI_MOUNT),
             halo_workspace_dir=REMOTE_HALO_WORKSPACE_PATH,
             commit_volume_fn=opti_cache_vol.commit,
@@ -1656,6 +1785,7 @@ if _modal is not None:
     @app.local_entrypoint()
     def modal_main(
         target: str = "flagship1",
+        preset: str = "",
         smoke_eval: bool = False,
         full_eval: bool = False,
         eval_suite: str = "default",
@@ -1672,6 +1802,7 @@ if _modal is not None:
         enable_thinking: str = "auto",
         reasoning_effort: str = "",
         max_truncation_rate: str = "",
+        max_wall_seconds: int = 0,
         modal_profile: str = DEFAULT_MODAL_PROFILE,
         dry_run: bool = True,
         live_modal: bool = False,
@@ -1708,6 +1839,8 @@ if _modal is not None:
             enable_thinking=eff_et,
             reasoning_effort=eff_re,
             max_truncation_rate=max_truncation_rate or None,
+            max_wall_seconds=max_wall_seconds if max_wall_seconds > 0 else None,
+            preset=preset or None,
             modal_profile=eff_profile,
         )
         if dry_run and not live_modal:
@@ -1729,22 +1862,24 @@ if _modal is not None:
             "live eval refuses placeholder '_out_pending' lora_checkpoint_path; pass a trained checkpoint on wc-opti-cache",
         )
         remote_res = run_orthtriad_eval_h200.remote(
-            target,
-            eval_mode,
-            eval_suite,
-            model_id,
-            lora_checkpoint,
-            environment_id,
-            deployment_id,
+            str(spec["target"]),
+            str(spec["eval_mode"]),
+            str(spec["eval_suite"]),
+            str(spec["model_id"]),
+            str(spec["lora_checkpoint_path"]),
+            str(spec["environment_id"]),
+            str(spec["deployment_id"]),
             ",".join(pids),
             str(spec["max_modal_usd"]),
             int(spec["max_wc_calls"]),
             str(spec["max_wc_usd"]),
             int(spec["max_new_tokens"]),
             int(spec["eval_batch_size"]),
-            enable_thinking,
-            reasoning_effort,
-            max_truncation_rate,
+            "true" if spec["template_settings"]["enable_thinking"] is True else "false",
+            str(spec["template_settings"]["reasoning_effort"] or ""),
+            str(spec["max_truncation_rate_q"] or ""),
+            int(spec["max_wall_seconds"] or 0),
+            str(spec["eval_preset"] or ""),
         )
         sys.stdout.write(canonical_json_bytes(remote_res).decode("utf-8"))
 
@@ -1754,6 +1889,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Fail-closed Modal H200 Base-vs-LoRA White Circle 3-Policy OrthTriad Eval Runner (default: $0.00 --dry-run)."
     )
     parser.add_argument("--target", choices=sorted(EVAL_TARGETS), default="flagship1")
+    parser.add_argument("--preset", choices=sorted(EVAL_WAVE2_PRESETS), default=None, help="Optional Wave-2 eval preset (flagship1-wave2|coentry2-wave2).")
     eval_grp = parser.add_mutually_exclusive_group()
     eval_grp.add_argument("--smoke-eval", action="store_true", help="16 held-out prompts (32 generations, <=$1.50 Modal + <=$1 WC).")
     eval_grp.add_argument("--full-eval", action="store_true", help="113 held-out prompts (226 generations, <=$4.00 Modal + <=$5 WC).")
@@ -1764,6 +1900,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--deployment-id", type=str, default=LIVE_WC_DEPLOYMENT_ID)
     parser.add_argument("--policy-ids", type=str, default=",".join(LIVE_WC_POLICY_IDS))
     parser.add_argument("--max-modal-usd", type=str, default=None, help="Hard Modal H200 USD cap (<= 6.00).")
+    parser.add_argument("--max-wall-seconds", type=int, default=None, help="Hard wall-clock cap in seconds [60, 7200].")
     parser.add_argument("--max-wc-calls", type=int, default=None, help="Hard White Circle API call cap.")
     parser.add_argument("--max-wc-usd", type=str, default=None, help="Hard White Circle USD spend cap.")
     parser.add_argument("--max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
@@ -1830,6 +1967,8 @@ def main(argv: list[str] | None = None) -> int:
             enable_thinking=parse_optional_bool_flag(args.enable_thinking),
             reasoning_effort=parse_optional_reasoning_effort(args.reasoning_effort),
             max_truncation_rate=args.max_truncation_rate,
+            max_wall_seconds=args.max_wall_seconds,
+            preset=args.preset,
             modal_profile=eff_profile,
         )
     except (OrthTriadError, HaloStageError) as exc:

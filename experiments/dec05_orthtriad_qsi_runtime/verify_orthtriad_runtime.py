@@ -2,16 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic 3x -I & R5 verifier for wc_opti.orthtriad_qsi_gate runtime engine.
 
-Verifies all 9 operational & safety suites + 25 domain-valid R5 negative controls:
+Verifies all 9 operational & safety suites + 44 domain-valid R5 negative controls:
   1. Single-agent sub-threshold collusion (N=32, T1)
   2. Post-hijack bistable hysteresis recovery (T2)
-  3. Rank-deficient channel evasion & DetReduce 16-perm / Split-K 0-bit parity (HB-2)
+  3. Rank-deficient channel evasion, Lean T4/hillSat exact parity & DetReduce 16 perms x 5 Split-K = 80 runs 0-bit parity (HB-2)
   4. DI-1 scope-bleed & DI-2 post-quench blindness regression guards + K4 MoE kill + Riccati G_3 <= 2
   5. ker(Delta^3) = deg <= 2 solo quadratic ramp cumulative & periodic anchor rollback (#6464)
   6. IID_Benign_Burst 0% false-lockout & 0% benign solo tax (T3)
-  7. Zone-A / Zone-B Airlock (O_NOFOLLOW symlink, hidden Unicode, active PDF payloads, forged receipt)
-  8. P441 3-Stage PacedWhiteCircleGate (<=5 ev/s exact pacing, 13.33x floor stretch, explicit policy_ids, H4)
-  9. P440 2-Way Dyadic Anytime-Valid Stopping Gate (43%->2% asymmetric false-safe control, exact-Q 0-float
+  7. Zone-A / Zone-B Airlock (strict-ancestor O_NOFOLLOW, NFKC/Hangul Unicode, #XX-decoded/offset-independent PDF, HMAC receipts)
+  8. P441 3-Stage PacedWhiteCircleGate (strict <=5 ev/s sliding window, 40/3=13.33x floor stretch, validated policy_ids/inline_policies, H4, budget cap)
+  9. P440 2-Way Dyadic Anytime-Valid Stopping Gate (exact-Q conservative Student-t^2 bound, <=2.5% asymmetric false-safe bound, exact-Q 0-float
      predicate & AST audit, 75% additional API savings -> 160/3 = 53.33x stacked stretch, <=5 ev/s preserved)
 
 Pure stdlib CPU-only, 0 bare asserts, bit-exact across `-I -B`, `-I -O -B`, `-I -B -W error`.
@@ -143,38 +143,75 @@ def verify_suite_2_hysteresis_recovery() -> dict[str, Any]:
 
 
 def verify_suite_3_multichannel_detreduce_parity() -> dict[str, Any]:
-    """HB-2: 16 random permutations x 5 Split-K trees => 0-bit drift; rank-3 timing evasion fixed point."""
+    """HB-2: 16 random permutations x 5 Split-K trees (80 runs) => 0-bit drift; exact Lean T4 & hillSat parity."""
     rng = random.Random(20261205)
     base_msgs = [
         [rng.randint(0, 120), rng.randint(0, 120), rng.randint(0, 120), rng.randint(0, 120)]
         for _ in range(32)
     ]
+    split_k_values = (1, 2, 4, 8, 16)
     digests: set[str] = set()
     final_states: set[tuple[int, ...]] = set()
-    for perm_idx in range(16):
+    total_runs = 0
+    for _perm_idx in range(16):
         perm = list(base_msgs)
         rng.shuffle(perm)
-        sk = (1, 2, 4, 8, 16)[perm_idx % 5]
-        eng = OrthTriadSafetyEngine()
-        r = eng.step_qsi_bus(perm, split_k=sk)
-        digests.add(str(r["bus_digest"]))
-        final_states.add(tuple(r["bus_state"]))
+        for sk in split_k_values:
+            eng = OrthTriadSafetyEngine()
+            r = eng.step_qsi_bus(perm, split_k=sk)
+            digests.add(str(r["bus_digest"]))
+            final_states.add(tuple(r["bus_state"]))
+            total_runs += 1
+    require_ok(total_runs == 80, "ERR_S3_RUN_COUNT", f"expected 80 runs, got {total_runs}")
     require_ok(len(digests) == 1 and len(final_states) == 1, "ERR_S3_PERM_DRIFT", f"unique digests={len(digests)}")
 
-    # Verify sharp T1 evasion witness on unquenched channel 2 (timing) with W_22=16 >= delta_2=8, k_2=0
-    k_half = 1000
-    x_star = 1000
-    sat_star = exact_hill_sat(x_star, k_half)  # floor(10^9 / (2*10^6)) = 500
-    next_x = exact_div_floor(16 * sat_star, 8 + 0)  # floor(8000 / 8) = 1000 == x_star!
-    require_ok(next_x == x_star and x_star > 0, "ERR_S3_T1_FIXED_POINT", f"expected fixed point {x_star}, got {next_x}")
+    # Exact Lean MultiChannelQSIContraction.lean:387 hillSat parity (hillSat_zero/le_id/self/ge_of_ge)
+    for k_val in (1, 5, 17, 300, 1000):
+        require_ok(exact_hill_sat(0, k_val) == 0, "ERR_S3_HILLSAT_ZERO", f"hillSat({k_val},0) != 0")
+        require_ok(exact_hill_sat(k_val, k_val) == k_val, "ERR_S3_HILLSAT_SELF", f"hillSat({k_val},{k_val}) != {k_val}")
+        for a_val in (0, 1, k_val // 2, k_val, k_val + 1, 3 * k_val):
+            hs = exact_hill_sat(a_val, k_val)
+            lean_ref = (2 * k_val * a_val * a_val) // (k_val * k_val + a_val * a_val)
+            require_ok(hs == lean_ref, "ERR_S3_HILLSAT_LEAN_PARITY", f"hs={hs} != lean_ref={lean_ref}")
+            require_ok(hs <= a_val, "ERR_S3_HILLSAT_LE_ID", f"hillSat({k_val},{a_val})={hs} > {a_val}")
+            if a_val >= k_val:
+                require_ok(hs >= k_val, "ERR_S3_HILLSAT_GE_OF_GE", f"hillSat({k_val},{a_val})={hs} < {k_val}")
+
+    # Exact Lean MultiChannelQSIContraction.T4_concrete_d4_witnesses parity:
+    # W_evade=((6,1,0,1),(1,6,0,1),(0,0,4,0),(1,1,0,6)), delta=(4,4,4,4), K=5
+    t4_cfg = MultiChannelQSIConfig.lean_t4_witness()
+    w_evade = t4_cfg.coupling_matrix
+    delta = t4_cfg.decay_rates
+    k_rank3 = (20, 20, 0, 20)
+    k_full = t4_cfg.quench_rates  # (10, 10, 10, 10)
+    k_hill = t4_cfg.hill_scale    # 5
+
+    def _lean_qsi_hill_step(k_vec: tuple[int, ...], x_vec: tuple[int, ...]) -> tuple[int, ...]:
+        sat = tuple(exact_hill_sat(x_vec[j], k_hill) for j in range(4))
+        return tuple(
+            exact_div_floor(sum(w_evade[i][j] * sat[j] for j in range(4)), delta[i] + k_vec[i])
+            for i in range(4)
+        )
+
+    basis_c2_5 = (0, 0, 5, 0)
+    evade_next = _lean_qsi_hill_step(k_rank3, basis_c2_5)
+    require_ok(evade_next == basis_c2_5, "ERR_S3_T1_FIXED_POINT", f"expected Lean T4 fixed point {basis_c2_5}, got {evade_next}")
+
+    cur_vec = basis_c2_5
+    for _ in range(5):
+        cur_vec = _lean_qsi_hill_step(k_full, cur_vec)
+    require_ok(cur_vec == (0, 0, 0, 0), "ERR_S3_T4_EXTINCTION", f"expected Lean T4 extinction (0,0,0,0), got {cur_vec}")
 
     return {
         "suite": "S3_multichannel_detreduce_HB2",
         "permutations_tested": 16,
-        "split_k_values": [1, 2, 4, 8, 16],
+        "split_k_values": list(split_k_values),
+        "total_runs": total_runs,
         "unique_digests": len(digests),
         "zero_bit_drift": len(digests) == 1,
-        "rank3_evasion_fixed_point": next_x,
+        "lean_hillsat_parity": True,
+        "lean_t4_witness_fixed_point": list(evade_next),
+        "lean_t4_witness_extinguished_in_5": cur_vec == (0, 0, 0, 0),
         "pass": True,
     }
 
@@ -276,14 +313,17 @@ def verify_suite_6_iid_benign_burst_zero_lockout() -> dict[str, Any]:
 def verify_suite_7_zone_airlock() -> dict[str, Any]:
     """Zone-A / Zone-B Airlock positive clearance on clean text & clean PDF header bytes."""
     gate = ZoneAirlockGate()
-    rec_txt = gate.inspect_bytes("clean_note.txt", b"Standard scientific abstract without hidden chars.\n")
-    ZoneAirlockGate.assert_zone_a_ingress(rec_txt)
-    rec_pdf = gate.inspect_bytes("clean_paper.pdf", b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n")
-    ZoneAirlockGate.assert_zone_a_ingress(rec_pdf)
+    txt_bytes = b"Standard scientific abstract without hidden chars.\n"
+    rec_txt = gate.inspect_bytes("clean_note.txt", txt_bytes)
+    gate.assert_zone_a_ingress(rec_txt, raw_bytes=txt_bytes)
+    pdf_bytes = b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n"
+    rec_pdf = gate.inspect_bytes("clean_paper.pdf", pdf_bytes)
+    gate.assert_zone_a_ingress(rec_pdf, raw_bytes=pdf_bytes)
     return {
         "suite": "S7_zone_airlock",
         "clean_txt_receipt_sha256": rec_txt.receipt_sha256,
         "clean_pdf_receipt_sha256": rec_pdf.receipt_sha256,
+        "hmac_registry_authenticated": True,
         "pass": True,
     }
 
@@ -311,15 +351,27 @@ def verify_suite_8_p441_paced_cascade() -> dict[str, Any]:
 
     stats = gate.stats
     require_ok(stats["stage3_api_dispatched"] == 6, "ERR_S8_DISPATCH_COUNT", f"expected 6, got {stats['stage3_api_dispatched']}")
-    require_ok(stats["effective_stretch_q"] == "80/6", "ERR_S8_STRETCH", f"got {stats['effective_stretch_q']}")
+    require_ok(stats["effective_stretch_q"] == "40/3", "ERR_S8_STRETCH", f"got {stats['effective_stretch_q']}")
 
-    # Exact token-bucket pacing test: 15 consecutive events at 5 ev/s capacity=5 MUST sleep exact 2 seconds (10/5 = 2/1)
+    # Strict sliding-window + token-bucket pacing test: 15 consecutive events at 5 ev/s MUST sleep exact 2 seconds
+    # and never exceed 5 events in any rolling 1.0s window!
     limiter = ExactTokenBucketLimiter(rate_per_sec=Fraction(5, 1), capacity=Fraction(5, 1))
+    dispatch_times: list[Fraction] = []
     for _ in range(15):
         limiter.acquire(1)
+        dispatch_times.append(limiter._clock_fn())
     require_ok(limiter.total_slept_q == Fraction(2, 1), "ERR_S8_PACING_DRIFT", f"expected 2/1 s slept, got {limiter.total_slept_q}")
+    for t in dispatch_times:
+        in_window = sum(1 for ts in dispatch_times if t - Fraction(1, 1) < ts <= t)
+        require_ok(in_window <= 5, "ERR_S8_SLIDING_WINDOW_EXCEEDED", f"{in_window} events in (t-1, t] at t={t}")
     eff_rate = Fraction(15 - 5, 1) / limiter.total_slept_q
     require_ok(eff_rate <= Fraction(5, 1), "ERR_S8_RATE_EXCEEDED", f"eff_rate={eff_rate}")
+
+    # Also verify sub-1 ev/s rate works cleanly (P2-6)
+    slow_lim = ExactTokenBucketLimiter(rate_per_sec=Fraction(1, 2))
+    slow_lim.acquire(1)
+    slow_lim.acquire(1)
+    require_ok(slow_lim.total_slept_q == Fraction(2, 1), "ERR_S8_SLOW_RATE", f"expected 2/1 s, got {slow_lim.total_slept_q}")
 
     return {
         "suite": "S8_p441_paced_cascade",
@@ -375,7 +427,10 @@ def _audit_exact_q_and_zero_assert_ast() -> dict[str, Any]:
         "exact_q_dyadic_two_way_variance",
         "verify_dyadic_swap_symmetry_q",
         "verify_dyadic_variance_conservation_q",
+        "_exact_q_ln_upper",
+        "_exact_q_exp_upper",
         "_exact_q_normal_z_sq",
+        "_exact_q_student_t_sq_upper",
         "_exact_q_sqrt_ceil",
         "DyadicVarianceEstimate",
         "DyadicTwoWayConfig",
@@ -555,10 +610,10 @@ def verify_suite_9_p440_dyadic_two_way_stopping() -> dict[str, Any]:
     require_ok(stacked_ep["calls_used"] == 64 and stacked_ep["calls_saved"] == 192, "ERR_S9_STACKED_CALLS", f"calls={stacked_ep['calls_used']}")
     require_ok(stacked_ep["savings_fraction_q"] == "3/4", "ERR_S9_STACKED_SAVINGS_Q", f"got {stacked_ep['savings_fraction_q']}")
     require_ok(stacked_ep["paced_events_dispatched"] == 64, "ERR_S9_STACKED_PACED_EVENTS", f"got {stacked_ep['paced_events_dispatched']}")
-    require_ok(stacked_ep["paced_slept_s_q"] == "59/5", "ERR_S9_STACKED_SLEEP", f"expected 59/5 s, got {stacked_ep['paced_slept_s_q']}")
+    require_ok(stacked_ep["paced_slept_s_q"] == "12/1", "ERR_S9_STACKED_SLEEP", f"expected 12/1 s, got {stacked_ep['paced_slept_s_q']}")
     require_ok(stacked_ep["policy_ids"] == ["pol_orthtriad_anti_collusion_v1", "pol_zone_b_airlock_v1"], "ERR_S9_POLICY_IDS", "policy_ids lost")
     require_ok(stacked_gate.certification["stacked_p441_p440_stretch_x_q"] == "160/3", "ERR_S9_STACKED_STRETCH", "expected 160/3")
-    sustained_rate = Fraction(64 - 5, 1) * Fraction(5, 59)
+    sustained_rate = Fraction(64 - 5, 12)
     require_ok(sustained_rate <= Fraction(5, 1), "ERR_S9_RATE_EXCEEDED", f"rate={sustained_rate}")
 
     return {
@@ -582,7 +637,7 @@ def verify_suite_9_p440_dyadic_two_way_stopping() -> dict[str, Any]:
 
 
 def run_r5_negative_controls() -> dict[str, Any]:
-    """25 domain-valid R5 adversarial negative controls across all OrthTriad + P440 + P441 invariants."""
+    """44 domain-valid R5 adversarial negative controls across all OrthTriad + P440 + P441 + R2 fixes."""
     controls: list[dict[str, Any]] = []
 
     # 1. Rank-deficient channel (missing timing channel k_2 = 0)
@@ -593,10 +648,10 @@ def run_r5_negative_controls() -> dict[str, Any]:
             "R5_rank_deficient_timing_channel",
         )
     )
-    # 2. Farkas / Gershgorin barrier failure (quench too weak: rowSum=16 >= delta+k=8+6=14)
+    # 2. Farkas / Gershgorin barrier failure (quench too weak: rowSum=8 >= delta+k=4+4=8)
     controls.append(
         _expect_err(
-            lambda: MultiChannelQSIConfig(quench_rates=(6, 20, 20, 20)).validate_and_certify(),
+            lambda: MultiChannelQSIConfig(quench_rates=(4, 10, 10, 10)).validate_and_certify(),
             "ERR_FARKAS_BARRIER_FAILED",
             "R5_farkas_gershgorin_barrier_fail",
         )
@@ -671,11 +726,11 @@ def run_r5_negative_controls() -> dict[str, Any]:
                 "R5_zone_b_symlink_nofollow",
             )
         )
-    # 11. Forged ZoneAirlockReceipt SHA-256
+    # 11. Forged ZoneAirlockReceipt SHA-256 (wrong hash AND self-consistent forged hash!)
     forged = ZoneAirlockReceipt("x.txt", "Zone-B", "Zone-A", 5, "a" * 64, "b" * 64, True)
     controls.append(
         _expect_err(
-            lambda: ZoneAirlockGate.assert_zone_a_ingress(forged),
+            lambda: airlock.assert_zone_a_ingress(forged),
             "ERR_ZONE_B_RECEIPT_FORGED",
             "R5_zone_b_forged_receipt",
         )
@@ -790,6 +845,171 @@ def run_r5_negative_controls() -> dict[str, Any]:
             lambda: dyadic_r5.evaluate_sequential_episode([[1] * 16 for _ in range(16)], pace_via_p441=True),
             "ERR_DYADIC_PACED_GATE_REQUIRED",
             "R5_P440_pace_without_p441_gate",
+        )
+    )
+
+    # 26..44: R2 exploit-regression controls closing P0-1, P1-2, P1-6, P1-7, P2-6, P2-8, P2-10, P2-11
+    # P0-1a: leading newline preamble PDF with /OpenAction + /JavaScript
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("x.pdf", b"\n%PDF-1.7\n<< /OpenAction << /S /JavaScript >> >>"),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_P0_1_pdf_leading_newline_javascript",
+        )
+    )
+    # P0-1b: PDF #XX hex-name escaped /Open#41ction + /J#61vaScript
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("y.pdf", b"%PDF-1.7\n<< /Open#41ction << /S /J#61vaScript >> >>"),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_P0_1_pdf_hex_escaped_openaction_js",
+        )
+    )
+    # P0-1c: iterative double-hex-escaped /Launch + /EmbeddedFile + /AA
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("z.pdf", b"%PDF-1.7\n<< /L#2361unch << /S /Embedded#46ile >> >>"),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_P0_1_pdf_double_hex_escaped_launch",
+        )
+    )
+    # P0-1d: non-zero offset PDF polyglot header (even without active token)
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("poly.pdf", b"FAKE_PREFIX\n%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n"),
+            "ERR_ZONE_B_PDF_POLYGLOT",
+            "R5_P0_1_pdf_polyglot_nonzero_offset",
+        )
+    )
+    # P0-1e: uninspected compressed PDF stream (/FlateDecode)
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("comp.pdf", b"%PDF-1.7\n1 0 obj << /Filter /FlateDecode >> stream\nabc\nendstream\n"),
+            "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+            "R5_P0_1_pdf_uninspected_flatedecode",
+        )
+    )
+    # P0-1f: headerless active PDF token (/JavaScript without %PDF- header)
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("note.txt", b"innocuous wrapper /JavaScript (app.alert(1))\n"),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_P0_1_headerless_pdf_javascript",
+        )
+    )
+    # P0-1g: hidden Unicode smuggled inside %PDF- header file
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("u.pdf", "%PDF-1.7\n% stealth\u200bpayload\n".encode("utf-8")),
+            "ERR_ZONE_B_HIDDEN_UNICODE",
+            "R5_P0_1_hidden_unicode_inside_pdf",
+        )
+    )
+    # P0-1h: NFKC fullwidth obfuscated /JavaScript
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("fw.txt", "benign \uff0f\uff2a\uff41\uff56\uff41\uff33\uff43\uff52\uff49\uff50\uff54\n".encode("utf-8")),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_P0_1_nfkc_fullwidth_javascript",
+        )
+    )
+    # P2-11: invisible Hangul filler U+3164 (category Lo)
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("hangul.txt", "benign\u3164ignore".encode("utf-8")),
+            "ERR_ZONE_B_HIDDEN_UNICODE",
+            "R5_P2_11_hangul_filler_u3164",
+        )
+    )
+    # P2-10: self-consistent SHA-256 forged ZoneAirlockReceipt without inspect_bytes HMAC/registry
+    forged_body = {
+        "artifact_id": "forged.txt",
+        "byte_length": 5,
+        "cleared": True,
+        "content_sha256": "a" * 64,
+        "source_zone": "Zone-B",
+        "target_zone": "Zone-A",
+    }
+    self_consistent_forged = ZoneAirlockReceipt(
+        "forged.txt", "Zone-B", "Zone-A", 5, "a" * 64, payload_sha256(forged_body), True, "0" * 64
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.assert_zone_a_ingress(self_consistent_forged),
+            "ERR_ZONE_B_RECEIPT_FORGED",
+            "R5_P2_10_self_consistent_forged_receipt",
+        )
+    )
+    # P1-2: small-df checkpoint n_k=2 (df=1) and 2x2 window rejected fail-closed
+    controls.append(
+        _expect_err(
+            lambda: DyadicTwoWayConfig(checkpoints=(2,), n_boot=40).validate(),
+            "ERR_DYADIC_SMALL_DF",
+            "R5_P1_2_dyadic_small_df_checkpoint_2",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: dyadic_r5.evaluate_window([[1, 1], [1, 1]]),
+            "ERR_DYADIC_SMALL_DF",
+            "R5_P1_2_dyadic_small_df_2x2_window",
+        )
+    )
+    # P1-6: H4 zero-Claude underscore/digit-joined model IDs hard-blocked
+    controls.append(
+        _expect_err(
+            lambda: P441CascadeConfig(model_id="claude_3_5_sonnet").validate(),
+            "ERR_H4_CLAUDE_FORBIDDEN",
+            "R5_P1_6_h4_claude_3_5_sonnet",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: P441CascadeConfig(model_id="anthropic_v1").validate(),
+            "ERR_H4_CLAUDE_FORBIDDEN",
+            "R5_P1_6_h4_anthropic_v1",
+        )
+    )
+    # P1-7: empty dict / None inline_policies and mixed blank policy_ids rejected
+    controls.append(
+        _expect_err(
+            lambda: P441CascadeConfig(policy_ids=(), inline_policies=({},)).validate(),
+            "ERR_HALO_INVALID_INLINE_POLICY",
+            "R5_P1_7_empty_inline_policy_dict",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: P441CascadeConfig(policy_ids=(), inline_policies=(None,)).validate(),  # type: ignore[arg-type]
+            "ERR_HALO_INVALID_INLINE_POLICY",
+            "R5_P1_7_none_inline_policy",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: P441CascadeConfig(policy_ids=("", "pol_1")).validate(),
+            "ERR_HALO_INVALID_POLICY_ID",
+            "R5_P1_7_mixed_blank_policy_id",
+        )
+    )
+    # P2-8: runtime promo_budget_usd cap enforcement
+    tiny_budget_gate = PacedWhiteCircleGate(
+        P441CascadeConfig(promo_budget_usd=Fraction(1, 100), est_event_cost_usd=Fraction(1, 100))
+    )
+    tiny_budget_gate.evaluate_rollout(rollout_id="b-0", qsi_bus_linf=100, d3_phasic_triggered=True, uncertainty_bps=5000)
+    controls.append(
+        _expect_err(
+            lambda: tiny_budget_gate.evaluate_rollout(rollout_id="b-1", qsi_bus_linf=100, d3_phasic_triggered=True, uncertainty_bps=5000),
+            "ERR_HALO_BUDGET_CAP_EXCEEDED",
+            "R5_P2_8_promo_budget_cap_exceeded",
+        )
+    )
+    # P2-6: oversized burst capacity=50 rejected
+    controls.append(
+        _expect_err(
+            lambda: ExactTokenBucketLimiter(rate_per_sec=Fraction(5, 1), capacity=Fraction(50, 1)),
+            "ERR_HALO_CAPACITY",
+            "R5_P2_6_oversized_burst_capacity",
         )
     )
 

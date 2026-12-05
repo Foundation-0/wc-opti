@@ -26,6 +26,7 @@ import re
 import stat
 import sys
 from typing import Any
+import unicodedata
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -53,12 +54,22 @@ HALO_MAX_EV_PER_SEC = Fraction(5, 1)             # <= 5 ev/s #327 cap
 
 EXPECTED_LEAN_SHAS: dict[str, str] = {
     "CausalEndocrineGate.lean": "ce694fd821154b18ca38d0815d0aa1b14a94f870e88815e9c1baa0223c1cb5d4",
-    "MultiChannelQSIContraction.lean": "07ebb952f55058b78312c0e85ae6dadd302ee859865096fe14b4f7af4b285ae4",
+    "MultiChannelQSIContraction.lean": "3dd90587c9b92432ed1bc9b54f45069e1360878182a05a9cf3ff68c454c8cb34",
     "QuorumQuenchingSafety.lean": "35bac7942f53fd92d7a6ff674ad83193ed005387ce338538d17fa69e64df68a0",
     "VerifyAxioms.lean": "c09bf5eea282b2312656a3d6bdc525bd10d55a94debf423db0f7ccf5f631e26b",
+    "lake-manifest.json": "910eeb5dc6a5569dd0671a12eda65b4de95a816a475424f9b4c66c467f09ace8",
+    "lakefile.toml": "d1344ad200002b527fcc169a68cdd19a5af90e906a9bd260a66407bf32348cd0",
+    "lean-toolchain": "582a63f8f9c5128067b688778c1051cf1464c3ca9d57b9325025c051c29b774a",
 }
 
-_CLAUDE_RE = re.compile(r"(?i)\b(?:claude|anthropic)\b")
+
+def _contains_forbidden_claude(text: str) -> bool:
+    """H4 zero-Claude check (NFKC + case-insensitive substring + collapsed non-alnum)."""
+    norm = unicodedata.normalize("NFKC", text).lower()
+    if "claude" in norm or "anthropic" in norm:
+        return True
+    collapsed = re.sub(r"[^a-z0-9]+", "", norm)
+    return "claude" in collapsed or "anthropic" in collapsed
 
 
 class HaloStageError(Exception):
@@ -78,18 +89,52 @@ def _fmt_usd(amount: Fraction) -> str:
     return f"{cents // 100}.{cents % 100:02d}"
 
 
+def _verify_ancestors_no_symlink(path: Path) -> None:
+    require_ok(".." not in path.parts, "ERR_SECRET_TRAVERSAL", "parent traversal forbidden")
+    abs_path = path if path.is_absolute() else (Path(os.getcwd()) / path)
+    cur = Path(os.sep)
+    for seg in [p for p in abs_path.parts[:-1] if p not in (os.sep, "", ".")]:
+        cur = cur / seg
+        try:
+            st = os.lstat(os.fspath(cur))
+        except OSError as exc:
+            raise HaloStageError("ERR_SECRET_ANCESTOR", f"ancestor {seg!r} lstat failed: {exc.strerror or type(exc).__name__}") from exc
+        require_ok(
+            stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode),
+            "ERR_SECRET_SYMLINK_ANCESTOR",
+            f"ancestor {seg!r} must be a non-symlink directory",
+        )
+
+
 def check_halo_secret_metadata_only(key_path: Path) -> dict[str, Any]:
-    """Verify halo.txt exists, is regular file, non-empty, and 0o600 via lstat ONLY (never read)."""
+    """Verify halo.txt exists, ancestor hygiene, parent perms, regular type, non-empty, and 0o600 via lstat ONLY."""
+    _verify_ancestors_no_symlink(key_path)
+    try:
+        parent_st = os.lstat(os.fspath(key_path.parent))
+    except OSError as exc:
+        raise HaloStageError("ERR_HALO_SECRET_DIR", f"secret parent dir missing: {exc.strerror or type(exc).__name__}") from exc
+    require_ok(
+        stat.S_ISDIR(parent_st.st_mode) and not stat.S_ISLNK(parent_st.st_mode),
+        "ERR_HALO_SECRET_DIR",
+        "secret parent dir must be a real directory",
+    )
+    require_ok(
+        (stat.S_IMODE(parent_st.st_mode) & 0o022) == 0,
+        "ERR_HALO_SECRET_DIR_WRITABLE",
+        f"secret parent dir must not be group/world-writable, got {oct(stat.S_IMODE(parent_st.st_mode))}",
+    )
     try:
         st = os.lstat(os.fspath(key_path))
     except OSError as exc:
-        raise HaloStageError("ERR_HALO_SECRET_MISSING", f"halo.txt missing: {exc}") from exc
+        raise HaloStageError("ERR_HALO_SECRET_MISSING", f"secret file {key_path.name} missing: {exc.strerror or type(exc).__name__}") from exc
     require_ok(stat.S_ISREG(st.st_mode), "ERR_HALO_SECRET_NOT_REGULAR", "halo.txt must be regular file")
     mode = stat.S_IMODE(st.st_mode)
     require_ok(mode == 0o600, "ERR_HALO_SECRET_PERMS", f"halo.txt must be 0o600, got {oct(mode)}")
     require_ok(st.st_size > 0, "ERR_HALO_SECRET_EMPTY", "halo.txt must be non-empty")
     return {
         "logical_path": "$HOME/Documents/aletheia/setup/chabi/halo.txt",
+        "ancestors_symlink_free": True,
+        "parent_dir_mode_octal": f"{stat.S_IMODE(parent_st.st_mode):04o}",
         "is_regular_file": True,
         "mode_octal": f"{mode:04o}",
         "nonempty": True,
@@ -98,8 +143,31 @@ def check_halo_secret_metadata_only(key_path: Path) -> dict[str, Any]:
 
 
 def _sha256_regular(path: Path) -> str:
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(os.fspath(path), flags)
+    """Hash regular file via strict-ancestor O_DIRECTORY|O_NOFOLLOW + leaf O_NOFOLLOW."""
+    require_ok(".." not in path.parts, "ERR_LEAN_PATH_TRAVERSAL", f"traversal forbidden in {path.name!r}")
+    abs_path = path if path.is_absolute() else (Path(os.getcwd()) / path)
+    parts = [p for p in abs_path.parts if p not in (os.sep, "", ".")]
+    require_ok(bool(parts), "ERR_LEAN_OPEN_FAILED", "empty path")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        cur_fd = os.open(os.sep, dir_flags)
+    except OSError as exc:
+        raise HaloStageError("ERR_LEAN_OPEN_FAILED", f"root dir open failed: {exc.strerror or type(exc).__name__}") from exc
+    try:
+        for seg in parts[:-1]:
+            try:
+                nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                raise HaloStageError("ERR_LEAN_SYMLINK_ANCESTOR", f"ancestor {seg!r} rejected: {exc.strerror or type(exc).__name__}") from exc
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        try:
+            fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            raise HaloStageError("ERR_LEAN_OPEN_FAILED", f"{path.name}: {exc.strerror or type(exc).__name__}") from exc
+    finally:
+        os.close(cur_fd)
     try:
         st = os.fstat(fd)
         require_ok(stat.S_ISREG(st.st_mode), "ERR_LEAN_NOT_REGULAR", f"{path.name} not regular file")
@@ -114,7 +182,12 @@ def _sha256_regular(path: Path) -> str:
         os.close(fd)
 
 
-def build_halo_dec13_dryrun_receipt(*, key_path: Path = DEFAULT_HALO_KEY, write_receipt: Path | None = None) -> dict[str, Any]:
+def build_halo_dec13_dryrun_receipt(
+    *,
+    key_path: Path = DEFAULT_HALO_KEY,
+    oracle_dir: Path = SIBLING_ORACLE_DIR,
+    write_receipt: Path | None = None,
+) -> dict[str, Any]:
     secret_check = check_halo_secret_metadata_only(key_path)
 
     # 1. Construct & certify OrthTriad + P441 runtime engine
@@ -147,15 +220,26 @@ def build_halo_dec13_dryrun_receipt(*, key_path: Path = DEFAULT_HALO_KEY, write_
     # 2. Verify H4 zero-Claude across all staged HALO models
     staged_models = ("google/gemma-4-31B-it", "meta-models/Muse-Glimmer-30B")
     for m in staged_models:
-        require_ok(_CLAUDE_RE.search(m) is None, "ERR_H4_CLAUDE_FORBIDDEN", f"H4 violation: {m}")
+        require_ok(not _contains_forbidden_claude(m), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 violation: {m}")
 
-    # 3. Verify sibling wc-spec 38/38 Lean Oracle-Lock digests (fail-closed if present)
+    # 3. Verify sibling wc-spec 38/38 Lean Oracle-Lock digests FAIL-CLOSED (P1-4)
+    require_ok(
+        oracle_dir.is_dir() and not oracle_dir.is_symlink(),
+        "ERR_LEAN_BUNDLE_MISSING",
+        "sibling wc-spec 38/38 Lean Oracle-Lock directory is missing or symlink (fail-closed)",
+    )
+    require_ok(
+        (oracle_dir / "VerifyAxioms.lean").is_file(),
+        "ERR_LEAN_BUNDLE_MISSING",
+        "VerifyAxioms.lean missing from sibling Lean Oracle-Lock directory (fail-closed)",
+    )
     lean_digests: dict[str, str] = {}
-    if SIBLING_ORACLE_DIR.is_dir():
-        for fname, exp_sha in sorted(EXPECTED_LEAN_SHAS.items()):
-            got = _sha256_regular(SIBLING_ORACLE_DIR / fname)
-            require_ok(got == exp_sha, "ERR_LEAN_BUNDLE_DIGEST", f"{fname}: {got} != {exp_sha}")
-            lean_digests[fname] = got
+    for fname, exp_sha in sorted(EXPECTED_LEAN_SHAS.items()):
+        got = _sha256_regular(oracle_dir / fname)
+        require_ok(got == exp_sha, "ERR_LEAN_BUNDLE_DIGEST", f"{fname}: {got} != {exp_sha}")
+        lean_digests[fname] = got
+    lean_verified = len(lean_digests) == len(EXPECTED_LEAN_SHAS)
+    require_ok(lean_verified, "ERR_LEAN_BUNDLE_MISSING", "incomplete Lean bundle verification")
 
     # 4. Exact-Q Modal $212 budget breakdown
     modal_smoke_h200 = Fraction(1, 1) * H200_HOURLY_USD                  # $4.54  (1h H200 smoke)
@@ -191,7 +275,7 @@ def build_halo_dec13_dryrun_receipt(*, key_path: Path = DEFAULT_HALO_KEY, write_
         "secret_hygiene": secret_check,
         "models_staged": list(staged_models),
         "orthtriad_engine_summary": engine.audit_summary(),
-        "lean_38thm_bundle_verified": len(lean_digests) == len(EXPECTED_LEAN_SHAS),
+        "lean_38thm_bundle_verified": lean_verified,
         "lean_38thm_digests": lean_digests,
         "modal_budget_exact_q": {
             "available_usd": _fmt_usd(MODAL_BUDGET_USD),
@@ -222,7 +306,7 @@ def build_halo_dec13_dryrun_receipt(*, key_path: Path = DEFAULT_HALO_KEY, write_
             "stacked_p441_p440_matched_safe_equivalent_usd": _fmt_usd(stacked_equiv_usd),
             "within_halo_budget": halo_total <= HALO_API_BUDGET_USD,
         },
-        "overall_pass": True,
+        "overall_pass": bool(lean_verified and modal_total <= MODAL_BUDGET_USD and halo_total <= HALO_API_BUDGET_USD),
     }
     receipt["payload_sha256"] = payload_sha256(receipt)
     if write_receipt is not None:

@@ -20,13 +20,17 @@ from wc_opti.orthtriad_qsi_gate import (  # noqa: E402
     AnchorCheckpointManager,
     DyadicTwoWayConfig,
     DyadicTwoWayStoppingGate,
+    ExactTokenBucketLimiter,
     MultiChannelQSIConfig,
     OrthTriadError,
     OrthTriadSafetyEngine,
     OrthTriadWiringConfig,
     P441CascadeConfig,
     PacedWhiteCircleGate,
+    ZoneAirlockGate,
+    _exact_q_student_t_sq_upper,
     detreduce_sum_vectors,
+    exact_hill_sat,
     exact_q_dyadic_two_way_variance,
     verify_dyadic_swap_symmetry_q,
     verify_dyadic_variance_conservation_q,
@@ -38,7 +42,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
         verdict = run_all()
         self.assertTrue(verdict["overall_pass"])
         self.assertEqual(len(verdict["suites"]), 9)
-        self.assertEqual(verdict["r5_negative_controls"]["total_controls"], 25)
+        self.assertEqual(verdict["r5_negative_controls"]["total_controls"], 44)
         self.assertTrue(verdict["r5_negative_controls"]["all_caught"])
 
     def test_opti_flags_default_enabled(self) -> None:
@@ -164,7 +168,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
         self.assertEqual(ep["calls_saved"], 192)
         self.assertEqual(ep["savings_fraction_q"], "3/4")
         self.assertEqual(ep["paced_events_dispatched"], 64)
-        self.assertEqual(ep["paced_slept_s_q"], "59/5")
+        self.assertEqual(ep["paced_slept_s_q"], "12/1")
         self.assertEqual(ep["policy_ids"], ["pol_orthtriad_v1", "pol_airlock_v1"])
 
     def test_p440_fail_closed_invalid_alpha_bool_int_empty_window(self) -> None:
@@ -210,6 +214,121 @@ class TestOrthTriadQSIGate(unittest.TestCase):
         gate = DyadicTwoWayStoppingGate(cfg)
         res = gate.evaluate_window([[1] * 8 for _ in range(8)], checkpoint_idx=0)
         self.assertTrue(res["stop_safe"])
+
+    def test_r2_p0_pdf_airlock_p1_hillsat_student_t_h4_inline_and_p2_fixes(self) -> None:
+        # P0-1: PDF airlock exploits ALL hard-blocked
+        gate = ZoneAirlockGate()
+        for label, payload, code in (
+            ("leading_nl", b"\n%PDF-1.7\n<< /OpenAction << /S /JavaScript >> >>", "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD"),
+            ("hex_escape", b"%PDF-1.7\n<< /Open#41ction << /S /J#61vaScript >> >>", "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD"),
+            ("polyglot", b"PNG\n%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n", "ERR_ZONE_B_PDF_POLYGLOT"),
+            ("flate", b"%PDF-1.7\n1 0 obj << /Filter /FlateDecode >> endobj\n", "ERR_ZONE_B_UNINSPECTED_PDF_STREAM"),
+            ("hangul", "benign\u3164ignore".encode("utf-8"), "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ):
+            with self.assertRaises(OrthTriadError, msg=label) as exc:
+                gate.inspect_bytes(f"{label}.pdf", payload)
+            self.assertEqual(exc.exception.code, code)
+
+        # P1-1: exact Lean hillSat parity
+        self.assertEqual(exact_hill_sat(1000, 1000), 1000)
+        self.assertEqual(exact_hill_sat(5, 5), 5)
+        self.assertEqual(exact_hill_sat(0, 5), 0)
+        t4 = MultiChannelQSIConfig.lean_t4_witness().validate_and_certify()
+        self.assertEqual(t4["rho_inf_q"], "4/7")
+        self.assertEqual(t4["min_slack"], 6)
+
+        # P1-2: Student-t^2 conservative upper bound strictly >= df/(df-2)*z^2 across small df=3..30
+        for df in range(3, 31):
+            for a_tail in (Fraction(1, 80), Fraction(1, 160), Fraction(1, 320)):
+                t_sq = _exact_q_student_t_sq_upper(df, a_tail)
+                self.assertGreater(t_sq, Fraction(5, 1))
+                if df < 30:
+                    self.assertGreater(t_sq, _exact_q_student_t_sq_upper(df + 1, a_tail))
+
+        # P1-6 + P1-7: H4 underscore/digit + inline_policies validation
+        with self.assertRaises(OrthTriadError) as e_h4:
+            P441CascadeConfig(model_id="claude_3_5_sonnet").validate()
+        self.assertEqual(e_h4.exception.code, "ERR_H4_CLAUDE_FORBIDDEN")
+        with self.assertRaises(OrthTriadError) as e_in:
+            P441CascadeConfig(policy_ids=(), inline_policies=({},)).validate()
+        self.assertEqual(e_in.exception.code, "ERR_HALO_INVALID_INLINE_POLICY")
+        valid_inline = P441CascadeConfig(
+            policy_ids=(),
+            inline_policies=({"id": "pol_inline_1", "rule": "deny_collusion"},),
+        ).validate()
+        self.assertEqual(valid_inline["inline_policies_count"], 1)
+
+        # P2-4: final-checkpoint stop does NOT increment early_stops_safe
+        dgate = DyadicTwoWayStoppingGate(DyadicTwoWayConfig(checkpoints=(4,)))
+        ep_final = dgate.evaluate_sequential_episode([[1] * 4 for _ in range(4)], episode_id="fin-0")
+        self.assertTrue(ep_final["stopped_safe"])
+        self.assertFalse(ep_final["stopped_early"])
+        self.assertEqual(dgate.stats["early_stops_safe"], 0)
+        self.assertEqual(dgate.stats["full_evals_completed"], 1)
+
+        # P2-7: live_network=True raises BEFORE mutating counters or limiter
+        live_gate = PacedWhiteCircleGate(P441CascadeConfig(live_network=True))
+        with self.assertRaises(OrthTriadError) as e_live:
+            live_gate.evaluate_rollout(rollout_id="r-live", qsi_bus_linf=100, d3_phasic_triggered=True, uncertainty_bps=5000)
+        self.assertEqual(e_live.exception.code, "ERR_LIVE_NETWORK_DISABLED_IN_GATE")
+        self.assertEqual(live_gate.stats["total_rollouts"], 0)
+        self.assertEqual(live_gate.stats["stage3_api_dispatched"], 0)
+        self.assertEqual(live_gate.stats["limiter_total_events"], 0)
+
+        # P2-9: enforce_quench=False voids runtime contraction_certified in audit_summary
+        eng = OrthTriadSafetyEngine()
+        eng.step_qsi_bus([[10, 10, 10, 10]], enforce_quench=False)
+        summ = eng.audit_summary()
+        self.assertTrue(summ["ablation_mode_invoked"])
+        self.assertEqual(summ["unquenched_ablation_steps"], 1)
+        self.assertFalse(summ["qsi_certification"]["contraction_certified"])
+
+        # P1-4: stage_halo_dec13_dryrun fails CLOSED when sibling Lean bundle is missing
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import stage_halo_dec13_dryrun as shd  # noqa: E402
+
+        with self.assertRaises(shd.HaloStageError) as e_lean:
+            shd.build_halo_dec13_dryrun_receipt(oracle_dir=REPO_ROOT / "nonexistent_lean_bundle_dir")
+        self.assertEqual(e_lean.exception.code, "ERR_LEAN_BUNDLE_MISSING")
+
+    def test_p1_8_wired_modal_h200_orthtriad_launcher_dryrun_and_guards(self) -> None:
+        import os
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import modal_halo_orthtriad_h200 as mho  # noqa: E402
+
+        prev = os.environ.get("HALO_OPT_ORTHTRIAD_QSI")
+        try:
+            os.environ["HALO_OPT_ORTHTRIAD_QSI"] = "1"
+            for stg in ("smoke-1h", "flagship1-8h", "coentry2-3h"):
+                res = mho.run_orthtriad_modal_dryrun(stage=stg)
+                self.assertTrue(res["overall_pass"])
+                self.assertTrue(res["lean_38thm_bundle_verified"])
+                self.assertEqual(res["wired_hooks_exercised"]["stacked_stretch_x_q"], "160/3")
+
+            # Empty policy_ids MUST fail closed
+            with self.assertRaises(OrthTriadError) as e_pol:
+                mho.run_orthtriad_modal_dryrun(stage="smoke-1h", policy_ids=())
+            self.assertEqual(e_pol.exception.code, "ERR_HALO_UNLINKED_POLICIES")
+
+            # H4 zero-Claude model MUST fail closed
+            with self.assertRaises(OrthTriadError) as e_h4:
+                mho.run_orthtriad_modal_dryrun(stage="smoke-1h", model_id="claude_3_5_sonnet")
+            self.assertEqual(e_h4.exception.code, "ERR_H4_CLAUDE_FORBIDDEN")
+
+            # Disabled HALO_OPT_ORTHTRIAD_QSI=0 MUST fail closed
+            os.environ["HALO_OPT_ORTHTRIAD_QSI"] = "0"
+            with self.assertRaises(OrthTriadError) as e_flag:
+                mho.run_orthtriad_modal_dryrun(stage="smoke-1h")
+            self.assertEqual(e_flag.exception.code, "ERR_ORTHTRIAD_FLAG_DISABLED")
+        finally:
+            if prev is None:
+                os.environ.pop("HALO_OPT_ORTHTRIAD_QSI", None)
+            else:
+                os.environ["HALO_OPT_ORTHTRIAD_QSI"] = prev
 
 
 if __name__ == "__main__":

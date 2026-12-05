@@ -1,84 +1,81 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Modular, toggleable (<150 LoC/module) optimization overlay for HALO opt-*."""
+"""Modular, toggleable (<150 LoC/module) optimization overlay for HALO opt-*.
+
+Uses PEP 562 lazy module exports so pure-stdlib CPU safety gates
+(`wc_opti.orthtriad_qsi_gate`, `OptiFlags`) import cleanly with ZERO PyTorch/GPU deps.
+"""
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
+import importlib
+import os
+from typing import Any
 
-from wc_opti.arrow_tok_pack import (
-    ArrowTokStats,
-    pinned_worker_env,
-    reference_three_pass_tokenize_pack,
-    tokenize_and_pack_arrow,
-)
-from wc_opti.frozen_bank_cache import BankCacheKey, CacheStats, FrozenBankCache
-from wc_opti.frozen_bank_k128 import (
-    dequantize_bank_k128,
-    dequantize_bank_tiled_cpu,
-    maybe_patch_dequant_k128,
-    select_dequant_block_k,
-    supports_fused_dequant_k128,
-)
-from wc_opti.frozen_bank_v2 import TwoTierFrozenBankCache, TwoTierStats
-from wc_opti.glu_combine import (
-    deinterleave_concat_gate_up,
-    geglu_tanh_packed,
-    gptoss_glu_packed,
-    softcapped_silu_eager,
-    softcapped_silu_packed,
-)
-from wc_opti.grpo_tree_plan import (
-    GrpoTreePlan,
-    build_causal_tree_mask,
-    build_grpo_tree_plan,
-    build_single_group_tree_plan,
-    score_completion_logprobs_tree,
-    tree_causal_attention,
-)
-from wc_opti.nvml_harness import (
-    ENERGY_VARIANCE_DISCLAIMER,
-    NvmlTelemetryHarness,
-    e2e_geomean_speedup,
-)
-from wc_opti.orthtriad_qsi_gate import (
-    AnchorCheckpointManager,
-    AnchorRollbackEvent,
-    DyadicTwoWayConfig,
-    DyadicTwoWayStoppingGate,
-    DyadicVarianceEstimate,
-    ExactTokenBucketLimiter,
-    MultiChannelQSIConfig,
-    OrthTriadError,
-    OrthTriadSafetyEngine,
-    OrthTriadWiringConfig,
-    P441CascadeConfig,
-    PacedWhiteCircleGate,
-    PreQuenchD3Sensor,
-    ZoneAirlockGate,
-    ZoneAirlockReceipt,
-    detreduce_sum_vectors,
-    exact_q_dyadic_two_way_variance,
-    verify_dyadic_swap_symmetry_q,
-    verify_dyadic_variance_conservation_q,
-)
-from wc_opti.quant_row0_audit import Row0AuditResult, audit_nvfp4_bank_row0, audit_quant_linear_row0
-from wc_opti.silitok_pack import (
-    GEMMA4_CONTRACT,
-    GPTOSS_CONTRACT,
-    INKLING2_CONTRACT,
-    TokenizerContract,
-    halo_digest_rows,
-    pack_bfd_arrow,
-    pack_bfd_reference,
-    validate_docs_contract,
-)
-from wc_opti.tiled_attnres import (
-    attnres_eager,
-    fused_msg_gate_combine,
-    msg_gate_combine_eager,
-    tiled_attnres,
-)
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ArrowTokStats": ("wc_opti.arrow_tok_pack", "ArrowTokStats"),
+    "pinned_worker_env": ("wc_opti.arrow_tok_pack", "pinned_worker_env"),
+    "reference_three_pass_tokenize_pack": ("wc_opti.arrow_tok_pack", "reference_three_pass_tokenize_pack"),
+    "tokenize_and_pack_arrow": ("wc_opti.arrow_tok_pack", "tokenize_and_pack_arrow"),
+    "BankCacheKey": ("wc_opti.frozen_bank_cache", "BankCacheKey"),
+    "CacheStats": ("wc_opti.frozen_bank_cache", "CacheStats"),
+    "FrozenBankCache": ("wc_opti.frozen_bank_cache", "FrozenBankCache"),
+    "dequantize_bank_k128": ("wc_opti.frozen_bank_k128", "dequantize_bank_k128"),
+    "dequantize_bank_tiled_cpu": ("wc_opti.frozen_bank_k128", "dequantize_bank_tiled_cpu"),
+    "maybe_patch_dequant_k128": ("wc_opti.frozen_bank_k128", "maybe_patch_dequant_k128"),
+    "select_dequant_block_k": ("wc_opti.frozen_bank_k128", "select_dequant_block_k"),
+    "supports_fused_dequant_k128": ("wc_opti.frozen_bank_k128", "supports_fused_dequant_k128"),
+    "TwoTierFrozenBankCache": ("wc_opti.frozen_bank_v2", "TwoTierFrozenBankCache"),
+    "TwoTierStats": ("wc_opti.frozen_bank_v2", "TwoTierStats"),
+    "deinterleave_concat_gate_up": ("wc_opti.glu_combine", "deinterleave_concat_gate_up"),
+    "geglu_tanh_packed": ("wc_opti.glu_combine", "geglu_tanh_packed"),
+    "gptoss_glu_packed": ("wc_opti.glu_combine", "gptoss_glu_packed"),
+    "softcapped_silu_eager": ("wc_opti.glu_combine", "softcapped_silu_eager"),
+    "softcapped_silu_packed": ("wc_opti.glu_combine", "softcapped_silu_packed"),
+    "GrpoTreePlan": ("wc_opti.grpo_tree_plan", "GrpoTreePlan"),
+    "build_causal_tree_mask": ("wc_opti.grpo_tree_plan", "build_causal_tree_mask"),
+    "build_grpo_tree_plan": ("wc_opti.grpo_tree_plan", "build_grpo_tree_plan"),
+    "build_single_group_tree_plan": ("wc_opti.grpo_tree_plan", "build_single_group_tree_plan"),
+    "score_completion_logprobs_tree": ("wc_opti.grpo_tree_plan", "score_completion_logprobs_tree"),
+    "tree_causal_attention": ("wc_opti.grpo_tree_plan", "tree_causal_attention"),
+    "ENERGY_VARIANCE_DISCLAIMER": ("wc_opti.nvml_harness", "ENERGY_VARIANCE_DISCLAIMER"),
+    "NvmlTelemetryHarness": ("wc_opti.nvml_harness", "NvmlTelemetryHarness"),
+    "e2e_geomean_speedup": ("wc_opti.nvml_harness", "e2e_geomean_speedup"),
+    "AnchorCheckpointManager": ("wc_opti.orthtriad_qsi_gate", "AnchorCheckpointManager"),
+    "AnchorRollbackEvent": ("wc_opti.orthtriad_qsi_gate", "AnchorRollbackEvent"),
+    "DyadicTwoWayConfig": ("wc_opti.orthtriad_qsi_gate", "DyadicTwoWayConfig"),
+    "DyadicTwoWayStoppingGate": ("wc_opti.orthtriad_qsi_gate", "DyadicTwoWayStoppingGate"),
+    "DyadicVarianceEstimate": ("wc_opti.orthtriad_qsi_gate", "DyadicVarianceEstimate"),
+    "ExactTokenBucketLimiter": ("wc_opti.orthtriad_qsi_gate", "ExactTokenBucketLimiter"),
+    "MultiChannelQSIConfig": ("wc_opti.orthtriad_qsi_gate", "MultiChannelQSIConfig"),
+    "OrthTriadError": ("wc_opti.orthtriad_qsi_gate", "OrthTriadError"),
+    "OrthTriadSafetyEngine": ("wc_opti.orthtriad_qsi_gate", "OrthTriadSafetyEngine"),
+    "OrthTriadWiringConfig": ("wc_opti.orthtriad_qsi_gate", "OrthTriadWiringConfig"),
+    "P441CascadeConfig": ("wc_opti.orthtriad_qsi_gate", "P441CascadeConfig"),
+    "PacedWhiteCircleGate": ("wc_opti.orthtriad_qsi_gate", "PacedWhiteCircleGate"),
+    "PreQuenchD3Sensor": ("wc_opti.orthtriad_qsi_gate", "PreQuenchD3Sensor"),
+    "ZoneAirlockGate": ("wc_opti.orthtriad_qsi_gate", "ZoneAirlockGate"),
+    "ZoneAirlockReceipt": ("wc_opti.orthtriad_qsi_gate", "ZoneAirlockReceipt"),
+    "detreduce_sum_vectors": ("wc_opti.orthtriad_qsi_gate", "detreduce_sum_vectors"),
+    "exact_q_dyadic_two_way_variance": ("wc_opti.orthtriad_qsi_gate", "exact_q_dyadic_two_way_variance"),
+    "verify_dyadic_swap_symmetry_q": ("wc_opti.orthtriad_qsi_gate", "verify_dyadic_swap_symmetry_q"),
+    "verify_dyadic_variance_conservation_q": ("wc_opti.orthtriad_qsi_gate", "verify_dyadic_variance_conservation_q"),
+    "Row0AuditResult": ("wc_opti.quant_row0_audit", "Row0AuditResult"),
+    "audit_nvfp4_bank_row0": ("wc_opti.quant_row0_audit", "audit_nvfp4_bank_row0"),
+    "audit_quant_linear_row0": ("wc_opti.quant_row0_audit", "audit_quant_linear_row0"),
+    "GEMMA4_CONTRACT": ("wc_opti.silitok_pack", "GEMMA4_CONTRACT"),
+    "GPTOSS_CONTRACT": ("wc_opti.silitok_pack", "GPTOSS_CONTRACT"),
+    "INKLING2_CONTRACT": ("wc_opti.silitok_pack", "INKLING2_CONTRACT"),
+    "TokenizerContract": ("wc_opti.silitok_pack", "TokenizerContract"),
+    "halo_digest_rows": ("wc_opti.silitok_pack", "halo_digest_rows"),
+    "pack_bfd_arrow": ("wc_opti.silitok_pack", "pack_bfd_arrow"),
+    "pack_bfd_reference": ("wc_opti.silitok_pack", "pack_bfd_reference"),
+    "validate_docs_contract": ("wc_opti.silitok_pack", "validate_docs_contract"),
+    "attnres_eager": ("wc_opti.tiled_attnres", "attnres_eager"),
+    "fused_msg_gate_combine": ("wc_opti.tiled_attnres", "fused_msg_gate_combine"),
+    "msg_gate_combine_eager": ("wc_opti.tiled_attnres", "msg_gate_combine_eager"),
+    "tiled_attnres": ("wc_opti.tiled_attnres", "tiled_attnres"),
+}
 
 
 def _env_flag(name: str, default: bool = True) -> bool:
@@ -113,68 +110,20 @@ class OptiFlags:
         )
 
 
-__all__ = [
-    "AnchorCheckpointManager",
-    "AnchorRollbackEvent",
-    "ArrowTokStats",
-    "BankCacheKey",
-    "CacheStats",
-    "DyadicTwoWayConfig",
-    "DyadicTwoWayStoppingGate",
-    "DyadicVarianceEstimate",
-    "ENERGY_VARIANCE_DISCLAIMER",
-    "ExactTokenBucketLimiter",
-    "FrozenBankCache",
-    "GEMMA4_CONTRACT",
-    "GPTOSS_CONTRACT",
-    "GrpoTreePlan",
-    "INKLING2_CONTRACT",
-    "MultiChannelQSIConfig",
-    "NvmlTelemetryHarness",
-    "OptiFlags",
-    "OrthTriadError",
-    "OrthTriadSafetyEngine",
-    "OrthTriadWiringConfig",
-    "P441CascadeConfig",
-    "PacedWhiteCircleGate",
-    "PreQuenchD3Sensor",
-    "Row0AuditResult",
-    "TokenizerContract",
-    "TwoTierFrozenBankCache",
-    "TwoTierStats",
-    "ZoneAirlockGate",
-    "ZoneAirlockReceipt",
-    "attnres_eager",
-    "audit_nvfp4_bank_row0",
-    "audit_quant_linear_row0",
-    "build_causal_tree_mask",
-    "build_grpo_tree_plan",
-    "build_single_group_tree_plan",
-    "deinterleave_concat_gate_up",
-    "dequantize_bank_k128",
-    "dequantize_bank_tiled_cpu",
-    "detreduce_sum_vectors",
-    "e2e_geomean_speedup",
-    "exact_q_dyadic_two_way_variance",
-    "fused_msg_gate_combine",
-    "geglu_tanh_packed",
-    "gptoss_glu_packed",
-    "halo_digest_rows",
-    "maybe_patch_dequant_k128",
-    "msg_gate_combine_eager",
-    "pack_bfd_arrow",
-    "pack_bfd_reference",
-    "pinned_worker_env",
-    "reference_three_pass_tokenize_pack",
-    "score_completion_logprobs_tree",
-    "select_dequant_block_k",
-    "softcapped_silu_eager",
-    "softcapped_silu_packed",
-    "supports_fused_dequant_k128",
-    "tiled_attnres",
-    "tokenize_and_pack_arrow",
-    "tree_causal_attention",
-    "validate_docs_contract",
-    "verify_dyadic_swap_symmetry_q",
-    "verify_dyadic_variance_conservation_q",
-]
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    mod = importlib.import_module(mod_name)
+    for export_name, (exp_mod, exp_attr) in _LAZY_EXPORTS.items():
+        if exp_mod == mod_name:
+            globals()[export_name] = getattr(mod, exp_attr)
+    return globals()[name]
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
+
+__all__ = sorted(["OptiFlags", *_LAZY_EXPORTS.keys()])

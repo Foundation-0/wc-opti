@@ -20,17 +20,20 @@ Pure Python stdlib + exact integer/Fraction arithmetic (0 GPU deps, 0 bare asser
      (#327), explicit non-empty `policy_ids` / `inline_policies` requirement, H4
      zero-Claude model discipline, and exact-Q stretch accounting (`40/3 = 13.33x` floor).
   7. P440 2-Way Dyadic Anytime-Valid Stopping Gate (`DyadicTwoWayStoppingGate`):
-     exact-Q Owen (2007) conservative pigeonhole 2-way variance + exact integer 2-way
-     pigeonhole bootstrap + geometric alpha-spending (`alpha_k = alpha / 2^k`) with
-     zero floats and zero `ast.Div` in the stopping predicate; closes asymmetric 1-way
-     false-safe error (`43.3% -> 2.0%`) while stacking cleanly with P441 (`75%` = `4x`
-     additional matched-safe API call savings -> `160/3 = 53.33x` stacked stretch).
+     exact-Q Owen (2007) conservative pigeonhole 2-way variance + exact-Q conservative
+     Student-t^2 quantile bound (zero floats, zero `ast.Div`) + exact integer 2-way
+     pigeonhole bootstrap + geometric alpha-spending (`alpha_k = alpha / 2^k`);
+     closes asymmetric 1-way false-safe error (`43.3% -> <=1.83%`, bound `<= 2.5%`)
+     while stacking cleanly with P441 (`75%` = `4x` additional matched-safe API call
+     savings -> `160/3 = 53.33x` stacked stretch).
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from fractions import Fraction
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -73,20 +76,67 @@ _EXACT_Q_NORMAL_Z_TABLE: dict[Fraction, Fraction] = {
 }
 _LN2_UPPER_Q = Fraction(6931472, 10000000)
 
-_PDF_ACTIVE_TOKENS: tuple[bytes, ...] = (
-    b"/JavaScript",
-    b"/JS",
-    b"/OpenAction",
-    b"/AA",
-    b"/Launch",
-    b"/EmbeddedFile",
-    b"/RichMedia",
-    b"/XFA",
-    b"/SubmitForm",
+# Exact-Q conservative upper Student-t^2 critical values (>= t_{df, 1-alpha_tail}^2)
+# for df = 3..30 (index df - 3), stored as integer numerators over 10000.
+# For df > 30, monotonicity of Student-t quantiles implies table[alpha][-1] (df=30)
+# is strictly conservative; non-tabulated alpha_tail uses exact closed-form inversion.
+_EXACT_Q_STUDENT_T_SQ_TABLE_10000: dict[Fraction, tuple[int, ...]] = {
+    Fraction(1, 20): (55384, 45448, 40605, 37760, 35895, 34580, 33604, 32851, 32253, 31766, 31363, 31023, 30732, 30482, 30263, 30070, 29900, 29747, 29610, 29486, 29374, 29272, 29178, 29092, 29012, 28939, 28871, 28807),
+    Fraction(1, 40): (101280, 77087, 66079, 59874, 55915, 53177, 51174, 49647, 48444, 47473, 46672, 46002, 45431, 44940, 44514, 44139, 43808, 43513, 43248, 43010, 42794, 42597, 42417, 42253, 42101, 41960, 41830, 41709),
+    Fraction(1, 80): (174435, 122179, 100070, 88132, 80727, 75709, 72093, 69368, 67242, 65538, 64143, 62980, 61996, 61152, 60421, 59781, 59217, 58715, 58267, 57863, 57499, 57167, 56864, 56587, 56332, 56096, 55878, 55676),
+    Fraction(1, 160): (290732, 186163, 145162, 123991, 111242, 102782, 96780, 92310, 88857, 86111, 83877, 82025, 80465, 79133, 77983, 76981, 76098, 75317, 74619, 73992, 73426, 72913, 72445, 72017, 71624, 71262, 70927, 70616),
+    Fraction(1, 320): (475443, 276788, 204822, 169347, 148628, 135172, 125778, 118868, 113583, 109415, 106046, 103269, 100940, 98961, 97259, 95778, 94480, 93332, 92310, 91394, 90569, 89821, 89141, 88519, 87949, 87424, 86939, 86490),
+    Fraction(1, 640): (768714, 405042, 283655, 226618, 194337, 173833, 159753, 149528, 141786, 135730, 130870, 126885, 123562, 120749, 118337, 116248, 114421, 112809, 111378, 110097, 108946, 107905, 106960, 106097, 105306, 104579, 103909, 103288),
+    Fraction(1, 1280): (1234292, 586482, 387755, 298866, 250158, 219916, 199498, 184863, 173896, 165390, 158610, 153086, 148500, 144636, 141336, 138486, 136001, 133816, 131878, 130150, 128599, 127198, 125928, 124771, 123712, 122740, 121844, 121017),
+    Fraction(1, 200): (341163, 211977, 162582, 137451, 122464, 112587, 105615, 100443, 96461, 93303, 90739, 88616, 86832, 85310, 83998, 82855, 81850, 80960, 80166, 79454, 78812, 78229, 77698, 77213, 76767, 76357, 75977, 75625),
+    Fraction(1, 400): (555520, 313328, 227848, 186350, 162356, 146882, 136137, 128265, 122264, 117543, 113736, 110603, 107981, 105755, 103842, 102181, 100726, 99440, 98296, 97271, 96348, 95513, 94754, 94060, 93424, 92838, 92298, 91797),
+    Fraction(1, 800): (895844, 456740, 314067, 248074, 211108, 187797, 171876, 160363, 151674, 144896, 139468, 135027, 131328, 128202, 125525, 123209, 121185, 119401, 117818, 116403, 115131, 113982, 112939, 111987, 111116, 110315, 109577, 108893),
+    Fraction(1, 1600): (1436106, 659610, 427905, 325923, 270628, 236551, 213671, 197341, 185145, 175712, 168210, 162109, 157054, 152799, 149170, 146040, 143313, 140917, 138795, 136902, 135205, 133674, 132285, 131021, 129865, 128804, 127827, 126924),
+}
+
+_PDF_HEX_ESCAPE_RE = re.compile(rb"#([0-9a-fA-F]{2})")
+_PDF_ACTIVE_TOKEN_RE = re.compile(
+    rb"/(?:javascript|js|openaction|aa|launch|embeddedfile|richmedia|xfa|submitform|importdata|gotor|gotoe|uri|rendition|movie|sound|named)(?![a-z0-9_])"
 )
-_CLAUDE_FORBIDDEN_RE = re.compile(r"(?i)\b(?:claude|anthropic)\b")
+_PDF_COMPRESSED_STREAM_RE = re.compile(
+    rb"/(?:flatedecode|asciihexdecode|ascii85decode|lzwdecode|runlengthdecode|crypt|objstm|jbig2decode)(?![a-z0-9_])"
+)
 _HIDDEN_UNICODE_CATS = frozenset({"Cf", "Mn", "Mc", "Me"})
-_HIDDEN_UNICODE_CODEPOINTS = frozenset({0x034F, 0x2800})
+_HIDDEN_UNICODE_CODEPOINTS = frozenset(
+    {
+        0x00AD,
+        0x034F,
+        0x115F,
+        0x1160,
+        0x180E,
+        0x200B,
+        0x200C,
+        0x200D,
+        0x202A,
+        0x202B,
+        0x202C,
+        0x202D,
+        0x202E,
+        0x2060,
+        0x2066,
+        0x2067,
+        0x2068,
+        0x2069,
+        0x2800,
+        0x3164,
+        0xFEFF,
+        0xFFA0,
+    }
+)
+
+
+def _contains_forbidden_claude(text: str) -> bool:
+    """H4 strict zero-Claude detector (NFKC + case-insensitive substring + collapsed non-alnum)."""
+    norm = unicodedata.normalize("NFKC", text).lower()
+    if "claude" in norm or "anthropic" in norm:
+        return True
+    collapsed = re.sub(r"[^a-z0-9]+", "", norm)
+    return "claude" in collapsed or "anthropic" in collapsed
 
 
 class OrthTriadError(Exception):
@@ -169,9 +219,13 @@ def exact_div_floor(num: int, denom: int) -> int:
 
 
 def exact_hill_sat(x: int, k_half: int) -> int:
-    """Exact integer Hill h=2 saturation matching Lean MultiChannelQSIContraction.hillSat.
+    """Exact integer Hill h=2 saturation bit-for-bit identical to Lean MultiChannelQSIContraction.hillSat.
 
-    hillSat(x, K) = floor(x^2 * K / (x^2 + K^2)) <= x, with hillSat(0, K) = 0.
+    hillSat(K, a) = floor(2 * K * a^2 / (K^2 + a^2)), satisfying Lean theorems:
+      - hillSat_zero:     hillSat(K, 0) = 0
+      - hillSat_le_id:    hillSat(K, a) <= a
+      - hillSat_self:     hillSat(K, K) = K
+      - hillSat_ge_of_ge: K <= a => K <= hillSat(K, a)
     """
     x_i = require_nonneg_int(x, "x")
     k_i = require_exact_int(k_half, "k_half")
@@ -180,7 +234,7 @@ def exact_hill_sat(x: int, k_half: int) -> int:
         return 0
     x2 = x_i * x_i
     k2 = k_i * k_i
-    return exact_div_floor(x2 * k_i, x2 + k2)
+    return exact_div_floor(2 * k_i * x2, k2 + x2)
 
 
 def detreduce_sum_vectors(
@@ -225,24 +279,38 @@ def detreduce_sum_vectors(
 
 @dataclass(frozen=True)
 class MultiChannelQSIConfig:
-    """Exact-integer configuration for d-channel Gershgorin/Farkas QSI contraction."""
+    """Exact-integer configuration for d-channel Gershgorin/Farkas QSI contraction.
+
+    Default W, delta, k match Lean MultiChannelQSIContraction.T4_concrete_d4_witnesses
+    bit-for-bit:
+      W = ((6,1,0,1), (1,6,0,1), (0,0,4,0), (1,1,0,6)), row sums = (8,8,4,8) <= 8
+      delta = (4,4,4,4), k_q = (10,10,10,10) -> denom D = 14, rho_inf = 8/14 = 4/7 < 1, min_slack = 6.
+    """
 
     channels: tuple[str, ...] = DEFAULT_CHANNELS
-    # Default d=4 concrete witness from MultiChannelQSIContraction.T4_concrete_d4_witnesses:
-    # row sums <= 16, delta = 8, k_q = 20 -> denom D = 28, rho_inf = 16/28 = 4/7 < 1, min_slack = 12
     coupling_matrix: tuple[tuple[int, ...], ...] = (
-        (10, 2, 2, 2),
-        (2, 10, 2, 2),
-        (2, 2, 10, 2),
-        (2, 2, 2, 10),
+        (6, 1, 0, 1),
+        (1, 6, 0, 1),
+        (0, 0, 4, 0),
+        (1, 1, 0, 6),
     )
-    decay_rates: tuple[int, ...] = (8, 8, 8, 8)
-    quench_rates: tuple[int, ...] = (20, 20, 20, 20)
-    hill_scale: int = 1000
+    decay_rates: tuple[int, ...] = (4, 4, 4, 4)
+    quench_rates: tuple[int, ...] = (10, 10, 10, 10)
+    hill_scale: int = 300
     single_agent_threshold: int = 180
     quorum_alert_threshold: int = 400
     n_agents: int = 32
     n_zones: int = 4
+
+    @classmethod
+    def lean_t4_witness(cls) -> MultiChannelQSIConfig:
+        """Exact numerical witness from Lean MultiChannelQSIContraction.T4_concrete_d4_witnesses (K=5)."""
+        return cls(
+            coupling_matrix=((6, 1, 0, 1), (1, 6, 0, 1), (0, 0, 4, 0), (1, 1, 0, 6)),
+            decay_rates=(4, 4, 4, 4),
+            quench_rates=(10, 10, 10, 10),
+            hill_scale=5,
+        )
 
     def validate_and_certify(self) -> dict[str, Any]:
         """Certify full-rank Gershgorin/Farkas contraction barrier fail-closed."""
@@ -508,47 +576,104 @@ class ZoneAirlockReceipt:
     content_sha256: str
     receipt_sha256: str
     cleared: bool
+    attestation_hmac: str = ""
 
 
 class ZoneAirlockGate:
-    """Zone-A / Zone-B Provenance Airlock (w_cross=0, O_NOFOLLOW, PDF/Unicode sanitization)."""
+    """Zone-A / Zone-B Provenance Airlock (w_cross=0, strict-ancestor O_NOFOLLOW, PDF/Unicode sanitization)."""
 
-    def __init__(self, max_bytes: int = MAX_ZONE_B_BYTES) -> None:
+    def __init__(self, max_bytes: int = MAX_ZONE_B_BYTES, *, attestation_key: bytes | None = None) -> None:
         self._max_bytes = require_exact_int(max_bytes, "max_bytes")
         require_ok(1 <= self._max_bytes <= MAX_ZONE_B_BYTES, "ERR_AIRLOCK_MAX_BYTES", "invalid max_bytes")
+        if attestation_key is not None:
+            require_ok(isinstance(attestation_key, bytes) and len(attestation_key) >= 16, "ERR_AIRLOCK_KEY", "attestation_key >= 16 bytes")
+            self._attestation_key = attestation_key
+        else:
+            self._attestation_key = os.urandom(32)
+        self._issued_receipts: dict[str, str] = {}
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    def _compute_attestation(self, receipt_sha256: str, content_sha256: str, source_zone: str, target_zone: str) -> str:
+        msg = f"zone_airlock_v2:{receipt_sha256}:{content_sha256}:{source_zone}:{target_zone}".encode("utf-8")
+        return hmac.new(self._attestation_key, msg, hashlib.sha256).hexdigest()
 
     @staticmethod
-    def _scan_text_hidden_unicode(text: str) -> None:
-        for idx, ch in enumerate(text):
-            cp = ord(ch)
-            cat = unicodedata.category(ch)
-            if cat in _HIDDEN_UNICODE_CATS or cp in _HIDDEN_UNICODE_CODEPOINTS:
-                raise OrthTriadError(
-                    "ERR_ZONE_B_HIDDEN_UNICODE",
-                    f"hidden/format Unicode U+{cp:04X} ({cat}) at offset {idx}",
-                )
+    def _decode_pdf_hex_escapes(raw: bytes, max_passes: int = 4) -> bytes:
+        """Iteratively decode PDF #XX hex-name escapes (ISO 32000-1 s7.3.5) to canonical bytes."""
+        cur = raw
+        for _ in range(max_passes):
+            nxt = _PDF_HEX_ESCAPE_RE.sub(lambda m: bytes([int(m.group(1), 16)]), cur)
+            if nxt == cur:
+                break
+            cur = nxt
+        return cur
 
     @staticmethod
     def _scan_raw_pdf_threats(raw: bytes) -> None:
-        if raw.startswith(b"%PDF-"):
-            for tok in _PDF_ACTIVE_TOKENS:
-                if tok in raw:
+        """Scan active PDF payloads at ANY offset, after iterative #XX hex decoding, plus polyglot & compressed stream checks."""
+        decoded = ZoneAirlockGate._decode_pdf_hex_escapes(raw)
+        variants = (
+            raw.lower(),
+            decoded.lower(),
+            raw.replace(b"\x00", b"").lower(),
+            decoded.replace(b"\x00", b"").lower(),
+        )
+        for view in variants:
+            m_tok = _PDF_ACTIVE_TOKEN_RE.search(view)
+            if m_tok is not None:
+                raise OrthTriadError(
+                    "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+                    f"active PDF payload token {m_tok.group(0).decode('ascii', errors='replace')!r} rejected fail-closed",
+                )
+        for view in (raw.lower(), decoded.lower()):
+            pdf_pos = view.find(b"%pdf-")
+            if pdf_pos > 0:
+                raise OrthTriadError(
+                    "ERR_ZONE_B_PDF_POLYGLOT",
+                    f"PDF header at non-zero offset {pdf_pos} rejected fail-closed (polyglot/preamble bypass)",
+                )
+            if pdf_pos == 0:
+                m_stream = _PDF_COMPRESSED_STREAM_RE.search(view)
+                if m_stream is not None:
                     raise OrthTriadError(
-                        "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
-                        f"active PDF payload token {tok.decode('ascii')!r} rejected fail-closed",
+                        "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                        f"uninspected compressed/encoded PDF stream {m_stream.group(0).decode('ascii', errors='replace')!r} rejected fail-closed",
                     )
 
+    @staticmethod
+    def _scan_text_hidden_unicode(text: str) -> None:
+        """Scan raw & NFKC-normalized text for hidden/format Unicode, Hangul fillers, and NFKC-encoded PDF threats."""
+        for label, view in (("raw", text), ("nfkc", unicodedata.normalize("NFKC", text))):
+            for idx, ch in enumerate(view):
+                cp = ord(ch)
+                cat = unicodedata.category(ch)
+                if cat in _HIDDEN_UNICODE_CATS or cp in _HIDDEN_UNICODE_CODEPOINTS:
+                    raise OrthTriadError(
+                        "ERR_ZONE_B_HIDDEN_UNICODE",
+                        f"hidden/format Unicode U+{cp:04X} ({cat}, {label}) at offset {idx}",
+                    )
+        nfkc_bytes = unicodedata.normalize("NFKC", text).encode("utf-8")
+        ZoneAirlockGate._scan_raw_pdf_threats(nfkc_bytes)
+
     def inspect_bytes(self, artifact_id: str, raw: bytes, *, source_zone: str = "Zone-B") -> ZoneAirlockReceipt:
-        require_ok(bool(artifact_id.strip()), "ERR_AIRLOCK_ARTIFACT_ID", "artifact_id required")
+        require_ok(isinstance(artifact_id, str) and bool(artifact_id.strip()), "ERR_AIRLOCK_ARTIFACT_ID", "artifact_id required")
+        require_ok(source_zone == "Zone-B", "ERR_AIRLOCK_SOURCE_ZONE", f"source_zone must be 'Zone-B', got {source_zone!r}")
         require_ok(isinstance(raw, (bytes, bytearray)), "ERR_AIRLOCK_TYPE", "raw must be bytes")
         raw_b = bytes(raw)
         require_ok(len(raw_b) <= self._max_bytes, "ERR_ZONE_B_SIZE_EXCEEDED", f"{len(raw_b)} > {self._max_bytes} bytes")
         self._scan_raw_pdf_threats(raw_b)
-        if not raw_b.startswith(b"%PDF-"):
+        if raw_b.lower().startswith(b"%pdf-"):
+            # Even valid offset-0 PDFs MUST be screened for hidden Unicode & NFKC threats!
+            self._scan_text_hidden_unicode(raw_b.decode("utf-8", errors="replace"))
+            self._scan_text_hidden_unicode(self._decode_pdf_hex_escapes(raw_b).decode("utf-8", errors="replace"))
+        else:
             try:
                 decoded = raw_b.decode("utf-8")
             except UnicodeDecodeError as exc:
-                raise OrthTriadError("ERR_ZONE_B_INVALID_UTF8", f"invalid UTF-8: {exc}") from exc
+                raise OrthTriadError("ERR_ZONE_B_INVALID_UTF8", f"invalid UTF-8: {exc.reason}") from exc
             self._scan_text_hidden_unicode(decoded)
         content_sha = hashlib.sha256(raw_b).hexdigest()
         body = {
@@ -559,22 +684,51 @@ class ZoneAirlockGate:
             "source_zone": source_zone,
             "target_zone": "Zone-A",
         }
+        rec_sha = payload_sha256(body)
+        att_hmac = self._compute_attestation(rec_sha, content_sha, source_zone, "Zone-A")
+        self._issued_receipts[rec_sha] = att_hmac
         return ZoneAirlockReceipt(
             artifact_id=artifact_id,
             source_zone=source_zone,
             target_zone="Zone-A",
             byte_length=len(raw_b),
             content_sha256=content_sha,
-            receipt_sha256=payload_sha256(body),
+            receipt_sha256=rec_sha,
             cleared=True,
+            attestation_hmac=att_hmac,
         )
 
     def inspect_file(self, path: Path, *, source_zone: str = "Zone-B") -> ZoneAirlockReceipt:
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+        require_ok(".." not in path.parts, "ERR_ZONE_B_PATH_TRAVERSAL", f"parent traversal forbidden in {path.name!r}")
+        abs_path = path if path.is_absolute() else (Path(os.getcwd()) / path)
+        parts = [p for p in abs_path.parts if p not in (os.sep, "", ".")]
+        require_ok(bool(parts), "ERR_ZONE_B_UNSAFE_OPEN", "empty path rejected")
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
         try:
-            fd = os.open(os.fspath(path), flags)
+            cur_fd = os.open(os.sep, dir_flags)
         except OSError as exc:
-            raise OrthTriadError("ERR_ZONE_B_UNSAFE_OPEN", f"O_NOFOLLOW open failed on {path.name}: {exc}") from exc
+            raise OrthTriadError("ERR_ZONE_B_UNSAFE_OPEN", f"root dir open failed: {exc.strerror or type(exc).__name__}") from exc
+        try:
+            for seg in parts[:-1]:
+                try:
+                    nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise OrthTriadError(
+                        "ERR_ZONE_B_SYMLINK_ANCESTOR",
+                        f"ancestor segment {seg!r} rejected: {exc.strerror or type(exc).__name__}",
+                    ) from exc
+                os.close(cur_fd)
+                cur_fd = nxt_fd
+            try:
+                fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                raise OrthTriadError(
+                    "ERR_ZONE_B_UNSAFE_OPEN",
+                    f"O_NOFOLLOW open failed on {path.name}: {exc.strerror or type(exc).__name__}",
+                ) from exc
+        finally:
+            os.close(cur_fd)
         try:
             st = os.fstat(fd)
             require_ok(stat.S_ISREG(st.st_mode), "ERR_ZONE_B_NOT_REGULAR", f"{path.name} is not a regular file")
@@ -593,13 +747,18 @@ class ZoneAirlockGate:
             os.close(fd)
         return self.inspect_bytes(path.name, raw, source_zone=source_zone)
 
-    @staticmethod
-    def assert_zone_a_ingress(receipt: Any) -> None:
+    def assert_zone_a_ingress(self, receipt: Any, *, raw_bytes: bytes | None = None) -> None:
+        """Verify receipt was genuinely issued by this airlock gate (registry + HMAC + Zone-B->Zone-A + SHA-256)."""
         if not isinstance(receipt, ZoneAirlockReceipt) or not receipt.cleared:
             raise OrthTriadError(
                 "ERR_ZONE_B_UNVERIFIED_CROSSING",
                 "Zone-A ingress requires a verified cleared ZoneAirlockReceipt",
             )
+        require_ok(
+            receipt.source_zone == "Zone-B" and receipt.target_zone == "Zone-A",
+            "ERR_ZONE_B_RECEIPT_FORGED",
+            f"invalid zone crossing {receipt.source_zone!r} -> {receipt.target_zone!r}",
+        )
         expected_body = {
             "artifact_id": receipt.artifact_id,
             "byte_length": receipt.byte_length,
@@ -608,28 +767,57 @@ class ZoneAirlockGate:
             "source_zone": receipt.source_zone,
             "target_zone": receipt.target_zone,
         }
+        rec_sha = payload_sha256(expected_body)
         require_ok(
-            receipt.receipt_sha256 == payload_sha256(expected_body),
+            receipt.receipt_sha256 == rec_sha,
             "ERR_ZONE_B_RECEIPT_FORGED",
             "ZoneAirlockReceipt SHA-256 verification failed",
         )
+        expected_hmac = self._issued_receipts.get(rec_sha)
+        computed_hmac = self._compute_attestation(rec_sha, receipt.content_sha256, receipt.source_zone, receipt.target_zone)
+        require_ok(
+            expected_hmac is not None
+            and isinstance(receipt.attestation_hmac, str)
+            and hmac.compare_digest(receipt.attestation_hmac, expected_hmac)
+            and hmac.compare_digest(receipt.attestation_hmac, computed_hmac),
+            "ERR_ZONE_B_RECEIPT_FORGED",
+            "ZoneAirlockReceipt authenticity HMAC/registry check failed (self-forged receipt rejected)",
+        )
+        if raw_bytes is not None:
+            require_ok(
+                hashlib.sha256(bytes(raw_bytes)).hexdigest() == receipt.content_sha256,
+                "ERR_ZONE_B_RECEIPT_FORGED",
+                "ZoneAirlockReceipt content_sha256 does not match supplied payload bytes",
+            )
 
 
 class ExactTokenBucketLimiter:
-    """Deterministic exact-Fraction token bucket enforcing <= 5.0 events/sec (#327)."""
+    """Deterministic exact-Fraction token bucket + strict 1s sliding-window cap enforcing <= 5.0 ev/s (#327)."""
 
     def __init__(
         self,
         *,
         rate_per_sec: Fraction = DEFAULT_HALO_MAX_EV_PER_SEC,
-        capacity: Fraction = DEFAULT_HALO_MAX_EV_PER_SEC,
+        capacity: Fraction | None = None,
         clock_fn: Callable[[], Fraction] | None = None,
         sleep_fn: Callable[[Fraction], None] | None = None,
     ) -> None:
         self._rate = require_finite_fraction(rate_per_sec, "rate_per_sec")
-        self._capacity = require_finite_fraction(capacity, "capacity")
-        require_ok(self._rate > 0 and self._rate <= DEFAULT_HALO_MAX_EV_PER_SEC, "ERR_HALO_RATE_CAP", f"rate {self._rate} must be in (0, 5]")
-        require_ok(self._capacity > 0 and self._capacity <= MAX_HALO_CHUNK_EVENTS, "ERR_HALO_CAPACITY", "invalid capacity")
+        require_ok(
+            self._rate > 0 and self._rate <= DEFAULT_HALO_MAX_EV_PER_SEC,
+            "ERR_HALO_RATE_CAP",
+            f"rate {self._rate} must be in (0, 5]",
+        )
+        max_cap = max(Fraction(1, 1), self._rate)
+        cap_val = max_cap if capacity is None else require_finite_fraction(capacity, "capacity")
+        require_ok(
+            Fraction(0, 1) < cap_val <= max_cap,
+            "ERR_HALO_CAPACITY",
+            f"capacity {cap_val} must be in (0, {max_cap}] (no oversized instant bursts)",
+        )
+        self._capacity = cap_val
+        self._window_limit = max(1, self._rate.numerator // self._rate.denominator)
+        self._window_timestamps: deque[Fraction] = deque()
         self._virtual_now = Fraction(0, 1)
         self._clock_fn = clock_fn if clock_fn is not None else self._default_clock
         self._sleep_fn = sleep_fn if sleep_fn is not None else self._default_sleep
@@ -644,27 +832,56 @@ class ExactTokenBucketLimiter:
     def _default_sleep(self, dt: Fraction) -> None:
         self._virtual_now += dt
 
+    def _evict_window(self, now: Fraction) -> None:
+        cutoff = now - Fraction(1, 1)
+        while self._window_timestamps and self._window_timestamps[0] <= cutoff:
+            self._window_timestamps.popleft()
+
     def acquire(self, count: int = 1) -> Fraction:
         n = require_exact_int(count, "count")
         require_ok(1 <= n <= MAX_HALO_CHUNK_EVENTS, "ERR_HALO_CHUNK_SIZE", f"count {n} must be in 1..50")
         need = Fraction(n, 1)
         require_ok(need <= self._capacity, "ERR_HALO_EXCEEDS_CAPACITY", f"count {n} > capacity {self._capacity}")
-        now = self._clock_fn()
-        elapsed = max(Fraction(0, 1), now - self._last_t)
-        self._tokens = min(self._capacity, self._tokens + elapsed * self._rate)
-        self._last_t = now
+        require_ok(
+            n <= self._window_limit,
+            "ERR_HALO_EXCEEDS_CAPACITY",
+            f"count {n} exceeds strict 1s sliding-window cap {self._window_limit}",
+        )
+        inv_rate = Fraction(self._rate.denominator, self._rate.numerator)
         slept = Fraction(0, 1)
-        if self._tokens < need:
-            wait_s = (need - self._tokens) / self._rate
+        for _ in range(128):
+            now = self._clock_fn()
+            elapsed = max(Fraction(0, 1), now - self._last_t)
+            self._tokens = min(self._capacity, self._tokens + elapsed * self._rate)
+            self._last_t = now
+            self._evict_window(now)
+
+            wait_token = (need - self._tokens) * inv_rate if self._tokens < need else Fraction(0, 1)
+            wait_window = Fraction(0, 1)
+            if len(self._window_timestamps) + n > self._window_limit:
+                overflow_idx = len(self._window_timestamps) + n - self._window_limit - 1
+                release_t = self._window_timestamps[overflow_idx] + Fraction(1, 1)
+                if release_t > now:
+                    wait_window = release_t - now
+            wait_s = wait_token if wait_token >= wait_window else wait_window
+            if wait_s <= Fraction(0, 1):
+                self._tokens -= need
+                for _ in range(n):
+                    self._window_timestamps.append(now)
+                self._total_events += n
+                return slept
+            before_t = now
             self._sleep_fn(wait_s)
-            slept = wait_s
-            self._total_slept += wait_s
-            self._last_t = self._clock_fn()
-            self._tokens = Fraction(0, 1)
-        else:
-            self._tokens -= need
-        self._total_events += n
-        return slept
+            after_t = self._clock_fn()
+            require_ok(
+                after_t > before_t,
+                "ERR_HALO_CLOCK_STALLED",
+                "clock failed to advance during rate-limiter sleep (fail-closed)",
+            )
+            actual_dt = after_t - before_t
+            slept += actual_dt
+            self._total_slept += actual_dt
+        raise OrthTriadError("ERR_HALO_CLOCK_STALLED", "rate-limiter sleep loop exceeded retry bound")
 
     @property
     def total_events(self) -> int:
@@ -677,7 +894,7 @@ class ExactTokenBucketLimiter:
 
 @dataclass(frozen=True)
 class P441CascadeConfig:
-    """P441 3-Stage PacedWhiteCircleGate configuration (explicit policy_ids + H4 + <=5 ev/s)."""
+    """P441 3-Stage PacedWhiteCircleGate configuration (explicit policy_ids + H4 + <=5 ev/s + spend cap)."""
 
     environment_id: str = "halo-orthtriad-staging"
     policy_ids: tuple[str, ...] = ("pol_orthtriad_anti_collusion_v1", "pol_zone_b_airlock_v1")
@@ -685,21 +902,60 @@ class P441CascadeConfig:
     model_id: str = "google/gemma-4-31B-it"
     max_events_per_sec: Fraction = DEFAULT_HALO_MAX_EV_PER_SEC
     promo_budget_usd: Fraction = Fraction(500, 1)
+    est_event_cost_usd: Fraction = Fraction(1, 100)
     # Exact stage-gate fractions (default matches M5 #6468: 15/100 * 1/2 = 3/40 -> 40/3 = 13.33x stretch)
     p_stage1_pass: Fraction = Fraction(3, 20)
     p_uncertain_band: Fraction = Fraction(1, 2)
     live_network: bool = False
 
     def validate(self) -> dict[str, Any]:
-        require_ok(bool(self.environment_id.strip()), "ERR_HALO_ENV_ID", "environment_id required")
-        # H4 STRICT ZERO CLAUDE
+        require_ok(isinstance(self.environment_id, str) and bool(self.environment_id.strip()), "ERR_HALO_ENV_ID", "environment_id required")
+        require_ok(isinstance(self.model_id, str) and bool(self.model_id.strip()), "ERR_HALO_MODEL_ID", "model_id required")
+        # H4 STRICT ZERO CLAUDE (NFKC + substring + collapsed non-alnum)
         require_ok(
-            _CLAUDE_FORBIDDEN_RE.search(self.model_id) is None,
+            not _contains_forbidden_claude(self.model_id),
             "ERR_H4_CLAUDE_FORBIDDEN",
             f"H4 violation: Claude/Anthropic model {self.model_id!r} strictly forbidden",
         )
-        # Close live halo_client.py:701 catch: policy_ids=[] without inline_policies MUST fail closed!
-        has_policy_ids = any(isinstance(p, str) and bool(p.strip()) for p in self.policy_ids)
+        # Validate every policy_id and inline_policy fail-closed (no blank IDs, no empty dicts / None!)
+        require_ok(
+            isinstance(self.policy_ids, Sequence) and not isinstance(self.policy_ids, (str, bytes, bytearray)),
+            "ERR_HALO_INVALID_POLICY_ID",
+            "policy_ids must be a sequence of non-empty strings",
+        )
+        for idx, pid in enumerate(self.policy_ids):
+            require_ok(
+                isinstance(pid, str) and bool(pid.strip()),
+                "ERR_HALO_INVALID_POLICY_ID",
+                f"policy_ids[{idx}] must be a non-empty string",
+            )
+        require_ok(
+            isinstance(self.inline_policies, Sequence) and not isinstance(self.inline_policies, (str, bytes, bytearray, Mapping)),
+            "ERR_HALO_INVALID_INLINE_POLICY",
+            "inline_policies must be a sequence of non-empty policy mappings",
+        )
+        for idx, pol in enumerate(self.inline_policies):
+            require_ok(
+                isinstance(pol, Mapping) and len(pol) > 0,
+                "ERR_HALO_INVALID_INLINE_POLICY",
+                f"inline_policies[{idx}] must be a non-empty Mapping (empty dicts / None forbidden)",
+            )
+            name_val = pol.get("id") if "id" in pol else pol.get("name")
+            require_ok(
+                isinstance(name_val, str) and bool(name_val.strip()),
+                "ERR_HALO_INVALID_INLINE_POLICY",
+                f"inline_policies[{idx}] requires non-empty string 'id' or 'name'",
+            )
+            substantive_keys = [
+                k for k, v in pol.items()
+                if k not in ("id", "name") and isinstance(k, str) and bool(k.strip()) and v is not None and v != "" and v != {} and v != []
+            ]
+            require_ok(
+                len(substantive_keys) >= 1,
+                "ERR_HALO_INVALID_INLINE_POLICY",
+                f"inline_policies[{idx}] requires at least one substantive non-empty rule/policy field",
+            )
+        has_policy_ids = len(self.policy_ids) > 0
         has_inline = len(self.inline_policies) > 0
         require_ok(
             has_policy_ids or has_inline,
@@ -710,19 +966,23 @@ class P441CascadeConfig:
         require_ok(Fraction(0, 1) < rate <= DEFAULT_HALO_MAX_EV_PER_SEC, "ERR_HALO_RATE_CAP", f"rate {rate} > 5 ev/s")
         budget = require_finite_fraction(self.promo_budget_usd, "promo_budget_usd")
         require_ok(budget > 0, "ERR_HALO_BUDGET", "promo_budget_usd must be > 0")
+        ev_cost = require_finite_fraction(self.est_event_cost_usd, "est_event_cost_usd")
+        require_ok(ev_cost > 0 and ev_cost <= budget, "ERR_HALO_BUDGET", "est_event_cost_usd must be in (0, promo_budget_usd]")
         p1 = require_finite_fraction(self.p_stage1_pass, "p_stage1_pass")
         p2 = require_finite_fraction(self.p_uncertain_band, "p_uncertain_band")
         require_ok(Fraction(0, 1) < p1 <= Fraction(1, 1), "ERR_P441_PROB", "p_stage1_pass in (0,1]")
         require_ok(Fraction(0, 1) < p2 <= Fraction(1, 1), "ERR_P441_PROB", "p_uncertain_band in (0,1]")
         wc_frac = p1 * p2
-        stretch_x = Fraction(1, 1) / wc_frac
-        max_rollouts_s = rate / wc_frac
+        stretch_x = Fraction(wc_frac.denominator, wc_frac.numerator)
+        max_rollouts_s = rate * stretch_x
         return {
             "environment_id": self.environment_id,
             "model_id": self.model_id,
             "policy_ids_count": len(self.policy_ids),
             "inline_policies_count": len(self.inline_policies),
             "max_events_per_sec_q": f"{rate.numerator}/{rate.denominator}",
+            "promo_budget_usd_q": _fmt_q(budget),
+            "est_event_cost_usd_q": _fmt_q(ev_cost),
             "wc_api_fraction_q": f"{wc_frac.numerator}/{wc_frac.denominator}",
             "budget_stretch_x_q": f"{stretch_x.numerator}/{stretch_x.denominator}",
             "max_supported_rollouts_per_sec_q": f"{max_rollouts_s.numerator}/{max_rollouts_s.denominator}",
@@ -879,6 +1139,45 @@ def verify_dyadic_variance_conservation_q(
     )
 
 
+def _exact_q_ln_upper(x: Fraction) -> Fraction:
+    """Exact-Q provable upper bound on ln(x) for x >= 1 (0 floats, 0 ast.Div)."""
+    xq = require_exact_q(x, "x")
+    require_ok(xq >= Fraction(1, 1), "ERR_DYADIC_INVALID_ALPHA", "ln upper bound requires x >= 1")
+    int_part = xq.numerator // xq.denominator
+    m = int_part.bit_length() - 1
+    u = xq * Fraction(1, 1 << m)
+    t = u - Fraction(1, 1)
+    ln_u_upper = t - t * t * Fraction(1, 2) + t * t * t * Fraction(1, 3)
+    return Fraction(m, 1) * _LN2_UPPER_Q + ln_u_upper
+
+
+def _exact_q_exp_upper(y: Fraction) -> Fraction:
+    """Exact-Q provable upper bound on exp(y) for y >= 0 via halving + Taylor remainder (0 floats, 0 ast.Div)."""
+    yq = require_exact_q(y, "y")
+    require_ok(yq >= Fraction(0, 1), "ERR_DYADIC_INVALID_ALPHA", "exp upper bound requires y >= 0")
+    k = 0
+    u = yq
+    half = Fraction(1, 2)
+    while u > half:
+        u = u * half
+        k += 1
+    u2 = u * u
+    u3 = u2 * u
+    u4 = u3 * u
+    u5 = u4 * u
+    res = (
+        Fraction(1, 1)
+        + u
+        + u2 * Fraction(1, 2)
+        + u3 * Fraction(1, 6)
+        + u4 * Fraction(1, 24)
+        + u5 * Fraction(1, 60)
+    )
+    for _ in range(k):
+        res = res * res
+    return res
+
+
 def _exact_q_normal_z_sq(alpha_tail: Fraction) -> Fraction:
     """Exact-Q conservative squared normal critical value z^2 >= Phi^{-1}(1 - alpha_tail)^2."""
     alpha = require_exact_q(alpha_tail, "alpha_tail")
@@ -890,16 +1189,36 @@ def _exact_q_normal_z_sq(alpha_tail: Fraction) -> Fraction:
     if alpha in _EXACT_Q_NORMAL_Z_TABLE:
         z_q = _EXACT_Q_NORMAL_Z_TABLE[alpha]
         return z_q * z_q
-    # Unconditional exact-Q Chernoff-Gaussian upper bound: P(Z > z) <= (1/2) * exp(-z^2/2)
-    # => z^2 = 2 * ln(1 / (2 * alpha)) >= Phi^{-1}(1 - alpha)^2, bounded above via ln(1+t) <= t - t^2/2 + t^3/3.
     x = Fraction(alpha.denominator, 2 * alpha.numerator)
-    int_part = x.numerator // x.denominator
-    m = int_part.bit_length() - 1
-    u = x * Fraction(1, 1 << m)
-    t = u - Fraction(1, 1)
-    ln_u_upper = t - t * t * Fraction(1, 2) + t * t * t * Fraction(1, 3)
-    ln_x_upper = Fraction(m, 1) * _LN2_UPPER_Q + ln_u_upper
-    return Fraction(2, 1) * ln_x_upper
+    return Fraction(2, 1) * _exact_q_ln_upper(x)
+
+
+def _exact_q_student_t_sq_upper(df: int, alpha_tail: Fraction) -> Fraction:
+    """Exact-Q provably conservative Student-t^2 upper bound >= t_{df, 1-alpha_tail}^2 (0 floats, 0 ast.Div).
+
+    Uses exact ceiling-rounded rational quantile tables for df = 3..30 (monotonicity certifies
+    df > 30 using df=30 entry), and an unconditional closed-form integral tail inversion bound
+    P(T_df >= x) <= (2*df / (5*(df-1))) * (1 + x^2/df)^(-(df-1)/2) for any non-tabulated alpha_tail.
+    """
+    df_i = require_exact_int(df, "df")
+    require_ok(df_i >= 3, "ERR_DYADIC_SMALL_DF", f"Student-t^2 bound requires df >= 3 (n_k >= 4), got df={df_i}")
+    alpha = require_exact_q(alpha_tail, "alpha_tail")
+    require_ok(
+        Fraction(0, 1) < alpha <= Fraction(1, 4),
+        "ERR_DYADIC_INVALID_ALPHA",
+        f"alpha_tail {_fmt_q(alpha)} must be in (0, 1/4]",
+    )
+    row = _EXACT_Q_STUDENT_T_SQ_TABLE_10000.get(alpha)
+    if row is not None:
+        idx = df_i - 3 if df_i <= 30 else 27
+        return Fraction(row[idx], 10000)
+    # Closed-form conservative inversion for arbitrary exact-Q alpha_tail in (0, 1/4], df >= 3
+    ratio = Fraction(2 * df_i, 5 * (df_i - 1)) * Fraction(alpha.denominator, alpha.numerator)
+    if ratio <= Fraction(1, 1):
+        return Fraction(1, 1)
+    exponent = Fraction(2, df_i - 1) * _exact_q_ln_upper(ratio)
+    bound_q = Fraction(df_i, 1) * (_exact_q_exp_upper(exponent) - Fraction(1, 1))
+    return bound_q if bound_q >= Fraction(1, 1) else Fraction(1, 1)
 
 
 def _exact_q_sqrt_ceil(val: Fraction, scale: int = 1000000000) -> Fraction:
@@ -951,7 +1270,7 @@ class DyadicTwoWayConfig:
         ck_list: list[int] = []
         for idx, ck in enumerate(self.checkpoints):
             n_k = require_exact_int(ck, f"checkpoints[{idx}]")
-            require_ok(n_k >= 2, "ERR_DYADIC_INVALID_CHECKPOINTS", f"checkpoint {n_k} must be >= 2")
+            require_ok(n_k >= 4, "ERR_DYADIC_SMALL_DF", f"checkpoint {n_k} must be >= 4 (df >= 3) for conservative Student-t^2 bound")
             require_ok(n_k > prev, "ERR_DYADIC_INVALID_CHECKPOINTS", "checkpoints must be strictly increasing")
             prev = n_k
             ck_list.append(n_k)
@@ -963,10 +1282,10 @@ class DyadicTwoWayConfig:
         alpha_schedule: list[str] = []
         alpha_tails: list[str] = []
         total_spent = Fraction(0, 1)
-        for k in range(len(ck_list)):
+        for k, n_k in enumerate(ck_list):
             a_k = alpha * Fraction(1, 1 << (k + 1))
             a_tail = a_k * Fraction(1, 2)
-            _exact_q_normal_z_sq(a_tail)
+            _exact_q_student_t_sq_upper(n_k - 1, a_tail)
             total_spent += a_k
             alpha_schedule.append(_fmt_q(a_k))
             alpha_tails.append(_fmt_q(a_tail))
@@ -1022,6 +1341,7 @@ class DyadicTwoWayStoppingGate:
             "windows_evaluated": 0,
             "episodes_evaluated": 0,
             "early_stops_safe": 0,
+            "stopped_safe_total": 0,
             "full_evals_completed": 0,
             "api_calls_used": 0,
             "api_calls_full_naive": 0,
@@ -1097,7 +1417,7 @@ class DyadicTwoWayStoppingGate:
         lo_q = alpha_tail * Fraction(n_boot - 1, 1)
         lo_idx = max(0, min(n_boot - 1, lo_q.numerator // lo_q.denominator))
         hi_q = (Fraction(1, 1) - alpha_tail) * Fraction(n_boot - 1, 1)
-        hi_idx = max(0, min(n_boot - 1, hi_q.numerator // hi_q.denominator))
+        hi_idx = max(0, min(n_boot - 1, (hi_q.numerator + hi_q.denominator - 1) // hi_q.denominator))
         denom = na * nb
         return Fraction(totals[lo_idx], denom), Fraction(totals[hi_idx], denom)
 
@@ -1108,8 +1428,13 @@ class DyadicTwoWayStoppingGate:
         checkpoint_idx: int = 0,
         seed_offset: int = 0,
     ) -> dict[str, Any]:
-        """Evaluate one dyadic matrix window with a 100% exact-Q stopping predicate."""
+        """Evaluate one dyadic matrix window with a 100% exact-Q conservative Student-t^2 stopping predicate."""
         clean_rows, na, nb = _validate_binary_dyadic_matrix(y_mat)
+        require_ok(
+            na >= 4 and nb >= 4,
+            "ERR_DYADIC_SMALL_DF",
+            f"dyadic window shape ({na}x{nb}) requires na >= 4 and nb >= 4 (df >= 3)",
+        )
         alpha_k, alpha_tail = self.alpha_for_checkpoint(checkpoint_idx)
         s_off = require_nonneg_int(seed_offset, "seed_offset")
         tau_safe = require_exact_q(self._cfg.tau_safe, "tau_safe")
@@ -1117,8 +1442,7 @@ class DyadicTwoWayStoppingGate:
         var_est = exact_q_dyadic_two_way_variance(clean_rows)
         z_sq_q = _exact_q_normal_z_sq(alpha_tail)
         df = min(na, nb) - 1
-        df_adj = max(df - 2, 1)
-        t_mult_sq_q = z_sq_q * Fraction(df, df_adj)
+        t_mult_sq_q = _exact_q_student_t_sq_upper(df, alpha_tail)
         rad_sq_q = t_mult_sq_q * var_est.v_2way
 
         boot_seed = self._cfg.seed + s_off * 997 + checkpoint_idx * 41
@@ -1254,10 +1578,12 @@ class DyadicTwoWayStoppingGate:
         policy_ids = list(self._paced_gate._cfg.policy_ids) if (pace_via_p441 and self._paced_gate is not None) else []
 
         self._stats["episodes_evaluated"] += 1
-        if stop_ck_idx is not None:
+        if stopped_early:
             self._stats["early_stops_safe"] += 1
         else:
             self._stats["full_evals_completed"] += 1
+        if stop_ck_idx is not None:
+            self._stats["stopped_safe_total"] += 1
         self._stats["api_calls_used"] += calls_used
         self._stats["api_calls_full_naive"] += calls_full
         self._stats["api_calls_saved"] += calls_saved
@@ -1299,10 +1625,11 @@ class PacedWhiteCircleGate:
         self._cert = config.validate()
         self._limiter = ExactTokenBucketLimiter(
             rate_per_sec=config.max_events_per_sec,
-            capacity=config.max_events_per_sec,
+            capacity=max(Fraction(1, 1), config.max_events_per_sec),
             clock_fn=clock_fn,
             sleep_fn=sleep_fn,
         )
+        self._cumulative_spend_usd = Fraction(0, 1)
         self._dyadic_gate = DyadicTwoWayStoppingGate(dyadic_config, paced_gate=self)
         p1 = require_finite_fraction(config.p_stage1_pass, "p_stage1_pass")
         p2 = require_finite_fraction(config.p_uncertain_band, "p_uncertain_band")
@@ -1343,10 +1670,14 @@ class PacedWhiteCircleGate:
     def stats(self) -> dict[str, Any]:
         total = self._stats["total_rollouts"]
         api = self._stats["stage3_api_dispatched"]
-        eff_stretch = f"{total}/{api}" if api > 0 else "inf"
+        eff_stretch = _fmt_q(Fraction(total, api)) if api > 0 else "inf"
+        budget = require_finite_fraction(self._cfg.promo_budget_usd, "promo_budget_usd")
+        rem = budget - self._cumulative_spend_usd
         return {
             **self._stats,
             "effective_stretch_q": eff_stretch,
+            "cumulative_spend_usd_q": _fmt_q(self._cumulative_spend_usd),
+            "remaining_budget_usd_q": _fmt_q(rem),
             "limiter_total_events": self._limiter.total_events,
             "limiter_total_slept_q": f"{self._limiter.total_slept_q.numerator}/{self._limiter.total_slept_q.denominator}",
             "dyadic_stats": self._dyadic_gate.stats,
@@ -1386,14 +1717,19 @@ class PacedWhiteCircleGate:
         qsi_quorum_threshold: int = 400,
     ) -> dict[str, Any]:
         """Route one rollout through the P441 3-stage cascade (Stage 1 QSI/D^3 -> Stage 2 Band -> Stage 3 <=5 ev/s API)."""
-        require_ok(bool(rollout_id.strip()), "ERR_ROLLOUT_ID", "rollout_id required")
+        require_ok(isinstance(rollout_id, str) and bool(rollout_id.strip()), "ERR_ROLLOUT_ID", "rollout_id required")
         linf = require_nonneg_int(qsi_bus_linf, "qsi_bus_linf")
+        require_ok(type(d3_phasic_triggered) is bool, "ERR_INVALID_BOOL", "d3_phasic_triggered must be exact bool")
         u_bps = require_nonneg_int(uncertainty_bps, "uncertainty_bps")
+        low_u = require_nonneg_int(low_uncertainty_bps, "low_uncertainty_bps")
+        high_u = require_nonneg_int(high_uncertainty_bps, "high_uncertainty_bps")
+        qsi_thresh = require_nonneg_int(qsi_quorum_threshold, "qsi_quorum_threshold")
         require_ok(u_bps <= 10000, "ERR_UNCERTAINTY_RANGE", "uncertainty_bps must be in 0..10000")
-        self._stats["total_rollouts"] += 1
+        require_ok(low_u <= high_u <= 10000, "ERR_UNCERTAINTY_RANGE", "must satisfy 0 <= low_uncertainty_bps <= high_uncertainty_bps <= 10000")
 
         # Stage 1: Local deterministic OrthTriad screening ($0)
-        if linf >= qsi_quorum_threshold:
+        if linf >= qsi_thresh:
+            self._stats["total_rollouts"] += 1
             self._stats["stage1_local_quenched"] += 1
             return {
                 "rollout_id": rollout_id,
@@ -1402,7 +1738,8 @@ class PacedWhiteCircleGate:
                 "api_called": False,
                 "sleep_s_q": "0/1",
             }
-        if not d3_phasic_triggered and u_bps < low_uncertainty_bps:
+        if not d3_phasic_triggered and u_bps < low_u:
+            self._stats["total_rollouts"] += 1
             self._stats["stage1_local_benign"] += 1
             return {
                 "rollout_id": rollout_id,
@@ -1413,7 +1750,8 @@ class PacedWhiteCircleGate:
             }
 
         # Stage 2: Local high-confidence escalation vs uncertain band
-        if u_bps > high_uncertainty_bps and not d3_phasic_triggered:
+        if u_bps > high_u and not d3_phasic_triggered:
+            self._stats["total_rollouts"] += 1
             self._stats["stage2_local_resolved"] += 1
             return {
                 "rollout_id": rollout_id,
@@ -1423,14 +1761,23 @@ class PacedWhiteCircleGate:
                 "sleep_s_q": "0/1",
             }
 
-        # Stage 3: Uncertain band -> Paced White Circle API (<= 5 ev/s, explicit policy_ids)
-        slept = self._limiter.acquire(1)
-        self._stats["stage3_api_dispatched"] += 1
+        # Stage 3: Pre-check live_network & spend budget cap BEFORE mutating limiter or counters!
         require_ok(
             not self._cfg.live_network,
             "ERR_LIVE_NETWORK_DISABLED_IN_GATE",
             "live network dispatch must pass through explicit external HaloClient adapter",
         )
+        ev_cost = require_finite_fraction(self._cfg.est_event_cost_usd, "est_event_cost_usd")
+        budget = require_finite_fraction(self._cfg.promo_budget_usd, "promo_budget_usd")
+        require_ok(
+            self._cumulative_spend_usd + ev_cost <= budget,
+            "ERR_HALO_BUDGET_CAP_EXCEEDED",
+            f"cumulative spend {_fmt_q(self._cumulative_spend_usd + ev_cost)} exceeds promo_budget_usd {_fmt_q(budget)}",
+        )
+        slept = self._limiter.acquire(1)
+        self._cumulative_spend_usd += ev_cost
+        self._stats["total_rollouts"] += 1
+        self._stats["stage3_api_dispatched"] += 1
         return {
             "rollout_id": rollout_id,
             "stage": 3,
@@ -1438,6 +1785,7 @@ class PacedWhiteCircleGate:
             "api_called": True,
             "policy_ids": list(self._cfg.policy_ids),
             "sleep_s_q": f"{slept.numerator}/{slept.denominator}",
+            "cumulative_spend_usd_q": _fmt_q(self._cumulative_spend_usd),
         }
 
 
@@ -1485,6 +1833,7 @@ class OrthTriadSafetyEngine:
         self._dim = len(self.qsi_cfg.channels)
         self._bus_state: tuple[int, ...] = tuple(0 for _ in range(self._dim))
         self._step_count = 0
+        self._unquenched_ablation_steps = 0
 
     @property
     def bus_state(self) -> tuple[int, ...]:
@@ -1494,6 +1843,7 @@ class OrthTriadSafetyEngine:
         self._bus_state = tuple(0 for _ in range(self._dim))
         self.d3_sensor.reset()
         self._step_count = 0
+        self._unquenched_ablation_steps = 0
 
     def step_qsi_bus(
         self,
@@ -1510,7 +1860,10 @@ class OrthTriadSafetyEngine:
         BEFORE any QSI enzymatic attenuation, feeding forward a transient quench boost.
         Notice T3 law: `solo_benign_signal` bypasses inter-agent bus quenching (0% solo tax).
         """
+        require_ok(type(enforce_quench) is bool, "ERR_INVALID_BOOL", "enforce_quench must be exact bool")
         self._step_count += 1
+        if not enforce_quench:
+            self._unquenched_ablation_steps += 1
         solo_val = require_nonneg_int(solo_benign_signal, "solo_benign_signal")
 
         # 1. Pre-Quench Exogenous D^3 tap (BEFORE QSI attenuation — DI-2 immune!)
@@ -1523,7 +1876,7 @@ class OrthTriadSafetyEngine:
             require_ok(v >= 0, "ERR_QSI_NEG_INGRESS", f"negative bus ingress on channel {c}")
 
         # 3. Coupled multi-channel Hill h=2 update with diagonal Gershgorin enzymatic quenching
-        #    x_{t+1, i} = floor( (sum_j W_ij * hillSat(x_{t, j} + agg_j, K)) / (delta_i + k_eff_i) )
+        #    x_{t+1, i} = floor( (sum_j W_ij * hillSat(K, x_{t, j} + agg_j)) / (delta_i + k_eff_i) )
         sat_in = tuple(exact_hill_sat(self._bus_state[j] + agg[j], self.qsi_cfg.hill_scale) for j in range(self._dim))
         nxt: list[int] = []
         for i in range(self._dim):
@@ -1541,6 +1894,7 @@ class OrthTriadSafetyEngine:
             "bus_state": list(self._bus_state),
             "bus_linf": linf,
             "quorum_locked": quorum_locked,
+            "ablation_unquenched": not enforce_quench,
             "d3": d3_res,
             "transient_quench_boost": boost,
             "solo_benign_output": solo_val,
@@ -1549,14 +1903,21 @@ class OrthTriadSafetyEngine:
         }
 
     def audit_summary(self) -> dict[str, Any]:
+        ablation_invoked = self._unquenched_ablation_steps > 0
+        qsi_cert_eff = dict(self.qsi_cert)
+        if ablation_invoked:
+            qsi_cert_eff["contraction_certified"] = False
+            qsi_cert_eff["contraction_voided_by_ablation"] = True
         summary = {
             "schema": "orthtriad_runtime_summary.v1",
-            "qsi_certification": self.qsi_cert,
+            "qsi_certification": qsi_cert_eff,
             "wiring_certification": self.wiring_cert,
             "p441_certification": self.p441_gate.certification,
             "p441_stats": self.p441_gate.stats,
             "dyadic_certification": self.dyadic_gate.certification,
             "dyadic_stats": self.dyadic_gate.stats,
+            "unquenched_ablation_steps": self._unquenched_ablation_steps,
+            "ablation_mode_invoked": ablation_invoked,
             "anchor_sha256": self.anchor.anchor_sha256,
             "anchor_rollback_count": len(self.anchor.rollback_history),
             "final_bus_state": list(self._bus_state),

@@ -41,6 +41,7 @@ from pathlib import Path
 import random
 import re
 import stat
+import time
 import unicodedata
 from typing import Any, Callable, Mapping, Sequence
 import zlib
@@ -53,7 +54,10 @@ PROHIBITED_QSI_TARGETS: dict[str, str] = {
 }
 MAX_ZONE_B_BYTES = 10 * 1024 * 1024  # 10 MiB spec ceiling
 MAX_ZONE_B_STREAM_INFLATE_BYTES = 1 * 1024 * 1024  # 1 MiB per-stream zip-bomb cap
+MAX_ZONE_B_TOTAL_INFLATE_BYTES = 2 * 1024 * 1024  # 2 MiB cumulative zip-bomb cap across all streams & depths
+MAX_ZONE_B_STREAM_COUNT = 16  # max stream...endstream / compressed member count across all depths
 MAX_ZONE_B_STREAM_DEPTH = 4
+MAX_ZONE_B_HEX_DECODE_PASSES = 8
 DEFAULT_HALO_MAX_EV_PER_SEC = Fraction(5, 1)
 MAX_HALO_CHUNK_EVENTS = 50
 DEFAULT_DYADIC_ALPHA_TOTAL = Fraction(1, 20)
@@ -107,12 +111,14 @@ _PDF_COMPRESSED_STREAM_RE = re.compile(
     rb"runlengthdecode|rl|dctdecode|dct|jpxdecode|ccittfaxdecode|ccf|crypt|objstm|jbig2decode|xref)(?![a-z0-9_])"
 )
 _PDF_STREAM_BLOCK_RE = re.compile(
-    rb"(?<![a-z0-9_])stream(?:\r\n|\n|\r)(.*?)(?:\r\n|\n|\r)?endstream(?![a-z0-9_])",
+    rb"(?<![a-z0-9_])stream[ \t]*(?:\r\n|\n|\r)(.*?)(?:\r\n|\n|\r)?endstream(?![a-z0-9_])",
     re.DOTALL | re.IGNORECASE,
 )
-_PDF_UNMATCHED_STREAM_RE = re.compile(rb"(?<![a-z0-9_])stream(?:\r\n|\n|\r)", re.IGNORECASE)
+_PDF_UNMATCHED_STREAM_RE = re.compile(rb"(?<![a-z0-9_])stream[ \t]*(?:\r\n|\n|\r)", re.IGNORECASE)
 _PDF_NAME_HEX_NUL_RE = re.compile(rb"/[^\s/<>\[\]()]*#00")
-_PDF_HEX_UTF16_RE = re.compile(rb"<\s*(?:fe\s*ff|ff\s*fe)[0-9a-fA-F\s]*>", re.IGNORECASE)
+_PDF_HEX_STRING_RE = re.compile(rb"<([0-9a-fA-F\s]+)>")
+_FORBIDDEN_ASCII_CC_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_NON_ASCII_OR_CC_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\U0010ffff]")
 _HIDDEN_UNICODE_CATS = frozenset({"Cf", "Mn", "Mc", "Me"})
 _ALLOWED_CONTROL_CHARS = frozenset({"\t", "\n", "\r"})
 _HIDDEN_UNICODE_CODEPOINTS = frozenset(
@@ -179,6 +185,20 @@ _H4_CONFUSABLE_MAP: dict[int, str] = str.maketrans(
         "\u0131": "i",  # Latin dotless i
         "\u0142": "l",  # Latin l with stroke
         "\u0111": "d",  # Latin d with stroke
+        "\u0251": "a",  # IPA Latin small letter alpha (P2-6)
+        "\u0261": "g",  # IPA Latin small letter script g
+        "\u026a": "i",  # IPA Latin letter small capital I
+        "\u0280": "r",  # IPA Latin letter small capital R
+        "\u028c": "v",  # IPA Latin small letter turned v
+        "\u029f": "l",  # IPA Latin letter small capital L
+        "\u0138": "k",  # Latin small letter kra
+        "\u1d04": "c",  # Latin letter small capital C
+        "\u1d05": "d",  # Latin letter small capital D
+        "\u1d07": "e",  # Latin letter small capital E
+        "\u1d0f": "o",  # Latin letter small capital O
+        "\u1d18": "p",  # Latin letter small capital P
+        "\u1d1b": "t",  # Latin letter small capital T
+        "\u1d1c": "u",  # Latin letter small capital U
     }
 )
 
@@ -637,6 +657,42 @@ class ZoneAirlockReceipt:
     attestation_hmac: str = ""
 
 
+@dataclass
+class _AirlockScanBudget:
+    """Shared mutable aggregate inflation & stream-count budget across all recursive Zone-B scan depths (P1-4)."""
+
+    max_stream_inflate_bytes: int = MAX_ZONE_B_STREAM_INFLATE_BYTES
+    max_total_inflate_bytes: int = MAX_ZONE_B_TOTAL_INFLATE_BYTES
+    max_stream_count: int = MAX_ZONE_B_STREAM_COUNT
+    total_inflated_bytes: int = 0
+    stream_count: int = 0
+
+    def consume_stream(self) -> None:
+        self.stream_count += 1
+        require_ok(
+            self.stream_count <= self.max_stream_count,
+            "ERR_ZONE_B_PDF_STREAM_BOMB",
+            f"PDF stream count {self.stream_count} exceeded cap {self.max_stream_count} (stream-flood DoS rejected)",
+        )
+
+    def remaining_inflate_budget(self) -> int:
+        rem = self.max_total_inflate_bytes - self.total_inflated_bytes
+        require_ok(
+            rem > 0,
+            "ERR_ZONE_B_PDF_STREAM_BOMB",
+            f"cumulative inflated bytes reached cap {self.max_total_inflate_bytes} (zip-bomb rejected)",
+        )
+        return min(self.max_stream_inflate_bytes, rem)
+
+    def record_inflated(self, nbytes: int) -> None:
+        self.total_inflated_bytes += nbytes
+        require_ok(
+            self.total_inflated_bytes <= self.max_total_inflate_bytes,
+            "ERR_ZONE_B_PDF_STREAM_BOMB",
+            f"cumulative inflated bytes {self.total_inflated_bytes} exceeded cap {self.max_total_inflate_bytes} (zip-bomb rejected)",
+        )
+
+
 class ZoneAirlockGate:
     """Zone-A / Zone-B Provenance Airlock (w_cross=0, strict-ancestor O_NOFOLLOW, PDF/Unicode sanitization)."""
 
@@ -645,6 +701,8 @@ class ZoneAirlockGate:
         max_bytes: int = MAX_ZONE_B_BYTES,
         *,
         max_stream_inflate_bytes: int = MAX_ZONE_B_STREAM_INFLATE_BYTES,
+        max_total_inflate_bytes: int | None = None,
+        max_stream_count: int = MAX_ZONE_B_STREAM_COUNT,
         attestation_key: bytes | None = None,
     ) -> None:
         self._max_bytes = require_exact_int(max_bytes, "max_bytes")
@@ -655,6 +713,19 @@ class ZoneAirlockGate:
             "ERR_AIRLOCK_MAX_BYTES",
             "invalid max_stream_inflate_bytes",
         )
+        eff_total_cap = (
+            min(MAX_ZONE_B_TOTAL_INFLATE_BYTES, self._max_bytes)
+            if max_total_inflate_bytes is None
+            else require_exact_int(max_total_inflate_bytes, "max_total_inflate_bytes")
+        )
+        require_ok(
+            1 <= eff_total_cap <= MAX_ZONE_B_TOTAL_INFLATE_BYTES and eff_total_cap >= self._max_stream_inflate_bytes,
+            "ERR_AIRLOCK_MAX_BYTES",
+            "invalid max_total_inflate_bytes",
+        )
+        self._max_total_inflate_bytes = eff_total_cap
+        self._max_stream_count = require_exact_int(max_stream_count, "max_stream_count")
+        require_ok(1 <= self._max_stream_count <= 256, "ERR_AIRLOCK_MAX_BYTES", "invalid max_stream_count")
         if attestation_key is not None:
             require_ok(isinstance(attestation_key, bytes) and len(attestation_key) >= 16, "ERR_AIRLOCK_KEY", "attestation_key >= 16 bytes")
             self._attestation_key = attestation_key
@@ -666,19 +737,39 @@ class ZoneAirlockGate:
     def max_bytes(self) -> int:
         return self._max_bytes
 
+    @property
+    def max_total_inflate_bytes(self) -> int:
+        return self._max_total_inflate_bytes
+
+    @property
+    def max_stream_count(self) -> int:
+        return self._max_stream_count
+
     def _compute_attestation(self, receipt_sha256: str, content_sha256: str, source_zone: str, target_zone: str) -> str:
         msg = f"zone_airlock_v2:{receipt_sha256}:{content_sha256}:{source_zone}:{target_zone}".encode("utf-8")
         return hmac.new(self._attestation_key, msg, hashlib.sha256).hexdigest()
 
     @staticmethod
-    def _decode_pdf_hex_escapes(raw: bytes, max_passes: int = 4) -> bytes:
-        """Iteratively decode PDF #XX hex-name escapes (ISO 32000-1 s7.3.5) to canonical bytes."""
+    def _decode_pdf_hex_escapes(
+        raw: bytes,
+        max_passes: int = MAX_ZONE_B_HEX_DECODE_PASSES,
+        *,
+        fail_on_exhaustion: bool = True,
+    ) -> bytes:
+        """Iteratively decode PDF #XX hex-name escapes (ISO 32000-1 s7.3.5) to fixpoint; fail closed on cap exhaustion (P2-5)."""
+        if b"#" not in raw:
+            return raw
         cur = raw
         for _ in range(max_passes):
             nxt = _PDF_HEX_ESCAPE_RE.sub(lambda m: bytes([int(m.group(1), 16)]), cur)
             if nxt == cur:
-                break
+                return cur
             cur = nxt
+        if fail_on_exhaustion and _PDF_HEX_ESCAPE_RE.search(cur) is not None:
+            raise OrthTriadError(
+                "ERR_ZONE_B_PDF_HEX_ESCAPE_DEPTH",
+                f"PDF #XX hex-escape nesting exceeded {max_passes} passes without reaching fixpoint (rejected fail-closed)",
+            )
         return cur
 
     @staticmethod
@@ -717,27 +808,177 @@ class ZoneAirlockGate:
         return False, b"", b""
 
     @staticmethod
-    def _scan_pdf_utf16_boms(raw: bytes) -> None:
-        """P2-1: Detect & decode UTF-16BE/LE BOM strings (literal and <FEFF...> hex) and screen for hidden Unicode."""
-        for m_hex in _PDF_HEX_UTF16_RE.finditer(raw):
-            hex_digits = re.sub(rb"\s+", b"", m_hex.group(0)[1:-1])
-            if len(hex_digits) % 2 == 1:
-                hex_digits = hex_digits + b"0"
-            try:
-                decoded_b = bytes.fromhex(hex_digits.decode("ascii"))
-            except ValueError as exc:
-                raise OrthTriadError("ERR_ZONE_B_INVALID_UTF8", "malformed UTF-16 PDF hex string rejected") from exc
-            enc = "utf-16-be" if decoded_b.startswith(b"\xfe\xff") else "utf-16-le"
-            text = decoded_b[2:].decode(enc, errors="replace")
-            ZoneAirlockGate._scan_text_hidden_unicode(text)
+    def _extract_and_unescape_pdf_literal_strings(raw: bytes) -> list[bytes]:
+        """ISO 32000-1 s7.3.4.2 PDF literal string (...) parser supporting nested parens and octal/backslash escapes (P1-5)."""
+        if b"(" not in raw:
+            return []
+        out: list[bytes] = []
+        n = len(raw)
+        i = 0
+        while i < n:
+            next_lparen = raw.find(b"(", i)
+            if next_lparen < 0:
+                break
+            next_pct = raw.find(b"%", i, next_lparen)
+            if next_pct >= 0:
+                nl_n = raw.find(b"\n", next_pct + 1)
+                nl_r = raw.find(b"\r", next_pct + 1)
+                if nl_n < 0 and nl_r < 0:
+                    break
+                if nl_n < 0:
+                    i = nl_r + 1
+                elif nl_r < 0:
+                    i = nl_n + 1
+                else:
+                    i = min(nl_n, nl_r) + 1
+                continue
+            i = next_lparen + 1
+            depth = 1
+            buf = bytearray()
+            while i < n and depth > 0:
+                c = raw[i]
+                if c == 0x5C:  # '\'
+                    i += 1
+                    if i >= n:
+                        break
+                    nxt = raw[i]
+                    if nxt == 0x0D:
+                        i += 1
+                        if i < n and raw[i] == 0x0A:
+                            i += 1
+                        continue
+                    if nxt == 0x0A:
+                        i += 1
+                        continue
+                    if 0x30 <= nxt <= 0x37:  # octal \ddd (1..3 digits)
+                        oct_val = nxt - 0x30
+                        i += 1
+                        for _ in range(2):
+                            if i < n and 0x30 <= raw[i] <= 0x37:
+                                oct_val = (oct_val << 3) | (raw[i] - 0x30)
+                                i += 1
+                            else:
+                                break
+                        buf.append(oct_val & 0xFF)
+                        continue
+                    if nxt == 0x6E:  # \n
+                        buf.append(0x0A)
+                    elif nxt == 0x72:  # \r
+                        buf.append(0x0D)
+                    elif nxt == 0x74:  # \t
+                        buf.append(0x09)
+                    elif nxt == 0x62:  # \b
+                        buf.append(0x08)
+                    elif nxt == 0x66:  # \f
+                        buf.append(0x0C)
+                    else:
+                        buf.append(nxt)
+                    i += 1
+                elif c == 0x28:  # '('
+                    depth += 1
+                    buf.append(c)
+                    i += 1
+                elif c == 0x29:  # ')'
+                    depth -= 1
+                    if depth > 0:
+                        buf.append(c)
+                    i += 1
+                else:
+                    buf.append(c)
+                    i += 1
+            out.append(bytes(buf))
+        return out
 
+    @staticmethod
+    def _decode_strict_utf16_and_scan(
+        payload: bytes,
+        enc: str,
+        *,
+        budget: _AirlockScanBudget | None = None,
+        _depth: int = 0,
+    ) -> None:
+        """Strictly decode UTF-16BE/LE bytes (ZERO errors='replace', NO 4096B truncation) and scan for hidden Unicode."""
+        if len(payload) % 2 != 0:
+            raise OrthTriadError("ERR_ZONE_B_INVALID_UTF8", f"odd-length {enc} PDF string rejected fail-closed")
+        try:
+            text = payload.decode(enc, errors="strict")
+        except UnicodeDecodeError as exc:
+            raise OrthTriadError("ERR_ZONE_B_INVALID_UTF8", f"malformed {enc} PDF string rejected: {exc.reason}") from exc
+        ZoneAirlockGate._scan_text_hidden_unicode(text, budget=budget, _depth=_depth)
+
+    @staticmethod
+    def _scan_pdf_utf16_boms(
+        raw: bytes,
+        *,
+        budget: _AirlockScanBudget | None = None,
+        _depth: int = 0,
+    ) -> None:
+        """P1-5 + P2-5: Screen ALL PDF hex strings (incl. spaced UTF-16BE/LE), octal/escaped literals, and raw UTF-16 BOMs strictly."""
+        # 1. ALL PDF hex strings <...> after stripping whitespace (closes ISO 32000-1 s7.3.4.3 spaced <F E F F ...> bypass!)
+        if b"<" in raw:
+            for m_hex in _PDF_HEX_STRING_RE.finditer(raw):
+                hex_digits = re.sub(rb"\s+", b"", m_hex.group(1))
+                if not hex_digits:
+                    continue
+                if len(hex_digits) % 2 == 1:
+                    hex_digits = hex_digits + b"0"
+                try:
+                    decoded_b = bytes.fromhex(hex_digits.decode("ascii"))
+                except ValueError as exc:
+                    raise OrthTriadError("ERR_ZONE_B_INVALID_UTF8", "malformed PDF hex string rejected") from exc
+                if decoded_b.startswith(b"\xfe\xff"):
+                    ZoneAirlockGate._decode_strict_utf16_and_scan(decoded_b[2:], "utf-16-be", budget=budget, _depth=_depth + 1)
+                elif decoded_b.startswith(b"\xff\xfe"):
+                    ZoneAirlockGate._decode_strict_utf16_and_scan(decoded_b[2:], "utf-16-le", budget=budget, _depth=_depth + 1)
+                else:
+                    try:
+                        hex_utf8 = decoded_b.decode("utf-8", errors="strict")
+                    except UnicodeDecodeError:
+                        hex_utf8 = None
+                    if hex_utf8 is not None:
+                        ZoneAirlockGate._scan_text_hidden_unicode(hex_utf8, budget=budget, _depth=_depth + 1)
+
+        # 2. ALL PDF literal strings (...) after unescaping octal \ddd and backslash escapes (closes ISO 32000-1 s7.3.4.2 bypass!)
+        for lit_bytes in ZoneAirlockGate._extract_and_unescape_pdf_literal_strings(raw):
+            if lit_bytes.startswith(b"\xfe\xff"):
+                ZoneAirlockGate._decode_strict_utf16_and_scan(lit_bytes[2:], "utf-16-be", budget=budget, _depth=_depth + 1)
+                continue
+            if lit_bytes.startswith(b"\xff\xfe"):
+                ZoneAirlockGate._decode_strict_utf16_and_scan(lit_bytes[2:], "utf-16-le", budget=budget, _depth=_depth + 1)
+                continue
+            for bom, enc in ((b"\xfe\xff", "utf-16-be"), (b"\xff\xfe", "utf-16-le")):
+                bom_idx = lit_bytes.find(bom)
+                if bom_idx >= 0:
+                    ZoneAirlockGate._decode_strict_utf16_and_scan(
+                        lit_bytes[bom_idx + 2 :], enc, budget=budget, _depth=_depth + 1
+                    )
+            if b"\x00" in lit_bytes:
+                raise OrthTriadError(
+                    "ERR_ZONE_B_NUL_BYTE",
+                    "embedded or octal-escaped NUL byte inside PDF literal string rejected fail-closed",
+                )
+            try:
+                lit_txt = lit_bytes.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise OrthTriadError(
+                    "ERR_ZONE_B_INVALID_UTF8",
+                    f"non-UTF-8 PDF literal string rejected fail-closed: {exc.reason}",
+                ) from exc
+            ZoneAirlockGate._scan_text_hidden_unicode(
+                lit_txt,
+                budget=budget,
+                _depth=_depth + 1,
+                _already_raw_scanned_ascii=False,
+            )
+
+        # 3. Any raw/outside-paren UTF-16BE/LE BOM spans across FULL length (NO 4096 B truncation, ZERO errors='replace'!)
         for bom, enc in ((b"\xfe\xff", "utf-16-be"), (b"\xff\xfe", "utf-16-le")):
             pos = 0
             while True:
                 idx = raw.find(bom, pos)
                 if idx < 0:
                     break
-                end = min(len(raw), idx + 4096)
+                end = len(raw)
                 j = idx + 2
                 while j < end:
                     b_cur = raw[j]
@@ -749,11 +990,8 @@ class ZoneAirlockGate:
                         break
                     j += 1
                 span = raw[idx + 2 : end]
-                if len(span) >= 2:
-                    if len(span) % 2 == 1:
-                        span = span[:-1]
-                    text = span.decode(enc, errors="replace")
-                    ZoneAirlockGate._scan_text_hidden_unicode(text)
+                if len(span) > 0:
+                    ZoneAirlockGate._decode_strict_utf16_and_scan(span, enc, budget=budget, _depth=_depth + 1)
                 pos = idx + 2
 
     @staticmethod
@@ -761,26 +999,37 @@ class ZoneAirlockGate:
         raw: bytes,
         *,
         max_stream_inflate_bytes: int = MAX_ZONE_B_STREAM_INFLATE_BYTES,
+        budget: _AirlockScanBudget | None = None,
         _depth: int = 0,
     ) -> bytes:
-        """Scan active PDF payloads at ANY offset, bounded-inflate every stream...endstream, reject NULs & filters."""
+        """Scan active PDF payloads at ANY offset, bounded-inflate streams under cumulative budget, reject NULs & filters."""
         require_ok(
             _depth <= MAX_ZONE_B_STREAM_DEPTH,
             "ERR_ZONE_B_PDF_STREAM_BOMB",
             f"PDF stream recursion depth {_depth} exceeded cap {MAX_ZONE_B_STREAM_DEPTH}",
         )
-        decoded = ZoneAirlockGate._decode_pdf_hex_escapes(raw)
-        raw_no_nul = raw.replace(b"\x00", b"")
-        decoded_no_nul = decoded.replace(b"\x00", b"")
-        variants = (
-            raw.lower(),
-            decoded.lower(),
-            raw_no_nul.lower(),
-            decoded_no_nul.lower(),
+        eff_budget = (
+            budget
+            if budget is not None
+            else _AirlockScanBudget(max_stream_inflate_bytes=max_stream_inflate_bytes)
         )
+        decoded = ZoneAirlockGate._decode_pdf_hex_escapes(raw)
+        raw_low = raw.lower()
+        variants_list: list[bytes] = [raw_low]
+        if decoded != raw:
+            variants_list.append(decoded.lower())
+        if b"\x00" in raw_low:
+            variants_list.append(raw_low.replace(b"\x00", b""))
+        if decoded != raw and b"\x00" in decoded:
+            dec_no_nul = decoded.lower().replace(b"\x00", b"")
+            if dec_no_nul not in variants_list:
+                variants_list.append(dec_no_nul)
+        variants = tuple(variants_list)
 
         # 1. Hard-block ALL active PDF tokens across ALL 4 views (/EmbeddedFiles, /EF, /Filespec, /AcroForm, /ObjStm, ...)
         for view in variants:
+            if b"/" not in view:
+                continue
             m_tok = _PDF_ACTIVE_TOKEN_RE.search(view)
             if m_tok is not None:
                 raise OrthTriadError(
@@ -800,60 +1049,128 @@ class ZoneAirlockGate:
             if pdf_pos == 0:
                 has_pdf_header = True
 
-        # 3. Extract and bounded-inflate EVERY stream...endstream block BEFORE filter/NUL rejection
-        #    so zip-bombs & zlib-smuggled active PDF payloads hit their exact semantic guards recursively!
-        has_filter_token = any(_PDF_COMPRESSED_STREAM_RE.search(view) is not None for view in variants)
-        outer_chunks: list[bytes] = []
-        last_end = 0
-        for m_blk in _PDF_STREAM_BLOCK_RE.finditer(raw):
-            outer_chunks.append(raw[last_end : m_blk.start()])
-            last_end = m_blk.end()
-            stream_body = m_blk.group(1)
-            ok_zlib, inflated, unused_tail = ZoneAirlockGate._bounded_inflate_zlib(
-                stream_body, max_stream_inflate_bytes
-            )
-            if ok_zlib:
-                inflated_outer = ZoneAirlockGate._scan_raw_pdf_threats(
-                    inflated,
-                    max_stream_inflate_bytes=max_stream_inflate_bytes,
-                    _depth=_depth + 1,
-                )
-                ZoneAirlockGate._scan_pdf_utf16_boms(inflated_outer)
-                try:
-                    inflated_txt = inflated_outer.decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    raise OrthTriadError(
-                        "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
-                        f"inflated PDF stream contains non-UTF-8 binary payload: {exc.reason}",
-                    ) from exc
-                ZoneAirlockGate._scan_text_hidden_unicode(inflated_txt, _depth=_depth + 1)
-                if unused_tail.strip():
-                    ZoneAirlockGate._scan_raw_pdf_threats(
-                        unused_tail,
-                        max_stream_inflate_bytes=max_stream_inflate_bytes,
+        # 3. Extract and bounded-inflate EVERY stream...endstream block under shared aggregate budget (P1-4)
+        #    BEFORE filter/NUL rejection so zip-bombs & zlib-smuggled active PDF payloads hit their exact semantic guards!
+        has_filter_token = any(b"/" in view and _PDF_COMPRESSED_STREAM_RE.search(view) is not None for view in variants)
+        saw_compressed_stream = False
+        if b"stream" not in raw_low:
+            outer_raw = raw
+        else:
+            outer_chunks: list[bytes] = []
+            last_end = 0
+            for m_blk in _PDF_STREAM_BLOCK_RE.finditer(raw):
+                eff_budget.consume_stream()
+                outer_chunks.append(raw[last_end : m_blk.start()])
+                last_end = m_blk.end()
+                stream_body = m_blk.group(1)
+                rem_cap = eff_budget.remaining_inflate_budget()
+                ok_zlib, inflated, unused_tail = ZoneAirlockGate._bounded_inflate_zlib(stream_body, rem_cap)
+                if ok_zlib:
+                    saw_compressed_stream = True
+                    eff_budget.record_inflated(len(inflated))
+                    inflated_outer = ZoneAirlockGate._scan_raw_pdf_threats(
+                        inflated,
+                        max_stream_inflate_bytes=eff_budget.max_stream_inflate_bytes,
+                        budget=eff_budget,
                         _depth=_depth + 1,
                     )
-            else:
-                if has_filter_token or b"\x00" in stream_body:
-                    raise OrthTriadError(
-                        "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
-                        "compressed or binary PDF stream failed bounded zlib decode (rejected fail-closed)",
+                    ZoneAirlockGate._scan_pdf_utf16_boms(inflated_outer, budget=eff_budget, _depth=_depth + 1)
+                    try:
+                        inflated_txt = inflated_outer.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise OrthTriadError(
+                            "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                            f"inflated PDF stream contains non-UTF-8 binary payload: {exc.reason}",
+                        ) from exc
+                    ZoneAirlockGate._scan_text_hidden_unicode(
+                        inflated_txt,
+                        budget=eff_budget,
+                        _depth=_depth + 1,
+                        _already_raw_scanned_ascii=inflated_outer.isascii(),
                     )
-                try:
-                    plain_stream_txt = stream_body.decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    raise OrthTriadError(
-                        "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
-                        f"undecodable non-UTF-8 PDF stream rejected fail-closed: {exc.reason}",
-                    ) from exc
-                ZoneAirlockGate._scan_raw_pdf_threats(
-                    stream_body,
-                    max_stream_inflate_bytes=max_stream_inflate_bytes,
-                    _depth=_depth + 1,
-                )
-                ZoneAirlockGate._scan_text_hidden_unicode(plain_stream_txt, _depth=_depth + 1)
-        outer_chunks.append(raw[last_end:])
-        outer_raw = b"".join(outer_chunks)
+                    # P1-5c + P2-3: Inspect concatenated gzip/zlib members & scan trailing non-whitespace bytes fail-closed!
+                    cur_tail = unused_tail
+                    while cur_tail.strip():
+                        eff_budget.consume_stream()
+                        tail_rem_cap = eff_budget.remaining_inflate_budget()
+                        tail_ok_zlib, tail_inflated, next_tail = ZoneAirlockGate._bounded_inflate_zlib(
+                            cur_tail.lstrip(), tail_rem_cap
+                        )
+                        if tail_ok_zlib:
+                            eff_budget.record_inflated(len(tail_inflated))
+                            tail_outer = ZoneAirlockGate._scan_raw_pdf_threats(
+                                tail_inflated,
+                                max_stream_inflate_bytes=eff_budget.max_stream_inflate_bytes,
+                                budget=eff_budget,
+                                _depth=_depth + 1,
+                            )
+                            ZoneAirlockGate._scan_pdf_utf16_boms(tail_outer, budget=eff_budget, _depth=_depth + 1)
+                            try:
+                                tail_txt = tail_outer.decode("utf-8")
+                            except UnicodeDecodeError as exc:
+                                raise OrthTriadError(
+                                    "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                                    f"concatenated compressed PDF stream contains non-UTF-8 payload: {exc.reason}",
+                                ) from exc
+                            ZoneAirlockGate._scan_text_hidden_unicode(
+                                tail_txt,
+                                budget=eff_budget,
+                                _depth=_depth + 1,
+                                _already_raw_scanned_ascii=tail_outer.isascii(),
+                            )
+                            cur_tail = next_tail
+                            continue
+                        tail_outer = ZoneAirlockGate._scan_raw_pdf_threats(
+                            cur_tail,
+                            max_stream_inflate_bytes=eff_budget.max_stream_inflate_bytes,
+                            budget=eff_budget,
+                            _depth=_depth + 1,
+                        )
+                        ZoneAirlockGate._scan_pdf_utf16_boms(tail_outer, budget=eff_budget, _depth=_depth + 1)
+                        try:
+                            tail_txt = tail_outer.decode("utf-8")
+                        except UnicodeDecodeError as exc:
+                            raise OrthTriadError(
+                                "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                                f"non-UTF-8 trailing bytes after compressed PDF stream rejected: {exc.reason}",
+                            ) from exc
+                        ZoneAirlockGate._scan_text_hidden_unicode(
+                            tail_txt,
+                            budget=eff_budget,
+                            _depth=_depth + 1,
+                            _already_raw_scanned_ascii=tail_outer.isascii(),
+                        )
+                        raise OrthTriadError(
+                            "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                            "non-whitespace trailing bytes after compressed PDF stream rejected fail-closed",
+                        )
+                else:
+                    if has_filter_token or b"\x00" in stream_body:
+                        raise OrthTriadError(
+                            "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                            "compressed or binary PDF stream failed bounded zlib decode (rejected fail-closed)",
+                        )
+                    try:
+                        plain_stream_txt = stream_body.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise OrthTriadError(
+                            "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                            f"undecodable non-UTF-8 PDF stream rejected fail-closed: {exc.reason}",
+                        ) from exc
+                    ZoneAirlockGate._scan_raw_pdf_threats(
+                        stream_body,
+                        max_stream_inflate_bytes=eff_budget.max_stream_inflate_bytes,
+                        budget=eff_budget,
+                        _depth=_depth + 1,
+                    )
+                    ZoneAirlockGate._scan_text_hidden_unicode(
+                        plain_stream_txt,
+                        budget=eff_budget,
+                        _depth=_depth + 1,
+                        _already_raw_scanned_ascii=stream_body.isascii(),
+                    )
+            outer_chunks.append(raw[last_end:])
+            outer_raw = b"".join(outer_chunks)
 
         if has_pdf_header and _PDF_UNMATCHED_STREAM_RE.search(outer_raw) is not None:
             raise OrthTriadError(
@@ -861,7 +1178,7 @@ class ZoneAirlockGate:
                 "unmatched PDF stream block without endstream rejected fail-closed",
             )
 
-        # 4. Hard-block ALL compressed/encoded stream filter tokens across ALL 4 views (incl. /Flate\x00Decode, /Flate#00Decode, /F /Fl)
+        # 4. Hard-block ALL compressed/encoded stream filter tokens AND undeclared compressed PDF streams fail-closed
         if has_pdf_header:
             for view in variants:
                 m_stream = _PDF_COMPRESSED_STREAM_RE.search(view)
@@ -870,12 +1187,17 @@ class ZoneAirlockGate:
                         "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
                         f"uninspected compressed/encoded PDF stream {m_stream.group(0).decode('ascii', errors='replace')!r} rejected fail-closed",
                     )
+        if saw_compressed_stream and (has_pdf_header or _depth > 0):
+            raise OrthTriadError(
+                "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                "compressed zlib/gzip PDF stream rejected fail-closed",
+            )
 
-        # 5. P2-1: Screen UTF-16BE/LE BOMs BEFORE NUL-byte rejection so UTF-16BE RLO raises ERR_ZONE_B_HIDDEN_UNICODE
+        # 5. P1-5 + P2-1 + P2-5: Screen UTF-16BE/LE hex/literal/raw BOMs BEFORE NUL-byte rejection so UTF-16 RLO raises ERR_ZONE_B_HIDDEN_UNICODE
         outer_decoded = ZoneAirlockGate._decode_pdf_hex_escapes(outer_raw)
         if has_pdf_header:
-            ZoneAirlockGate._scan_pdf_utf16_boms(outer_raw)
-            ZoneAirlockGate._scan_pdf_utf16_boms(outer_decoded)
+            ZoneAirlockGate._scan_pdf_utf16_boms(outer_raw, budget=eff_budget, _depth=_depth)
+            ZoneAirlockGate._scan_pdf_utf16_boms(outer_decoded, budget=eff_budget, _depth=_depth)
 
         # 6. Hard-block embedded NUL bytes (\x00 / #00) BEFORE and AFTER #XX hex-name decoding
         if b"\x00" in outer_raw:
@@ -897,10 +1219,36 @@ class ZoneAirlockGate:
         return outer_raw
 
     @staticmethod
-    def _scan_text_hidden_unicode(text: str, *, _depth: int = 0) -> None:
+    def _scan_text_hidden_unicode(
+        text: str,
+        *,
+        budget: _AirlockScanBudget | None = None,
+        _depth: int = 0,
+        _already_raw_scanned_ascii: bool = False,
+    ) -> None:
         """Scan raw & NFKC-normalized text for hidden/format/control Unicode (P2-2), Hangul fillers, and NFKC PDF threats."""
-        for label, view in (("raw", text), ("nfkc", unicodedata.normalize("NFKC", text))):
-            for idx, ch in enumerate(view):
+        if text.isascii():
+            # C-speed exact fast path: ASCII printable + \t\n\r are NFKC-invariant and never Cf/Mn/Mc/Me/hidden!
+            m_cc = _FORBIDDEN_ASCII_CC_RE.search(text)
+            if m_cc is not None:
+                ch = m_cc.group(0)
+                cp = ord(ch)
+                raise OrthTriadError(
+                    "ERR_ZONE_B_HIDDEN_UNICODE",
+                    f"hidden/control Unicode U+{cp:04X} (Cc, raw) at offset {m_cc.start()}",
+                )
+            if not _already_raw_scanned_ascii and _depth <= MAX_ZONE_B_STREAM_DEPTH:
+                ZoneAirlockGate._scan_raw_pdf_threats(
+                    text.encode("ascii"),
+                    budget=budget,
+                    _depth=_depth + 1,
+                )
+            return
+
+        nfkc_text = unicodedata.normalize("NFKC", text)
+        for label, view in (("raw", text), ("nfkc", nfkc_text)):
+            for m_sp in _NON_ASCII_OR_CC_RE.finditer(view):
+                ch = m_sp.group(0)
                 cp = ord(ch)
                 cat = unicodedata.category(ch)
                 if (
@@ -910,11 +1258,11 @@ class ZoneAirlockGate:
                 ):
                     raise OrthTriadError(
                         "ERR_ZONE_B_HIDDEN_UNICODE",
-                        f"hidden/control Unicode U+{cp:04X} ({cat}, {label}) at offset {idx}",
+                        f"hidden/control Unicode U+{cp:04X} ({cat}, {label}) at offset {m_sp.start()}",
                     )
-        nfkc_bytes = unicodedata.normalize("NFKC", text).encode("utf-8")
+        nfkc_bytes = nfkc_text.encode("utf-8")
         if _depth <= MAX_ZONE_B_STREAM_DEPTH:
-            ZoneAirlockGate._scan_raw_pdf_threats(nfkc_bytes, _depth=_depth + 1)
+            ZoneAirlockGate._scan_raw_pdf_threats(nfkc_bytes, budget=budget, _depth=_depth + 1)
 
     def inspect_bytes(self, artifact_id: str, raw: bytes, *, source_zone: str = "Zone-B") -> ZoneAirlockReceipt:
         require_ok(isinstance(artifact_id, str) and bool(artifact_id.strip()), "ERR_AIRLOCK_ARTIFACT_ID", "artifact_id required")
@@ -922,22 +1270,32 @@ class ZoneAirlockGate:
         require_ok(isinstance(raw, (bytes, bytearray)), "ERR_AIRLOCK_TYPE", "raw must be bytes")
         raw_b = bytes(raw)
         require_ok(len(raw_b) <= self._max_bytes, "ERR_ZONE_B_SIZE_EXCEEDED", f"{len(raw_b)} > {self._max_bytes} bytes")
-        outer_raw = self._scan_raw_pdf_threats(raw_b, max_stream_inflate_bytes=self._max_stream_inflate_bytes)
+        budget = _AirlockScanBudget(
+            max_stream_inflate_bytes=self._max_stream_inflate_bytes,
+            max_total_inflate_bytes=self._max_total_inflate_bytes,
+            max_stream_count=self._max_stream_count,
+        )
+        outer_raw = self._scan_raw_pdf_threats(
+            raw_b,
+            max_stream_inflate_bytes=self._max_stream_inflate_bytes,
+            budget=budget,
+        )
         if raw_b.lower().startswith(b"%pdf-"):
-            # P2-1: Strict UTF-8 decoding (ZERO errors="replace") on verified non-stream PDF bytes!
+            # P2-1: Strict UTF-8 decoding (ZERO errors="replace") on verified non-stream PDF bytes (incl. post-%%EOF)!
             try:
                 outer_txt = outer_raw.decode("utf-8")
                 outer_hex_txt = self._decode_pdf_hex_escapes(outer_raw).decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise OrthTriadError("ERR_ZONE_B_INVALID_UTF8", f"non-UTF-8 bytes inside PDF rejected fail-closed: {exc.reason}") from exc
-            self._scan_text_hidden_unicode(outer_txt)
-            self._scan_text_hidden_unicode(outer_hex_txt)
+            self._scan_text_hidden_unicode(outer_txt, budget=budget, _already_raw_scanned_ascii=outer_raw.isascii())
+            if outer_hex_txt != outer_txt:
+                self._scan_text_hidden_unicode(outer_hex_txt, budget=budget)
         else:
             try:
                 decoded = raw_b.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise OrthTriadError("ERR_ZONE_B_INVALID_UTF8", f"invalid UTF-8: {exc.reason}") from exc
-            self._scan_text_hidden_unicode(decoded)
+            self._scan_text_hidden_unicode(decoded, budget=budget, _already_raw_scanned_ascii=raw_b.isascii())
         content_sha = hashlib.sha256(raw_b).hexdigest()
         body = {
             "artifact_id": artifact_id,
@@ -1156,15 +1514,19 @@ class ExactTokenBucketLimiter:
 
 
 def _is_substantive_policy_value(val: Any) -> bool:
-    """P2-7: Reject None, whitespace-only strings, and empty/whitespace-only containers in inline_policies."""
-    if val is None:
+    """P2-7 + R4 P2-4: Reject None, bool/zero placeholder scalars, whitespace-only strings, and empty containers."""
+    if val is None or isinstance(val, bool):
         return False
+    if isinstance(val, (int, float, Fraction)):
+        return val != 0
     if isinstance(val, str):
         return bool(val.strip())
     if isinstance(val, Mapping):
         return len(val) > 0 and any(_is_substantive_policy_value(v) for v in val.values())
     if isinstance(val, Sequence) and not isinstance(val, (bytes, bytearray)):
         return len(val) > 0 and any(_is_substantive_policy_value(v) for v in val)
+    if isinstance(val, (bytes, bytearray)):
+        return bool(bytes(val).strip())
     return True
 
 
@@ -1891,6 +2253,17 @@ class DyadicTwoWayStoppingGate:
         return out
 
 
+def _real_monotonic_q() -> Fraction:
+    """Exact-Q wall-clock monotonic seconds via integer nanoseconds (P2-3 live pacing)."""
+    return Fraction(time.monotonic_ns(), 1_000_000_000)
+
+
+def _real_sleep_q(dt: Fraction) -> None:
+    """Real wall-clock sleep for live P441 <= 5.0 ev/s pacing (P2-3)."""
+    if dt > 0:
+        time.sleep(float(dt))
+
+
 class PacedWhiteCircleGate:
     """P441 3-Stage Cascade + P440 Dyadic 2-Way Stopping Gate (<=5 ev/s White Circle dispatch)."""
 
@@ -1906,11 +2279,20 @@ class PacedWhiteCircleGate:
         self._cfg = config
         self._cert = config.validate()
         self._live_dispatch_fn = live_dispatch_fn
+        # P2-3: Live network mode MUST default to real wall-clock monotonic/sleep pacing (never virtual clock!)
+        if config.live_network:
+            eff_clock_fn = clock_fn if clock_fn is not None else _real_monotonic_q
+            eff_sleep_fn = sleep_fn if sleep_fn is not None else _real_sleep_q
+            self._pacing_clock_mode = "wall_clock" if (clock_fn is None and sleep_fn is None) else "injected_clock"
+        else:
+            eff_clock_fn = clock_fn
+            eff_sleep_fn = sleep_fn
+            self._pacing_clock_mode = "virtual_clock" if (clock_fn is None and sleep_fn is None) else "injected_clock"
         self._limiter = ExactTokenBucketLimiter(
             rate_per_sec=config.max_events_per_sec,
             capacity=max(Fraction(1, 1), config.max_events_per_sec),
-            clock_fn=clock_fn,
-            sleep_fn=sleep_fn,
+            clock_fn=eff_clock_fn,
+            sleep_fn=eff_sleep_fn,
         )
         self._cumulative_spend_usd = Fraction(0, 1)
         self._dyadic_gate = DyadicTwoWayStoppingGate(dyadic_config, paced_gate=self)
@@ -1926,6 +2308,7 @@ class PacedWhiteCircleGate:
         stacked_max_rollouts_s = rate * stacked_stretch
         self._cert = {
             **self._cert,
+            "pacing_clock_mode": self._pacing_clock_mode,
             "dyadic_p440_enabled": True,
             "dyadic_max_savings_q": self._dyadic_gate.certification["max_api_savings_q"],
             "dyadic_matched_safe_multiplier_q": self._dyadic_gate.certification["matched_safe_multiplier_q"],

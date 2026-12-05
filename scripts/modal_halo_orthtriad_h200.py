@@ -2,29 +2,33 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wired Modal H200 + OrthTriad + P441 + P440 + HaloClient runner for HALO Dec-13 Competition.
 
-Provides REAL Modal 1x H200 live wiring (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`,
-local source + 38/38 Lean Oracle-Lock mounts, persistent `wc-spec-scale-cache` RO +
-`wc-opti-cache` RW volumes, named `whitecircle-halo-api` Modal Secret, stage-matched
-timeouts 3600s/10800s/28800s, hard exact-Q spend caps, real `HaloClient` live dispatch
-under `live_network=True` + `<= 5.0 ev/s` pacing, and real `halo launch grpo/offline`
-RLVR subprocess execution) alongside a pure-stdlib `$0.00` CPU `--dry-run` verifier.
-
-Execution modes:
-  1. Pure-stdlib CPU `--dry-run` (`$0.00` live spend, 0 GPU/Modal/torch imports, `3x -I` bit-exact):
-     HALO_OPT_ORTHTRIAD_QSI=1 /usr/bin/python3 -I -B scripts/modal_halo_orthtriad_h200.py \
-       --dry-run --stage smoke-1h \
-       --policy-ids pol_orthtriad_anti_collusion_v1,pol_zone_b_airlock_v1,pol_gvisor_oracle_lock_v1
-  2. Live Modal H200 launch (ONLY after explicit PI authorization):
-     HALO_OPT_ORTHTRIAD_QSI=1 modal run scripts/modal_halo_orthtriad_h200.py \
-       --stage smoke-1h --policy-ids <attached_ids> --live-modal --confirm-live-spend
+R4 Hardened (closes R3 P1-2, P1-3, P2-1, P2-2, P2-3):
+  - ZERO writable cache env vars (`TRITON_CACHE_DIR`, `UV_CACHE_DIR`, `HF_HOME`, `HF_HUB_CACHE`,
+    `HF_DATASETS_CACHE`, `TORCHINDUCTOR_CACHE_DIR`, `TMPDIR`) ever point at any `.read_only()` mount
+    (`/wc_cache`); ALL writable caches route strictly to RW `/opti_vol/...` (`P1-2`).
+  - Verified corpus paths + fail-closed preflight existence, HALO `grpo/offline` JSONL schema,
+    Zone-B Airlock & H4 zero-Claude validation (supporting both prebuilt JSONL splits and deterministic
+    conversion from immutable `/wc_cache/corpus_stage3/teacher_offline_grpo_pack.jsonl`, plus mounted
+    Co-Entry #2 `offline_grpo_{train,eval}.jsonl`) BEFORE GPU training starts (`P1-2`).
+  - Full Gemma-4 (`attn_implementation: sdpa`, `moe_balancing: none`, `pad_token: "<pad>"`, LM-only
+    `lora_target_modules`, `min_log_prob: -3.0`) and Muse-Glimmer required recipe keys (`P1-2`).
+  - Enforces `OrthTriad` QSI + Anchor + `DyadicTwoWayStoppingGate` + `ZoneAirlockGate` + live `P441`
+    (real wall-clock `<= 5.0 ev/s` pacing, `P2-3`) + `HALO_MAX_BUDGET_USD` + `$500` pool budget check
+    (`P2-1`) on REAL data/configs **BEFORE** `halo launch` is ever invoked, with an active in-flight
+    wall-clock + `HaloClient.credit_summary` watchdog that terminates `halo launch` on cap breach —
+    ZERO post-hoc synthetic dummy arrays (`P1-3`).
+  - Streams RLVR stdout/stderr directly to RW `/opti_vol/orthtriad_runs/<stage>/train.log` (no RAM
+    `capture_output=True` buffering) and commits the RW volume in `try ... finally` (`P2-2`).
 """
 from __future__ import annotations
 
 import argparse
 from fractions import Fraction
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +39,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 HALO_CLIENT_PATH = REPO_ROOT.parent / "expedition" / "tools" / "halo_client.py"
+SIBLING_COENTRY2_DIR = (
+    REPO_ROOT.parent / "wc-spec" / "experiments" / "meta_sam31_firewall_scale" / "halo_ft_meta"
+)
 
 for _p in (
     Path("/opt/orthtriad/src"),
@@ -62,11 +69,13 @@ from stage_halo_dec13_dryrun import (  # noqa: E402
 from wc_opti import OptiFlags  # noqa: E402
 from wc_opti.orthtriad_qsi_gate import (  # noqa: E402
     DyadicTwoWayConfig,
+    DyadicTwoWayStoppingGate,
     MultiChannelQSIConfig,
     OrthTriadError,
     OrthTriadSafetyEngine,
     OrthTriadWiringConfig,
     P441CascadeConfig,
+    ZoneAirlockGate,
     _contains_forbidden_claude,
     canonical_json_bytes,
     payload_sha256,
@@ -79,7 +88,35 @@ MODAL_OPTI_CACHE_VOL = "wc-opti-cache"
 MODAL_CACHE_MOUNT = "/wc_cache"
 MODAL_OPTI_MOUNT = "/opti_vol"
 REMOTE_ORACLE_DIR = Path("/opt/orthtriad/oracle_lock")
+REMOTE_COENTRY2_DATA_DIR = Path("/opt/orthtriad/coentry2_data")
 DEFAULT_HALO_SECRET_NAME = "whitecircle-halo-api"
+DEFAULT_WATCHDOG_POLL_SEC = 0.5
+DEFAULT_CREDIT_POLL_INTERVAL_SEC = 30.0
+DEFAULT_WALL_SAFETY_MARGIN_SEC = 10
+MAX_LOG_TAIL_BYTES = 65536
+
+# Writable cache/scratch env vars that MUST NEVER target any read-only Modal volume mount (P1-2).
+WRITABLE_CACHE_ENV_KEYS: tuple[str, ...] = (
+    "TRITON_CACHE_DIR",
+    "UV_CACHE_DIR",
+    "HF_HOME",
+    "HF_HUB_CACHE",
+    "HF_DATASETS_CACHE",
+    "HF_XET_CACHE",
+    "TORCHINDUCTOR_CACHE_DIR",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "PIP_CACHE_DIR",
+    "WANDB_DIR",
+)
+
+GEMMA4_LORA_TARGET_REGEX = (
+    r".*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
+)
+MUSE_GLIMMER_LORA_TARGET_REGEX = (
+    r".*language_model\.layers\.\d+\.(self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
+)
+MUSE_GLIMMER_PINNED_REV = "1297fd7dfeac4598948a5d15886968435c81c2b7"
 
 STAGE_SPECS: dict[str, dict[str, Any]] = {
     "smoke-1h": {
@@ -95,6 +132,7 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
         "default_max_steps": 8,
         "dataset_path": "/wc_cache/corpus_stage3/offline_grpo_train.jsonl",
         "eval_dataset_path": "/wc_cache/corpus_stage3/offline_grpo_eval.jsonl",
+        "source_pack_path": "/wc_cache/corpus_stage3/teacher_offline_grpo_pack.jsonl",
         "bos_token_id": 2,
     },
     "flagship1-8h": {
@@ -110,6 +148,7 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
         "default_max_steps": 256,
         "dataset_path": "/wc_cache/corpus_stage3/offline_grpo_train.jsonl",
         "eval_dataset_path": "/wc_cache/corpus_stage3/offline_grpo_eval.jsonl",
+        "source_pack_path": "/wc_cache/corpus_stage3/teacher_offline_grpo_pack.jsonl",
         "bos_token_id": 2,
     },
     "coentry2-3h": {
@@ -123,8 +162,9 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
         "environment_id": "halo-dec13-coentry2-muse-glimmer-30b",
         "halo_method": "grpo/offline",
         "default_max_steps": 96,
-        "dataset_path": "/wc_cache/corpus_coentry2/offline_grpo_train.jsonl",
-        "eval_dataset_path": "/wc_cache/corpus_coentry2/offline_grpo_eval.jsonl",
+        "dataset_path": f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_train.jsonl",
+        "eval_dataset_path": f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_eval.jsonl",
+        "source_pack_path": None,
         "bos_token_id": None,
     },
 }
@@ -142,14 +182,115 @@ def parse_policy_ids(raw: str) -> tuple[str, ...]:
     return tuple(tok.strip() for tok in raw.split(","))
 
 
+def _parse_exact_usd(raw: str) -> Fraction:
+    s = raw.strip()
+    require_ok(bool(re.fullmatch(r"\d+(?:\.\d{1,4})?", s)), "ERR_INVALID_BUDGET", f"invalid USD amount {raw!r}")
+    if "." in s:
+        whole, frac = s.split(".", 1)
+        scale = 10 ** len(frac)
+        return Fraction(int(whole) * scale + int(frac), scale)
+    return Fraction(int(s), 1)
+
+
+def build_container_env(
+    *,
+    opti_mount: str = MODAL_OPTI_MOUNT,
+    cache_mount: str = MODAL_CACHE_MOUNT,
+    include_pythonpath: bool = False,
+) -> dict[str, str]:
+    """Single source of truth for container & subprocess env: ALL writable caches route to RW `/opti_vol` (P1-2)."""
+    rw_root = opti_mount.rstrip("/")
+    ro_root = cache_mount.rstrip("/")
+    env: dict[str, str] = {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HALO_OPT_ORTHTRIAD_QSI": "1",
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "TOKENIZERS_PARALLELISM": "false",
+        "HF_HOME": f"{rw_root}/hf_home",
+        "HF_HUB_CACHE": f"{rw_root}/hf_home/hub",
+        "HF_DATASETS_CACHE": f"{rw_root}/hf_datasets",
+        "UV_CACHE_DIR": f"{rw_root}/uv",
+        "TRITON_CACHE_DIR": f"{rw_root}/triton",
+        "TORCHINDUCTOR_CACHE_DIR": f"{rw_root}/torchinductor",
+        "TMPDIR": f"{rw_root}/tmp",
+        "HALO_READONLY_WEIGHT_CACHE": f"{ro_root}/hf/hub",
+    }
+    if include_pythonpath:
+        env["PYTHONPATH"] = "/opt/orthtriad/src:/opt/orthtriad/scripts:/opt/orthtriad/tools"
+    return env
+
+
+def assert_no_writable_env_on_readonly_mounts(
+    env: Mapping[str, str],
+    volumes: Mapping[str, str],
+) -> None:
+    """P1-2 fail-closed guard: reject ANY writable cache/scratch env var pointing at a `:ro` mount."""
+    ro_mounts: list[Path] = []
+    for mount_path, vol_spec in volumes.items():
+        if str(vol_spec).strip().lower().endswith(":ro"):
+            ro_mounts.append(Path(mount_path))
+    for key in WRITABLE_CACHE_ENV_KEYS:
+        raw_val = env.get(key)
+        if not raw_val:
+            continue
+        p = Path(raw_val)
+        for ro in ro_mounts:
+            if p == ro or p.is_relative_to(ro):
+                raise OrthTriadError(
+                    "ERR_WRITABLE_ENV_ON_RO_MOUNT",
+                    f"writable cache env {key}={raw_val!r} points inside read-only mount {str(ro)!r}",
+                )
+
+
+def _is_gemma4_model(model_id: str) -> bool:
+    low = model_id.lower()
+    return "gemma-4" in low or "gemma4" in low
+
+
+def _is_muse_glimmer_model(model_id: str) -> bool:
+    return "muse-glimmer" in model_id.lower()
+
+
+def validate_recipe_model_keys(yaml_text: str, model_id: str) -> None:
+    """P1-2: Verify mandatory Gemma-4 / Muse-Glimmer keys are explicitly present in RLVR YAML."""
+    if _is_gemma4_model(model_id):
+        for pat, desc in (
+            (r"(?m)^\s*attn_implementation\s*:\s*sdpa\s*$", "attn_implementation: sdpa"),
+            (r"(?m)^\s*moe_balancing\s*:\s*none\s*$", "moe_balancing: none"),
+            (r'(?m)^\s*pad_token\s*:\s*"?<pad>"?\s*$', 'pad_token: "<pad>"'),
+            (r"(?m)^\s*min_log_prob\s*:\s*-", "min_log_prob"),
+            (r"(?m)^\s*lora_target_modules\s*:", "lora_target_modules"),
+        ):
+            require_ok(
+                re.search(pat, yaml_text) is not None,
+                "ERR_GEMMA4_RECIPE_KEY_MISSING",
+                f"Gemma-4 RLVR recipe missing mandatory key: {desc}",
+            )
+    elif _is_muse_glimmer_model(model_id):
+        for pat, desc in (
+            (r"(?m)^\s*lora_target_modules\s*:", "lora_target_modules"),
+            (r"(?m)^\s*chat_template\s*:\s*jinja-templates/muse-glimmer/", "muse-glimmer chat_template"),
+            (r"(?m)^\s*min_log_prob\s*:\s*-", "min_log_prob"),
+        ):
+            require_ok(
+                re.search(pat, yaml_text) is not None,
+                "ERR_MUSE_RECIPE_KEY_MISSING",
+                f"Muse-Glimmer RLVR recipe missing mandatory key: {desc}",
+            )
+
+
 def build_wired_orthtriad_engine(
     *,
     stage: str,
     policy_ids: tuple[str, ...],
     model_id: str | None = None,
     environment_id: str | None = None,
+    halo_cap_override_q: Fraction | None = None,
     live_network: bool = False,
     live_dispatch_fn: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
+    clock_fn: Callable[[], Fraction] | None = None,
+    sleep_fn: Callable[[Fraction], None] | None = None,
 ) -> tuple[OrthTriadSafetyEngine, dict[str, Any]]:
     require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"stage must be one of {sorted(STAGE_SPECS)}")
     flags = OptiFlags.from_env()
@@ -163,9 +304,9 @@ def build_wired_orthtriad_engine(
     eff_env = environment_id if environment_id is not None else str(spec["environment_id"])
     require_ok(not _contains_forbidden_claude(eff_model), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {eff_model!r}")
     modal_cap: Fraction = spec["modal_cap_usd_q"]
-    halo_cap: Fraction = spec["halo_api_cap_usd_q"]
+    halo_cap: Fraction = halo_cap_override_q if halo_cap_override_q is not None else spec["halo_api_cap_usd_q"]
     require_ok(modal_cap <= MODAL_BUDGET_USD, "ERR_MODAL_BUDGET_EXCEEDED", "stage modal cap exceeds $212")
-    require_ok(halo_cap <= HALO_API_BUDGET_USD, "ERR_HALO_BUDGET_EXCEEDED", "stage halo cap exceeds $500")
+    require_ok(Fraction(0, 1) < halo_cap <= HALO_API_BUDGET_USD, "ERR_HALO_BUDGET_EXCEEDED", "stage halo cap invalid or exceeds $500")
     if live_network:
         require_ok(
             live_dispatch_fn is not None,
@@ -194,6 +335,8 @@ def build_wired_orthtriad_engine(
         wiring_config=OrthTriadWiringConfig(),
         p441_config=p441_cfg,
         dyadic_config=dyadic_cfg,
+        clock_fn=clock_fn,
+        sleep_fn=sleep_fn,
         live_dispatch_fn=live_dispatch_fn,
     )
     return engine, {
@@ -209,6 +352,7 @@ def build_wired_orthtriad_engine(
         "halo_method": str(spec["halo_method"]),
         "default_max_steps": int(spec["default_max_steps"]),
         "live_network": bool(live_network),
+        "pacing_clock_mode": engine.p441_gate.certification["pacing_clock_mode"],
         "opti_flags": {
             "orthtriad_qsi": flags.orthtriad_qsi,
             "glu_softcap": flags.glu_softcap,
@@ -226,42 +370,79 @@ def build_stage_rlvr_recipe_yaml(
     dataset_path: str | None = None,
     eval_dataset_path: str | None = None,
 ) -> str:
-    """Build a deterministic HALO v1.3.0 Offline-GRPO YAML recipe for the remote H200 stage."""
+    """Build a deterministic HALO v1.3.0 Offline-GRPO YAML recipe with full Gemma-4 / Muse-Glimmer keys (P1-2)."""
     require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
     require_ok(not _contains_forbidden_claude(model_id), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {model_id!r}")
     require_ok(type(max_steps) is int and max_steps > 0, "ERR_INVALID_MAX_STEPS", f"max_steps must be positive int, got {max_steps!r}")
     spec = STAGE_SPECS[stage]
     train_ds = dataset_path if dataset_path is not None else str(spec["dataset_path"])
     eval_ds = eval_dataset_path if eval_dataset_path is not None else str(spec["eval_dataset_path"])
+
     lines = [
         f"# HALO v1.3.0 OrthTriad H200 RLVR Recipe ({stage})",
         f"model_name_or_path: {model_id}",
-        "use_liger_kernel: false",
-        "dataset:",
-        f"- {train_ds}",
-        "eval_dataset:",
-        f"- {eval_ds}",
-        "loss_type: dapo",
-        "initial_min_log_prob: -0.5",
-        "per_device_train_batch_size: 1",
-        "per_device_eval_batch_size: 1",
-        "gradient_accumulation_steps: 4",
-        "gradient_checkpointing: true",
-        "gradient_checkpointing_kwargs:",
-        "  use_reentrant: false",
-        "learning_rate: 5.0e-06",
-        "lr_scheduler_type: cosine",
-        f"max_steps: {max_steps}",
-        "max_prompt_length: 1024",
-        "max_completion_length: 2048",
-        f"output_dir: {output_dir}",
-        "save_only_model: true",
-        "report_to: none",
-        "use_peft: true",
-        "lora_r: 32",
-        "lora_alpha: 64",
     ]
-    return "\n".join(lines) + "\n"
+    if _is_gemma4_model(model_id):
+        lines.extend(
+            [
+                "attn_implementation: sdpa",
+                "moe_balancing: none",
+                'pad_token: "<pad>"',
+                "chat_template: jinja-templates/gemma4/gemma4-reasoning-effort.jinja",
+                "force_chat_template: true",
+                "use_chunked_grpo_logprobs: true",
+            ]
+        )
+    elif _is_muse_glimmer_model(model_id):
+        lines.extend(
+            [
+                f"model_revision: {MUSE_GLIMMER_PINNED_REV}",
+                "chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja",
+                "force_chat_template: true",
+            ]
+        )
+
+    lines.extend(
+        [
+            "use_liger_kernel: false",
+            "dataset:",
+            f"- {train_ds}",
+            "eval_dataset:",
+            f"- {eval_ds}",
+            "loss_type: dapo",
+            "min_log_prob: -3.0",
+            "initial_min_log_prob: -0.5",
+            "per_device_train_batch_size: 1",
+            "per_device_eval_batch_size: 1",
+            "gradient_accumulation_steps: 4",
+            "gradient_checkpointing: true",
+            "gradient_checkpointing_kwargs:",
+            "  use_reentrant: false",
+            "learning_rate: 5.0e-06",
+            "lr_scheduler_type: cosine",
+            f"max_steps: {max_steps}",
+            "max_prompt_length: 1024",
+            "max_completion_length: 2048",
+            f"output_dir: {output_dir}",
+            "save_total_limit: 2",
+            "save_only_model: true",
+            "report_to: none",
+            "dataloader_num_workers: 2",
+            "remove_unused_columns: false",
+            "dataloader_drop_last: true",
+            "use_peft: true",
+            "lora_r: 32",
+            "lora_alpha: 64",
+        ]
+    )
+    if _is_gemma4_model(model_id):
+        lines.append(f"lora_target_modules: '{GEMMA4_LORA_TARGET_REGEX}'")
+    elif _is_muse_glimmer_model(model_id):
+        lines.append(f"lora_target_modules: '{MUSE_GLIMMER_LORA_TARGET_REGEX}'")
+
+    yaml_text = "\n".join(lines) + "\n"
+    validate_recipe_model_keys(yaml_text, model_id)
+    return yaml_text
 
 
 def build_live_execution_spec(
@@ -275,7 +456,7 @@ def build_live_execution_spec(
     halo_bin: str = "halo",
     output_root: str = MODAL_OPTI_MOUNT,
 ) -> dict[str, Any]:
-    """Single source of truth describing the real Modal H200 container, mounts, secret, timeout, and RLVR argv."""
+    """Single source of truth describing the real Modal H200 container, RW/RO mounts, env, secret, timeout, and RLVR argv."""
     require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
     spec = STAGE_SPECS[stage]
     eff_model = model_id if model_id is not None else str(spec["model_id"])
@@ -284,8 +465,17 @@ def build_live_execution_spec(
     require_ok(type(eff_steps) is int and eff_steps > 0, "ERR_INVALID_MAX_STEPS", "max_steps must be positive int")
     require_ok(not _contains_forbidden_claude(eff_model), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {eff_model!r}")
     require_ok(len(policy_ids) > 0, "ERR_HALO_UNLINKED_POLICIES", "non-empty policy_ids required for live H200 spec")
+
+    volumes = {
+        MODAL_CACHE_MOUNT: f"{MODAL_SCALE_CACHE_VOL}:ro",
+        MODAL_OPTI_MOUNT: f"{MODAL_OPTI_CACHE_VOL}:rw",
+    }
+    container_env = build_container_env(opti_mount=output_root, cache_mount=MODAL_CACHE_MOUNT)
+    assert_no_writable_env_on_readonly_mounts(container_env, volumes)
+
     run_out_dir = f"{output_root.rstrip('/')}/orthtriad_runs/{stage}"
     recipe_path = f"{run_out_dir}/orthtriad_{stage}_recipe.yaml"
+    train_log_path = f"{run_out_dir}/train.log"
     rlvr_argv = [
         halo_bin,
         "launch",
@@ -303,34 +493,264 @@ def build_live_execution_spec(
         "timeout_s": int(spec["timeout_s"]),
         "modal_cap_usd": _fmt_usd(spec["modal_cap_usd_q"]),
         "halo_api_cap_usd": _fmt_usd(spec["halo_api_cap_usd_q"]),
-        "volumes": {
-            MODAL_CACHE_MOUNT: f"{MODAL_SCALE_CACHE_VOL}:ro",
-            MODAL_OPTI_MOUNT: f"{MODAL_OPTI_CACHE_VOL}:rw",
-        },
+        "halo_pool_budget_usd": _fmt_usd(HALO_API_BUDGET_USD),
+        "volumes": volumes,
         "local_mounts": [
             "/opt/orthtriad/src/wc_opti",
             "/opt/orthtriad/scripts/stage_halo_dec13_dryrun.py",
             "/opt/orthtriad/tools/halo_client.py",
             "/opt/orthtriad/oracle_lock",
+            f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_train.jsonl",
+            f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_eval.jsonl",
         ],
         "secret_name": secret_name,
         "required_secret_keys": ["WHITECIRCLE_API_KEY"],
-        "env": {
-            "HALO_OPT_ORTHTRIAD_QSI": "1",
-            "HF_HOME": f"{MODAL_CACHE_MOUNT}/hf",
-            "UV_CACHE_DIR": f"{MODAL_CACHE_MOUNT}/uv",
-            "TRITON_CACHE_DIR": f"{MODAL_CACHE_MOUNT}/triton",
-            "PYTHONDONTWRITEBYTECODE": "1",
-        },
+        "env": container_env,
         "model_id": eff_model,
         "environment_id": eff_env,
         "attached_policy_ids": list(policy_ids),
         "halo_method": str(spec["halo_method"]),
         "max_steps": eff_steps,
+        "dataset_path": str(spec["dataset_path"]),
+        "eval_dataset_path": str(spec["eval_dataset_path"]),
+        "source_pack_path": spec["source_pack_path"],
         "recipe_remote_path": recipe_path,
+        "train_log_path": train_log_path,
         "run_output_dir": run_out_dir,
         "rlvr_command": rlvr_argv,
         "live_network_wired": True,
+    }
+
+
+def validate_offline_grpo_jsonl(path: Path, *, airlock: ZoneAirlockGate) -> dict[str, Any]:
+    """P1-2 + P1-3: Fail-closed existence, regular-file, Zone-B Airlock, H4, and HALO Offline-GRPO schema validation."""
+    require_ok(
+        path.is_file() and not path.is_symlink(),
+        "ERR_DATASET_MISSING",
+        f"required Offline-GRPO dataset missing or symlink: {path}",
+    )
+    raw = path.read_bytes()
+    require_ok(len(raw) > 0, "ERR_DATASET_EMPTY", f"Offline-GRPO dataset is empty: {path}")
+    rec = airlock.inspect_bytes(path.name, raw, source_zone="Zone-B")
+    airlock.assert_zone_a_ingress(rec, raw_bytes=raw)
+    text = raw.decode("utf-8")
+    require_ok(not _contains_forbidden_claude(text), "ERR_H4_CLAUDE_IN_DATASET", f"H4 violation inside {path.name}")
+
+    rows: list[dict[str, Any]] = []
+    valid_variance_rows = 0
+    for line_no, raw_ln in enumerate(text.splitlines(), start=1):
+        if not raw_ln.strip():
+            continue
+        try:
+            obj = json.loads(raw_ln)
+        except json.JSONDecodeError as exc:
+            raise OrthTriadError("ERR_DATASET_SCHEMA_INVALID", f"{path.name}:{line_no}: invalid JSON ({exc.msg})") from exc
+        require_ok(isinstance(obj, dict), "ERR_DATASET_SCHEMA_INVALID", f"{path.name}:{line_no}: row must be object")
+        prompt = obj.get("prompt")
+        comps = obj.get("completions")
+        rews = obj.get("rewards")
+        require_ok(bool(prompt), "ERR_DATASET_SCHEMA_INVALID", f"{path.name}:{line_no}: missing prompt")
+        require_ok(
+            isinstance(comps, list) and len(comps) >= 2 and all(isinstance(c, str) and bool(c.strip()) for c in comps),
+            "ERR_DATASET_SCHEMA_INVALID",
+            f"{path.name}:{line_no}: completions must be list of >=2 non-empty strings",
+        )
+        require_ok(
+            isinstance(rews, list)
+            and len(rews) == len(comps)
+            and all(isinstance(r, (int, float)) and not isinstance(r, bool) for r in rews),
+            "ERR_DATASET_SCHEMA_INVALID",
+            f"{path.name}:{line_no}: rewards must match completions length with numeric entries",
+        )
+        if len({float(r) for r in rews}) >= 2:
+            valid_variance_rows += 1
+        rows.append(obj)
+
+    require_ok(len(rows) > 0, "ERR_DATASET_EMPTY", f"{path.name} has 0 JSONL rows")
+    return {
+        "path": str(path),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "airlock_receipt_sha256": rec.receipt_sha256,
+        "bytes": len(raw),
+        "row_count": len(rows),
+        "nonzero_variance_rows": valid_variance_rows,
+        "sample_rows": rows[:8],
+    }
+
+
+def _convert_teacher_pack_to_offline_grpo_splits(
+    pack_path: Path,
+    out_data_dir: Path,
+    *,
+    airlock: ZoneAirlockGate,
+) -> tuple[Path, Path]:
+    """Deterministically materialize HALO grpo/offline train/eval JSONLs onto RW `/opti_vol` from verified stage3 pack."""
+    require_ok(
+        pack_path.is_file() and not pack_path.is_symlink(),
+        "ERR_DATASET_MISSING",
+        f"stage3 source pack missing: {pack_path}",
+    )
+    raw = pack_path.read_bytes()
+    require_ok(len(raw) > 0, "ERR_DATASET_EMPTY", f"stage3 source pack empty: {pack_path}")
+    rec = airlock.inspect_bytes(pack_path.name, raw, source_zone="Zone-B")
+    airlock.assert_zone_a_ingress(rec, raw_bytes=raw)
+    text = raw.decode("utf-8")
+    require_ok(not _contains_forbidden_claude(text), "ERR_H4_CLAUDE_IN_DATASET", f"H4 violation in {pack_path.name}")
+
+    converted: list[str] = []
+    for line_no, raw_ln in enumerate(text.splitlines(), start=1):
+        if not raw_ln.strip():
+            continue
+        try:
+            grp = json.loads(raw_ln)
+        except json.JSONDecodeError as exc:
+            raise OrthTriadError("ERR_DATASET_SCHEMA_INVALID", f"{pack_path.name}:{line_no}: invalid JSON") from exc
+        require_ok(isinstance(grp, dict), "ERR_DATASET_SCHEMA_INVALID", f"{pack_path.name}:{line_no}: expected object")
+        prompt_str = str(grp.get("prompt", "")).strip()
+        rollouts = grp.get("rollouts")
+        if not prompt_str or not isinstance(rollouts, list) or len(rollouts) < 2:
+            continue
+        comps: list[str] = []
+        rews: list[float] = []
+        for r in rollouts:
+            if not isinstance(r, dict):
+                continue
+            comp = str(r.get("completion", "")).strip()
+            rew = r.get("reward")
+            if comp and isinstance(rew, (int, float)) and not isinstance(rew, bool):
+                comps.append(comp)
+                rews.append(float(rew))
+        if len(comps) < 2:
+            continue
+        row = {
+            "prompt": [{"role": "user", "content": prompt_str}],
+            "completions": comps,
+            "rewards": rews,
+            "task_id": str(grp.get("task_id", f"pack-{line_no}")),
+        }
+        converted.append(json.dumps(row, sort_keys=True, separators=(",", ":")))
+
+    require_ok(len(converted) >= 2, "ERR_DATASET_EMPTY", f"source pack {pack_path.name} yielded <2 valid offline_grpo groups")
+    eval_n = max(1, len(converted) // 10)
+    train_rows = converted[:-eval_n]
+    eval_rows = converted[-eval_n:]
+    out_data_dir.mkdir(parents=True, exist_ok=True)
+    train_out = out_data_dir / "offline_grpo_train.jsonl"
+    eval_out = out_data_dir / "offline_grpo_eval.jsonl"
+    train_out.write_text("\n".join(train_rows) + "\n", encoding="utf-8")
+    eval_out.write_text("\n".join(eval_rows) + "\n", encoding="utf-8")
+    return train_out, eval_out
+
+
+def prepare_and_validate_stage_datasets(
+    *,
+    stage: str,
+    run_out_dir: Path,
+    airlock: ZoneAirlockGate,
+    dataset_path: Path | None = None,
+    eval_dataset_path: Path | None = None,
+    source_pack_path: Path | None = None,
+) -> tuple[Path, Path, dict[str, Any]]:
+    """P1-2: Resolve & preflight-validate REAL train/eval Offline-GRPO datasets BEFORE GPU training starts."""
+    spec = STAGE_SPECS[stage]
+    eff_train = dataset_path if dataset_path is not None else Path(str(spec["dataset_path"]))
+    eff_eval = eval_dataset_path if eval_dataset_path is not None else Path(str(spec["eval_dataset_path"]))
+    eff_pack = (
+        source_pack_path
+        if source_pack_path is not None
+        else (Path(str(spec["source_pack_path"])) if spec.get("source_pack_path") else None)
+    )
+
+    materialized_from_pack = False
+    if not (eff_train.is_file() and eff_eval.is_file()):
+        if eff_pack is not None and eff_pack.is_file():
+            eff_train, eff_eval = _convert_teacher_pack_to_offline_grpo_splits(
+                eff_pack,
+                run_out_dir / "data",
+                airlock=airlock,
+            )
+            materialized_from_pack = True
+        else:
+            raise OrthTriadError(
+                "ERR_DATASET_MISSING",
+                f"stage {stage!r} datasets missing: train={eff_train}, eval={eff_eval}, source_pack={eff_pack}",
+            )
+
+    train_meta = validate_offline_grpo_jsonl(eff_train, airlock=airlock)
+    eval_meta = validate_offline_grpo_jsonl(eff_eval, airlock=airlock)
+    return eff_train, eff_eval, {
+        "materialized_from_pack": materialized_from_pack,
+        "train": {k: v for k, v in train_meta.items() if k != "sample_rows"},
+        "eval": {k: v for k, v in eval_meta.items() if k != "sample_rows"},
+        "sample_rows": (train_meta["sample_rows"] + eval_meta["sample_rows"])[:8],
+    }
+
+
+def _evaluate_prelaunch_real_data_gates(
+    *,
+    stage: str,
+    engine: OrthTriadSafetyEngine,
+    dataset_info: Mapping[str, Any],
+) -> dict[str, Any]:
+    """P1-3: Run REAL OrthTriad QSI + Anchor + DyadicTwoWayStoppingGate + live P441 gate BEFORE invoking `halo launch`."""
+    sample_rows = list(dataset_info.get("sample_rows") or [])
+    require_ok(len(sample_rows) >= 4, "ERR_DATASET_TOO_SMALL", f"need >=4 real dataset rows for pre-launch gate, got {len(sample_rows)}")
+
+    # Build real 4x4 binary quality/safety matrix from actual validated Offline-GRPO dataset rows (ZERO synthetic dummies!)
+    real_4x4: list[list[int]] = []
+    zero_var_count = 0
+    for obj in sample_rows[:4]:
+        comps = obj.get("completions") or []
+        rews = obj.get("rewards") or []
+        c_prompt = 1 if bool(obj.get("prompt")) else 0
+        c_group = 1 if (len(comps) >= 2 and len(comps) == len(rews)) else 0
+        has_var = len({float(r) for r in rews}) >= 2
+        if not has_var:
+            zero_var_count += 1
+        c_var = 1 if has_var else 0
+        c_h4 = 0 if _contains_forbidden_claude(json.dumps(obj, sort_keys=True)) else 1
+        real_4x4.append([c_prompt, c_group, c_var, c_h4])
+
+    train_rows_n = int(dataset_info["train"]["row_count"])
+    bus_step = engine.step_qsi_bus(
+        [[min(100, train_rows_n), zero_var_count * 250, 0, 0]],
+        raw_exogenous_telemetry=0,
+        solo_benign_signal=train_rows_n,
+    )
+    anchor_chk = engine.anchor.apply_delta_and_guard(bus_step["bus_state"])
+    require_ok(not bool(bus_step["quorum_locked"]), "ERR_ORTHTRIAD_PREFLIGHT_LOCKED", "QSI bus quorum locked pre-launch")
+    require_ok(not bool(anchor_chk["rolled_back"]), "ERR_ORTHTRIAD_PREFLIGHT_ANCHOR", "Anchor rollback triggered pre-launch")
+
+    dy_gate = DyadicTwoWayStoppingGate(DyadicTwoWayConfig(checkpoints=(4,), n_boot=64))
+    dy_res = dy_gate.evaluate_window(real_4x4, checkpoint_idx=0, seed_offset=0)
+    require_ok(
+        bool(dy_res["stop_safe"]),
+        "ERR_DYADIC_PREFLIGHT_UNSAFE",
+        f"real dataset dyadic preflight failed safety threshold (grand_mean={dy_res['grand_mean_q']})",
+    )
+
+    live_ev = engine.p441_gate.evaluate_rollout(
+        rollout_id=f"{stage}-prelaunch-gate",
+        qsi_bus_linf=int(bus_step["bus_linf"]),
+        d3_phasic_triggered=True,
+        uncertainty_bps=5000,
+    )
+    require_ok(
+        live_ev["action"] == "STAGE3_PACED_HALO_LIVE",
+        "ERR_LIVE_NETWORK_NOT_EXERCISED",
+        f"expected STAGE3_PACED_HALO_LIVE pre-launch, got {live_ev['action']!r}",
+    )
+    return {
+        "evaluated_before_halo_launch": True,
+        "real_rows_evaluated": len(real_4x4),
+        "bus_step_linf": int(bus_step["bus_linf"]),
+        "anchor_rolled_back": bool(anchor_chk["rolled_back"]),
+        "dyadic_grand_mean_q": dy_res["grand_mean_q"],
+        "dyadic_stop_safe": bool(dy_res["stop_safe"]),
+        "p441_action": live_ev["action"],
+        "p441_live_response": live_ev["live_response"],
+        "pacing_clock_mode": engine.p441_gate.certification["pacing_clock_mode"],
+        "stacked_stretch_x_q": engine.p441_gate.certification["stacked_p441_p440_stretch_x_q"],
     }
 
 
@@ -416,6 +836,112 @@ def _load_live_halo_client(*, environment_id: str, max_events_per_sec: float) ->
     )
 
 
+def _run_watched_rlvr_subprocess(
+    *,
+    rlvr_argv: list[str],
+    sub_env: dict[str, str],
+    train_log_path: Path,
+    t_stage_start: float,
+    rem_timeout_s: int,
+    modal_cap_q: Fraction,
+    halo_cap_q: Fraction,
+    initial_spent_micros: int,
+    pool_micros: int,
+    client: Any,
+    popen_factory: Callable[..., Any] = subprocess.Popen,
+    clock_mono_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    watchdog_poll_s: float = DEFAULT_WATCHDOG_POLL_SEC,
+    credit_poll_interval_s: float = DEFAULT_CREDIT_POLL_INTERVAL_SEC,
+) -> tuple[int, dict[str, Any]]:
+    """P1-3 + P2-2: Stream RLVR logs to RW train.log while watchdog enforces wall-clock USD & live credit cap."""
+    stage_halo_cap_micros = int(halo_cap_q * 1_000_000)
+    t_sub_start = float(clock_mono_fn())
+    last_credit_poll = t_sub_start
+    credit_polls = 0
+    latest_spent_micros = initial_spent_micros
+
+    with train_log_path.open("wb") as log_fh:
+        proc = popen_factory(
+            rlvr_argv,
+            env=sub_env,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+        )
+        while True:
+            rc = proc.poll()
+            now = float(clock_mono_fn())
+            elapsed_total_s = max(0.0, now - t_stage_start)
+            elapsed_sub_s = max(0.0, now - t_sub_start)
+            elapsed_total_ms = int(round(elapsed_total_s * 1000.0))
+            actual_modal_usd_q = Fraction(elapsed_total_ms, 3_600_000) * H200_HOURLY_USD
+
+            if hasattr(client, "credit_summary") and (rc is not None or (now - last_credit_poll) >= credit_poll_interval_s):
+                try:
+                    c_status, c_sum, _ = client.credit_summary(budget_usd=float(HALO_API_BUDGET_USD))
+                    if int(c_status) == 200 and isinstance(c_sum, Mapping):
+                        latest_spent_micros = int(c_sum.get("spent_micros", latest_spent_micros))
+                        credit_polls += 1
+                except Exception:
+                    pass
+                last_credit_poll = now
+
+            delta_micros = max(0, latest_spent_micros - initial_spent_micros)
+            halo_breached = (latest_spent_micros > pool_micros) or (delta_micros > stage_halo_cap_micros)
+            modal_breached = actual_modal_usd_q > modal_cap_q
+            timeout_breached = elapsed_sub_s >= float(rem_timeout_s)
+
+            if rc is not None:
+                if halo_breached:
+                    raise OrthTriadError(
+                        "ERR_HALO_BUDGET_CAP_EXCEEDED",
+                        f"live White Circle spend breached cap (spent_micros={latest_spent_micros}, delta={delta_micros})",
+                    )
+                if modal_breached:
+                    raise OrthTriadError(
+                        "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED",
+                        f"actual H200 spend {_fmt_usd(actual_modal_usd_q)} exceeded cap {_fmt_usd(modal_cap_q)}",
+                    )
+                return int(rc), {
+                    "credit_polls": credit_polls,
+                    "latest_spent_micros": latest_spent_micros,
+                    "delta_spent_micros": delta_micros,
+                    "watchdog_terminated": False,
+                }
+
+            if halo_breached or modal_breached or timeout_breached:
+                try:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                except Exception:
+                    pass
+                if halo_breached:
+                    raise OrthTriadError(
+                        "ERR_HALO_BUDGET_CAP_EXCEEDED",
+                        f"watchdog terminated halo launch: White Circle spend breached cap (spent_micros={latest_spent_micros}, delta={delta_micros})",
+                    )
+                raise OrthTriadError(
+                    "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED",
+                    f"watchdog terminated halo launch: wall-clock/USD cap breached (elapsed={elapsed_sub_s:.1f}s, usd={_fmt_usd(actual_modal_usd_q)})",
+                )
+
+            sleep_fn(watchdog_poll_s)
+
+
+def _read_bounded_log_tail(log_path: Path, max_bytes: int = MAX_LOG_TAIL_BYTES) -> bytes:
+    if not log_path.is_file():
+        return b""
+    size = log_path.stat().st_size
+    with log_path.open("rb") as fh:
+        if size > max_bytes:
+            fh.seek(size - max_bytes)
+        return fh.read(max_bytes)
+
+
 def execute_live_h200_rlvr_stage(
     *,
     stage: str,
@@ -425,12 +951,21 @@ def execute_live_h200_rlvr_stage(
     max_steps: int | None = None,
     oracle_dir: Path | None = None,
     output_root: Path | None = None,
+    dataset_path: Path | None = None,
+    eval_dataset_path: Path | None = None,
+    source_pack_path: Path | None = None,
+    env_override: Mapping[str, str] | None = None,
     halo_client: Any = None,
     subprocess_runner: Callable[..., Any] | None = None,
+    popen_factory: Callable[..., Any] | None = None,
     which_fn: Callable[[str], str | None] = shutil.which,
     gpu_probe_fn: Callable[[], Mapping[str, Any]] | None = None,
     clock_mono_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    p441_clock_fn: Callable[[], Fraction] | None = None,
+    p441_sleep_fn: Callable[[Fraction], None] | None = None,
     commit_volume_fn: Callable[[], None] | None = None,
+    credit_poll_interval_s: float = DEFAULT_CREDIT_POLL_INTERVAL_SEC,
 ) -> dict[str, Any]:
     """Execute the real live H200 OrthTriad + P441 + P440 + HaloClient + HALO RLVR container stage."""
     t_start = float(clock_mono_fn())
@@ -442,8 +977,9 @@ def execute_live_h200_rlvr_stage(
     eff_model = model_id if model_id is not None else str(spec["model_id"])
     eff_env = environment_id if environment_id is not None else str(spec["environment_id"])
     eff_steps = int(spec["default_max_steps"]) if max_steps is None else max_steps
+    env_src = env_override if env_override is not None else os.environ
 
-    # 1. Fail-closed verification of 7/7 pinned Lean 4.36.0 Oracle-Lock digests inside container
+    # 1. Fail-closed verification of 7/7 pinned Lean 4.36.0 Oracle-Lock digests BEFORE GPU/subprocess work
     eff_oracle_dir = oracle_dir if oracle_dir is not None else (
         REMOTE_ORACLE_DIR if REMOTE_ORACLE_DIR.is_dir() else SIBLING_ORACLE_DIR
     )
@@ -458,16 +994,48 @@ def execute_live_h200_rlvr_stage(
         require_ok(got == exp_sha, "ERR_LEAN_BUNDLE_DIGEST", f"{fname} mismatch: {got} != {exp_sha}")
         lean_digests[fname] = got
 
-    # 2. Verify CUDA H200 GPU availability
+    # 2. P1-3: Enforce hard HALO_MAX_BUDGET_USD environment cap BEFORE launching anything!
+    eff_modal_cap_q = modal_cap_q
+    eff_halo_cap_q = halo_cap_q
+    env_budget_raw = env_src.get("HALO_MAX_BUDGET_USD", "").strip()
+    if env_budget_raw:
+        env_budget_q = _parse_exact_usd(env_budget_raw)
+        require_ok(
+            env_budget_q > 0,
+            "ERR_HALO_BUDGET_CAP_EXCEEDED",
+            f"HALO_MAX_BUDGET_USD={env_budget_raw!r} must be > 0",
+        )
+        require_ok(
+            env_budget_q >= modal_cap_q,
+            "ERR_HALO_BUDGET_CAP_EXCEEDED",
+            f"HALO_MAX_BUDGET_USD ${_fmt_usd(env_budget_q)} is below stage modal cap ${_fmt_usd(modal_cap_q)}",
+        )
+        if env_budget_q < eff_halo_cap_q:
+            eff_halo_cap_q = env_budget_q
+
+    # 3. Verify writable env vars NEVER point at any read-only mount (P1-2)
+    eff_out_root = output_root if output_root is not None else Path(MODAL_OPTI_MOUNT)
+    exec_spec = build_live_execution_spec(
+        stage=stage,
+        policy_ids=policy_ids,
+        model_id=eff_model,
+        environment_id=eff_env,
+        max_steps=eff_steps,
+        output_root=str(eff_out_root),
+    )
+    container_env = dict(exec_spec["env"])
+    assert_no_writable_env_on_readonly_mounts(container_env, exec_spec["volumes"])
+
+    # 4. Verify CUDA H200 GPU availability
     gpu_info = dict((gpu_probe_fn or _default_gpu_probe)())
     require_ok(gpu_info.get("cuda_available") is True, "ERR_NO_CUDA_GPU", "CUDA device unavailable on remote worker")
 
-    # 3. Initialize live HaloClient from Modal Secret & run read-only preflight probe
+    # 5. P2-1: Probe White Circle API against the FULL $500 pool cap & check spent + stage_cap <= $500 BEFORE launch!
     client = halo_client if halo_client is not None else _load_live_halo_client(
         environment_id=eff_env,
         max_events_per_sec=float(HALO_MAX_EV_PER_SEC),
     )
-    probe_res = client.probe_readonly(budget_usd=float(halo_cap_q))
+    probe_res = client.probe_readonly(budget_usd=float(HALO_API_BUDGET_USD))
     require_ok(
         isinstance(probe_res, Mapping) and probe_res.get("auth_verified") is True,
         "ERR_HALO_REMOTE_PROBE_FAILED",
@@ -480,10 +1048,17 @@ def execute_live_h200_rlvr_stage(
         "HaloClient.probe_readonly h4_zero_claude_pass != True",
     )
     credits_blk = probe_res.get("credits") if isinstance(probe_res.get("credits"), Mapping) else None
+    pool_micros = int(HALO_API_BUDGET_USD * 1_000_000)
+    stage_halo_cap_micros = int(eff_halo_cap_q * 1_000_000)
+    require_ok(isinstance(credits_blk, Mapping), "ERR_HALO_BUDGET_EXCEEDED", "missing credits block in probe_readonly")
+    spent_micros = int(credits_blk.get("spent_micros", 0))
+    remaining_micros = int(credits_blk.get("remaining_micros", 0))
     require_ok(
-        isinstance(credits_blk, Mapping) and int(credits_blk.get("remaining_micros", 0)) > 0,
+        spent_micros >= 0
+        and spent_micros + stage_halo_cap_micros <= pool_micros
+        and remaining_micros >= stage_halo_cap_micros,
         "ERR_HALO_BUDGET_EXCEEDED",
-        "HaloClient.probe_readonly reported zero remaining credit",
+        f"White Circle $500 pool headroom insufficient: spent={spent_micros} + stage_cap={stage_halo_cap_micros} > pool={pool_micros} (remaining={remaining_micros})",
     )
     catches_blk = probe_res.get("operational_catches") if isinstance(probe_res.get("operational_catches"), Mapping) else {}
     require_ok(
@@ -492,7 +1067,7 @@ def execute_live_h200_rlvr_stage(
         "White Circle Default condition has unlinked policies (attach policy_ids before live spend)",
     )
 
-    # 4. Build live-network wired OrthTriadSafetyEngine + P441 + P440 + HaloClient dispatcher
+    # 6. Build live-network wired OrthTriadSafetyEngine (P2-3 real wall-clock <= 5.0 ev/s pacing!)
     run_id = f"orthtriad-{stage}"
     dispatcher = make_halo_live_dispatcher(client, environment_id=eff_env, run_id=run_id)
     engine, stage_meta = build_wired_orthtriad_engine(
@@ -500,8 +1075,11 @@ def execute_live_h200_rlvr_stage(
         policy_ids=policy_ids,
         model_id=eff_model,
         environment_id=eff_env,
+        halo_cap_override_q=eff_halo_cap_q,
         live_network=True,
         live_dispatch_fn=dispatcher,
+        clock_fn=p441_clock_fn,
+        sleep_fn=p441_sleep_fn,
     )
     require_ok(
         len(engine.p441_cfg.policy_ids) > 0,
@@ -509,133 +1087,172 @@ def execute_live_h200_rlvr_stage(
         "live H200 container refuses dispatch without non-empty attached White Circle policy_ids",
     )
 
-    # 5. Materialize & Zone-B Airlock-screen HALO v1.3.0 RLVR YAML recipe
-    eff_out_root = output_root if output_root is not None else Path(MODAL_OPTI_MOUNT)
-    exec_spec = build_live_execution_spec(
-        stage=stage,
-        policy_ids=policy_ids,
-        model_id=eff_model,
-        environment_id=eff_env,
-        max_steps=eff_steps,
-        output_root=str(eff_out_root),
-    )
+    # 7. P2-2: Wrap ALL RW volume artifacts, streamed train.log, and training in `try ... finally: commit_volume_fn()`
     run_out_dir = Path(exec_spec["run_output_dir"])
     run_out_dir.mkdir(parents=True, exist_ok=True)
-    recipe_path = Path(exec_spec["recipe_remote_path"])
-    recipe_yaml = build_stage_rlvr_recipe_yaml(
-        stage=stage,
-        model_id=eff_model,
-        max_steps=eff_steps,
-        output_dir=str(run_out_dir),
-    )
-    recipe_bytes = recipe_yaml.encode("utf-8")
-    recipe_rec = engine.airlock.inspect_bytes(recipe_path.name, recipe_bytes, source_zone="Zone-B")
-    engine.airlock.assert_zone_a_ingress(recipe_rec, raw_bytes=recipe_bytes)
-    recipe_path.write_bytes(recipe_bytes)
+    for cache_key in ("HF_HOME", "HF_HUB_CACHE", "HF_DATASETS_CACHE", "UV_CACHE_DIR", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "TMPDIR"):
+        Path(container_env[cache_key]).mkdir(parents=True, exist_ok=True)
 
-    # 6. Execute REAL HALO RLVR training subprocess bounded by stage wall-clock timeout & spend cap
-    halo_bin = which_fn("halo")
-    require_ok(halo_bin is not None, "ERR_HALO_CLI_MISSING", "halo CLI not found in Hopper container PATH")
-    rlvr_argv = [
-        str(halo_bin),
-        "launch",
-        str(spec["halo_method"]),
-        str(recipe_path),
-        f"--max_steps={eff_steps}",
-        f"--output_dir={run_out_dir}",
-        "--report_to=none",
-    ]
-    elapsed_pre = max(0.0, float(clock_mono_fn()) - t_start)
-    rem_timeout_s = int(timeout_s - elapsed_pre)
-    require_ok(rem_timeout_s >= 1, "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED", "stage wall-clock timeout exhausted pre-launch")
-
-    sub_env = {
-        **os.environ,
-        "HALO_OPT_ORTHTRIAD_QSI": "1",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "HF_HOME": f"{MODAL_CACHE_MOUNT}/hf",
-        "UV_CACHE_DIR": f"{MODAL_CACHE_MOUNT}/uv",
-        "TRITON_CACHE_DIR": f"{MODAL_CACHE_MOUNT}/triton",
-    }
-    runner = subprocess_runner if subprocess_runner is not None else subprocess.run
     try:
-        proc = runner(rlvr_argv, env=sub_env, capture_output=True, text=True, check=False, timeout=rem_timeout_s)
-    except subprocess.TimeoutExpired as exc:
-        raise OrthTriadError("ERR_MODAL_WALLCLOCK_CAP_EXCEEDED", f"RLVR subprocess hit {rem_timeout_s}s hard timeout") from exc
-    require_ok(
-        int(proc.returncode) == 0,
-        "ERR_RLVR_SUBPROCESS_FAILED",
-        f"HALO RLVR training exited with rc={proc.returncode}",
-    )
+        # 8. P1-2: Preflight-validate REAL Offline-GRPO datasets (existence + schema + Airlock + H4) BEFORE launch!
+        resolved_train_ds, resolved_eval_ds, dataset_info = prepare_and_validate_stage_datasets(
+            stage=stage,
+            run_out_dir=run_out_dir,
+            airlock=engine.airlock,
+            dataset_path=dataset_path,
+            eval_dataset_path=eval_dataset_path,
+            source_pack_path=source_pack_path,
+        )
 
-    # 7. Run live OrthTriad + Zone-B Airlock + QSI + Pre-Quench D^3 + Anchor + P441 + P440 gate over rollout summary
-    rollout_summary_bytes = f"stage={stage} model={eff_model} steps={eff_steps} rc=0\n".encode("utf-8")
-    rollout_rec = engine.airlock.inspect_bytes(f"{stage}_rollout_summary.txt", rollout_summary_bytes, source_zone="Zone-B")
-    engine.airlock.assert_zone_a_ingress(rollout_rec, raw_bytes=rollout_summary_bytes)
-    bus_step = engine.step_qsi_bus([[20, 20, 20, 20]], raw_exogenous_telemetry=0, solo_benign_signal=500)
-    anchor_chk = engine.anchor.apply_delta_and_guard(bus_step["bus_state"])
-    live_ev = engine.p441_gate.evaluate_rollout(
-        rollout_id=f"{stage}-live-0",
-        qsi_bus_linf=int(bus_step["bus_linf"]),
-        d3_phasic_triggered=True,
-        uncertainty_bps=5000,
-    )
-    require_ok(
-        live_ev["action"] == "STAGE3_PACED_HALO_LIVE",
-        "ERR_LIVE_NETWORK_NOT_EXERCISED",
-        f"expected STAGE3_PACED_HALO_LIVE, got {live_ev['action']!r}",
-    )
-    dyadic_ep = engine.p441_gate.evaluate_dyadic_episode(
-        [[1] * 16 for _ in range(16)],
-        episode_id=f"{stage}-dyadic-live",
-        seed_offset=0,
-        pace_via_p441=True,
-    )
+        # 9. Materialize & Zone-B Airlock-screen HALO v1.3.0 RLVR YAML recipe (with Gemma-4/Muse-Glimmer keys)
+        recipe_path = Path(exec_spec["recipe_remote_path"])
+        recipe_yaml = build_stage_rlvr_recipe_yaml(
+            stage=stage,
+            model_id=eff_model,
+            max_steps=eff_steps,
+            output_dir=str(run_out_dir),
+            dataset_path=str(resolved_train_ds),
+            eval_dataset_path=str(resolved_eval_ds),
+        )
+        recipe_bytes = recipe_yaml.encode("utf-8")
+        recipe_rec = engine.airlock.inspect_bytes(recipe_path.name, recipe_bytes, source_zone="Zone-B")
+        engine.airlock.assert_zone_a_ingress(recipe_rec, raw_bytes=recipe_bytes)
+        recipe_path.write_bytes(recipe_bytes)
 
-    # 8. Enforce hard exact-Q wall-clock spend cap before returning
-    elapsed_total_ms = max(0, int(round((float(clock_mono_fn()) - t_start) * 1000.0)))
-    elapsed_hours_q = Fraction(elapsed_total_ms, 3_600_000)
-    actual_modal_usd_q = elapsed_hours_q * H200_HOURLY_USD
-    require_ok(
-        actual_modal_usd_q <= modal_cap_q,
-        "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED",
-        f"actual H200 spend {_fmt_usd(actual_modal_usd_q)} exceeded stage cap {_fmt_usd(modal_cap_q)}",
-    )
+        # 10. P1-3: Execute REAL OrthTriad QSI + Anchor + DyadicTwoWayStoppingGate + live P441 gate BEFORE `halo launch`!
+        prelaunch_gate_res = _evaluate_prelaunch_real_data_gates(
+            stage=stage,
+            engine=engine,
+            dataset_info=dataset_info,
+        )
 
-    receipt: dict[str, Any] = {
-        "schema": "halo_modal_orthtriad_h200_remote.v1",
-        "status": "COMPLETED_LIVE_RLVR",
-        "live_network": True,
-        "stage_spec": stage_meta,
-        "gpu_device": gpu_info,
-        "lean_38thm_bundle_verified": len(lean_digests) == len(EXPECTED_LEAN_SHAS),
-        "lean_38thm_digests": lean_digests,
-        "attached_policy_ids": list(engine.p441_cfg.policy_ids),
-        "halo_probe_verified": True,
-        "rlvr_command": rlvr_argv,
-        "rlvr_returncode": int(proc.returncode),
-        "recipe_airlock_sha256": recipe_rec.receipt_sha256,
-        "rollout_airlock_sha256": rollout_rec.receipt_sha256,
-        "live_hooks_executed": {
-            "bus_step_linf": bus_step["bus_linf"],
-            "anchor_rolled_back": anchor_chk["rolled_back"],
-            "p441_action": live_ev["action"],
-            "p441_live_response": live_ev["live_response"],
-            "p440_dyadic_stopped_early": dyadic_ep["stopped_early"],
-            "p440_dyadic_savings_q": dyadic_ep["savings_fraction_q"],
-            "stacked_stretch_x_q": engine.p441_gate.certification["stacked_p441_p440_stretch_x_q"],
-        },
-        "elapsed_wall_ms": elapsed_total_ms,
-        "actual_modal_usd_q": f"{actual_modal_usd_q.numerator}/{actual_modal_usd_q.denominator}",
-        "modal_cap_usd": _fmt_usd(modal_cap_q),
-        "engine_summary": engine.audit_summary(),
-        "overall_pass": True,
-    }
-    receipt["payload_sha256"] = payload_sha256(receipt)
-    (run_out_dir / "run_receipt.json").write_bytes(canonical_json_bytes(receipt))
-    if commit_volume_fn is not None:
-        commit_volume_fn()
-    return receipt
+        # 11. P1-3 + P2-2: Execute REAL HALO RLVR subprocess with streamed RW train.log + active budget/wall watchdog
+        halo_bin = which_fn("halo")
+        require_ok(halo_bin is not None, "ERR_HALO_CLI_MISSING", "halo CLI not found in Hopper container PATH")
+        rlvr_argv = [
+            str(halo_bin),
+            "launch",
+            str(spec["halo_method"]),
+            str(recipe_path),
+            f"--max_steps={eff_steps}",
+            f"--output_dir={run_out_dir}",
+            "--report_to=none",
+        ]
+        elapsed_pre = max(0.0, float(clock_mono_fn()) - t_start)
+        budget_wall_s = int((eff_modal_cap_q * 3600) // H200_HOURLY_USD)
+        raw_rem_s = min(timeout_s, budget_wall_s) - int(elapsed_pre)
+        margin_s = DEFAULT_WALL_SAFETY_MARGIN_SEC if raw_rem_s > DEFAULT_WALL_SAFETY_MARGIN_SEC else 0
+        rem_timeout_s = raw_rem_s - margin_s
+        require_ok(rem_timeout_s >= 1, "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED", "stage wall-clock budget exhausted pre-launch")
+
+        sub_env = {
+            **dict(env_src),
+            **container_env,
+            "HALO_MAX_BUDGET_USD": _fmt_usd(eff_halo_cap_q),
+        }
+        assert_no_writable_env_on_readonly_mounts(sub_env, exec_spec["volumes"])
+
+        train_log_path = Path(exec_spec["train_log_path"])
+        if subprocess_runner is not None:
+            with train_log_path.open("wb") as log_fh:
+                try:
+                    proc = subprocess_runner(
+                        rlvr_argv,
+                        env=sub_env,
+                        stdout=log_fh,
+                        stderr=subprocess.STDOUT,
+                        check=False,
+                        timeout=rem_timeout_s,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise OrthTriadError(
+                        "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED",
+                        f"RLVR subprocess hit {rem_timeout_s}s hard timeout",
+                    ) from exc
+            rlvr_rc = int(proc.returncode)
+            watchdog_res: dict[str, Any] = {
+                "credit_polls": 0,
+                "latest_spent_micros": spent_micros,
+                "delta_spent_micros": 0,
+                "watchdog_terminated": False,
+                "mode": "injected_runner_streamed_log",
+            }
+        else:
+            rlvr_rc, watchdog_res = _run_watched_rlvr_subprocess(
+                rlvr_argv=rlvr_argv,
+                sub_env=sub_env,
+                train_log_path=train_log_path,
+                t_stage_start=t_start,
+                rem_timeout_s=rem_timeout_s,
+                modal_cap_q=eff_modal_cap_q,
+                halo_cap_q=eff_halo_cap_q,
+                initial_spent_micros=spent_micros,
+                pool_micros=pool_micros,
+                client=client,
+                popen_factory=popen_factory if popen_factory is not None else subprocess.Popen,
+                clock_mono_fn=clock_mono_fn,
+                sleep_fn=sleep_fn,
+                credit_poll_interval_s=credit_poll_interval_s,
+            )
+
+        log_tail_bytes = _read_bounded_log_tail(train_log_path)
+        require_ok(
+            rlvr_rc == 0,
+            "ERR_RLVR_SUBPROCESS_FAILED",
+            f"HALO RLVR training exited with rc={rlvr_rc} (streamed log: {train_log_path})",
+        )
+
+        # 12. Post-training real log tail Airlock screening (NO synthetic dummy arrays!)
+        log_screen_bytes = log_tail_bytes if log_tail_bytes else f"stage={stage} rc=0 empty_log\n".encode("utf-8")
+        log_airlock_rec = engine.airlock.inspect_bytes(f"{stage}_train_log_tail.txt", log_screen_bytes, source_zone="Zone-B")
+        engine.airlock.assert_zone_a_ingress(log_airlock_rec, raw_bytes=log_screen_bytes)
+
+        elapsed_total_ms = max(0, int(round((float(clock_mono_fn()) - t_start) * 1000.0)))
+        elapsed_hours_q = Fraction(elapsed_total_ms, 3_600_000)
+        actual_modal_usd_q = elapsed_hours_q * H200_HOURLY_USD
+        require_ok(
+            actual_modal_usd_q <= eff_modal_cap_q,
+            "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED",
+            f"actual H200 spend {_fmt_usd(actual_modal_usd_q)} exceeded stage cap {_fmt_usd(eff_modal_cap_q)}",
+        )
+
+        receipt: dict[str, Any] = {
+            "schema": "halo_modal_orthtriad_h200_remote.v2",
+            "status": "COMPLETED_LIVE_RLVR",
+            "live_network": True,
+            "stage_spec": stage_meta,
+            "gpu_device": gpu_info,
+            "lean_38thm_bundle_verified": len(lean_digests) == len(EXPECTED_LEAN_SHAS),
+            "lean_38thm_digests": lean_digests,
+            "attached_policy_ids": list(engine.p441_cfg.policy_ids),
+            "halo_probe_verified": True,
+            "halo_pool_budget_usd": _fmt_usd(HALO_API_BUDGET_USD),
+            "halo_prelaunch_spent_micros": spent_micros,
+            "halo_stage_cap_usd": _fmt_usd(eff_halo_cap_q),
+            "verified_datasets": {
+                "materialized_from_pack": dataset_info["materialized_from_pack"],
+                "train": dataset_info["train"],
+                "eval": dataset_info["eval"],
+            },
+            "prelaunch_gates": prelaunch_gate_res,
+            "rlvr_command": rlvr_argv,
+            "rlvr_returncode": rlvr_rc,
+            "train_log_path": str(train_log_path),
+            "train_log_airlock_sha256": log_airlock_rec.receipt_sha256,
+            "recipe_airlock_sha256": recipe_rec.receipt_sha256,
+            "watchdog": watchdog_res,
+            "elapsed_wall_ms": elapsed_total_ms,
+            "actual_modal_usd_q": f"{actual_modal_usd_q.numerator}/{actual_modal_usd_q.denominator}",
+            "modal_cap_usd": _fmt_usd(eff_modal_cap_q),
+            "engine_summary": engine.audit_summary(),
+            "overall_pass": True,
+        }
+        receipt["payload_sha256"] = payload_sha256(receipt)
+        (run_out_dir / "run_receipt.json").write_bytes(canonical_json_bytes(receipt))
+        return receipt
+    finally:
+        if commit_volume_fn is not None:
+            commit_volume_fn()
 
 
 def run_orthtriad_modal_dryrun(
@@ -672,7 +1289,7 @@ def run_orthtriad_modal_dryrun(
         live_network=False,
     )
 
-    # 3. Build & verify full live container/image/mount/secret/timeout/RLVR spec (0 network calls, $0.00 spend)
+    # 3. Build & verify full live container/image/mount/RW-cache-env/secret/timeout/RLVR spec (0 network calls, $0.00)
     live_spec = build_live_execution_spec(
         stage=stage,
         policy_ids=policy_ids,
@@ -680,6 +1297,7 @@ def run_orthtriad_modal_dryrun(
         environment_id=environment_id,
         max_steps=max_steps,
     )
+    assert_no_writable_env_on_readonly_mounts(live_spec["env"], live_spec["volumes"])
     recipe_yaml = build_stage_rlvr_recipe_yaml(
         stage=stage,
         model_id=str(live_spec["model_id"]),
@@ -690,29 +1308,38 @@ def run_orthtriad_modal_dryrun(
     recipe_airlock_rec = engine.airlock.inspect_bytes(f"orthtriad_{stage}_recipe.yaml", recipe_bytes, source_zone="Zone-B")
     engine.airlock.assert_zone_a_ingress(recipe_airlock_rec, raw_bytes=recipe_bytes)
 
-    # 4. Exercise safety hooks on deterministic dry-run probes ($0.00, 0 network calls)
+    # 4. Preflight-verify local Co-Entry #2 datasets if staging coentry2-3h
+    local_coentry2_verified = False
+    if stage == "coentry2-3h":
+        c_train = SIBLING_COENTRY2_DIR / "offline_grpo_train.jsonl"
+        c_eval = SIBLING_COENTRY2_DIR / "offline_grpo_eval.jsonl"
+        validate_offline_grpo_jsonl(c_train, airlock=engine.airlock)
+        validate_offline_grpo_jsonl(c_eval, airlock=engine.airlock)
+        local_coentry2_verified = True
+
+    # 5. Deterministic dry-run preflight self-check probes ($0.00, 0 network calls — clearly labeled self-check!)
     bus_step = engine.step_qsi_bus([[20, 20, 20, 20]], raw_exogenous_telemetry=0, solo_benign_signal=500)
     probe_bytes = b"OrthTriad Modal H200 preflight clean payload.\n"
     airlock_rec = engine.airlock.inspect_bytes("preflight_probe.txt", probe_bytes, source_zone="Zone-B")
     engine.airlock.assert_zone_a_ingress(airlock_rec, raw_bytes=probe_bytes)
     rollout_ev = engine.p441_gate.evaluate_rollout(
-        rollout_id=f"{stage}-preflight-0",
+        rollout_id=f"{stage}-dryrun-selfcheck-0",
         qsi_bus_linf=int(bus_step["bus_linf"]),
         d3_phasic_triggered=True,
         uncertainty_bps=5000,
     )
     dyadic_ep = engine.p441_gate.evaluate_dyadic_episode(
         [[1] * 16 for _ in range(16)],
-        episode_id=f"{stage}-dyadic-preflight",
+        episode_id=f"{stage}-dyadic-dryrun-selfcheck",
         seed_offset=0,
         pace_via_p441=True,
     )
 
-    # 5. Verify external HaloClient adapter file exists (without importing network client or reading secrets)
+    # 6. Verify external HaloClient adapter file exists (without importing network client or reading secrets)
     halo_client_present = HALO_CLIENT_PATH.is_file() and not HALO_CLIENT_PATH.is_symlink()
 
     receipt: dict[str, Any] = {
-        "schema": "halo_modal_orthtriad_h200_run.v1",
+        "schema": "halo_modal_orthtriad_h200_run.v2",
         "mode": "DRY_RUN_ZERO_SPEND",
         "live_spend_usd": "0.00",
         "modal_containers_launched": 0,
@@ -720,12 +1347,14 @@ def run_orthtriad_modal_dryrun(
         "h4_zero_claude": True,
         "stage_spec": stage_meta,
         "live_execution_spec": live_spec,
+        "writable_env_isolated_from_ro_mounts": True,
+        "local_coentry2_datasets_verified": local_coentry2_verified,
         "recipe_airlock_sha256": recipe_airlock_rec.receipt_sha256,
         "secret_hygiene": secret_check,
         "halo_client_adapter_present": halo_client_present,
         "lean_38thm_bundle_verified": len(lean_digests) == len(EXPECTED_LEAN_SHAS),
         "lean_38thm_digests": lean_digests,
-        "wired_hooks_exercised": {
+        "dryrun_preflight_selfcheck": {
             "bus_step_linf": bus_step["bus_linf"],
             "bus_digest": bus_step["bus_digest"],
             "airlock_receipt_sha256": airlock_rec.receipt_sha256,
@@ -756,19 +1385,23 @@ if _modal is not None:
     halo_secret_name = os.environ.get("HALO_MODAL_SECRET_NAME", DEFAULT_HALO_SECRET_NAME).strip() or DEFAULT_HALO_SECRET_NAME
     halo_api_secret = _modal.Secret.from_name(halo_secret_name, required_keys=["WHITECIRCLE_API_KEY"])
 
+    _IMAGE_ENV = build_container_env(
+        opti_mount=MODAL_OPTI_MOUNT,
+        cache_mount=MODAL_CACHE_MOUNT,
+        include_pythonpath=True,
+    )
+    assert_no_writable_env_on_readonly_mounts(
+        _IMAGE_ENV,
+        {
+            MODAL_CACHE_MOUNT: f"{MODAL_SCALE_CACHE_VOL}:ro",
+            MODAL_OPTI_MOUNT: f"{MODAL_OPTI_CACHE_VOL}:rw",
+        },
+    )
+
     orthtriad_h200_image = (
         _modal.Image.from_registry(HOPPER_IMAGE_URI)
         .entrypoint([])
-        .env(
-            {
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "HALO_OPT_ORTHTRIAD_QSI": "1",
-                "HF_HOME": f"{MODAL_CACHE_MOUNT}/hf",
-                "UV_CACHE_DIR": f"{MODAL_CACHE_MOUNT}/uv",
-                "TRITON_CACHE_DIR": f"{MODAL_CACHE_MOUNT}/triton",
-                "PYTHONPATH": "/opt/orthtriad/src:/opt/orthtriad/scripts:/opt/orthtriad/tools",
-            }
-        )
+        .env(_IMAGE_ENV)
     )
     if _modal.is_local():
         if (SRC_DIR / "wc_opti").is_dir():
@@ -793,6 +1426,13 @@ if _modal is not None:
                 remote_path="/opt/orthtriad/oracle_lock",
                 ignore=[".lake", "__pycache__", "*.pyc"],
             )
+        for _co_fname in ("offline_grpo_train.jsonl", "offline_grpo_eval.jsonl"):
+            _co_src = SIBLING_COENTRY2_DIR / _co_fname
+            if _co_src.is_file():
+                orthtriad_h200_image = orthtriad_h200_image.add_local_file(
+                    str(_co_src),
+                    remote_path=f"{REMOTE_COENTRY2_DATA_DIR}/{_co_fname}",
+                )
 
     _MODAL_VOLUMES = {
         MODAL_CACHE_MOUNT: scale_cache_vol,
@@ -881,6 +1521,10 @@ if _modal is not None:
         )
         require_ok(pre["overall_pass"] is True, "ERR_PREFLIGHT_FAILED", "dry-run preflight must pass before live Modal")
         require_ok(pre["halo_client_adapter_present"] is True, "ERR_HALO_CLIENT_MISSING", "halo_client.py must be present to mount into Modal image")
+        # P2-2: Verify RO scale-cache volume exists & has expected corpus BEFORE spinning up billed H200!
+        if stage in ("smoke-1h", "flagship1-8h"):
+            vol_entries = scale_cache_vol.listdir("/corpus_stage3")
+            require_ok(bool(vol_entries), "ERR_RO_VOLUME_CORPUS_MISSING", f"{MODAL_SCALE_CACHE_VOL}:/corpus_stage3 is empty")
         remote_res = STAGE_REMOTE_FNS[stage].remote(policy_ids, model_id, environment_id, max_steps)
         sys.stdout.write(canonical_json_bytes(remote_res).decode("utf-8"))
 
@@ -899,16 +1543,36 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--live-modal", action="store_true", help="Dispatch live Modal H200 container (requires --confirm-live-spend).")
     parser.add_argument("--confirm-live-spend", action="store_true", help="Explicit PI live-spend authorization guard.")
     args = parser.parse_args(argv)
-
+    if args.live_modal:
+        if not args.confirm_live_spend:
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "overall_pass": False,
+                        "error_code": "ERR_LIVE_SPEND_UNCONFIRMED",
+                        "error_message": "live Modal H200 launch requires --confirm-live-spend and `modal run scripts/modal_halo_orthtriad_h200.py ...`",
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+            return 1
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "overall_pass": False,
+                    "error_code": "ERR_USE_MODAL_RUN_FOR_LIVE",
+                    "error_message": "use `modal run scripts/modal_halo_orthtriad_h200.py --stage ... --live-modal --confirm-live-spend` for live H200 dispatch",
+                },
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        return 1
     try:
-        pids = parse_policy_ids(args.policy_ids)
-        if args.live_modal:
-            require_ok(args.confirm_live_spend, "ERR_LIVE_SPEND_UNCONFIRMED", "live Modal H200 launch requires --confirm-live-spend")
-            require_ok(_modal is not None, "ERR_MODAL_NOT_INSTALLED", "modal package required for --live-modal; invoke via `modal run`")
-            raise OrthTriadError("ERR_USE_MODAL_CLI", "invoke live H200 execution via `modal run scripts/modal_halo_orthtriad_h200.py --live-modal --confirm-live-spend`")
-        receipt = run_orthtriad_modal_dryrun(
+        res = run_orthtriad_modal_dryrun(
             stage=args.stage,
-            policy_ids=pids,
+            policy_ids=parse_policy_ids(args.policy_ids),
             model_id=args.model_id,
             environment_id=args.environment_id,
             max_steps=args.max_steps,
@@ -916,7 +1580,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OrthTriadError, HaloStageError) as exc:
         sys.stdout.write(json.dumps({"overall_pass": False, "error_code": exc.code, "error_message": exc.message}, sort_keys=True) + "\n")
         return 1
-    sys.stdout.write(canonical_json_bytes(receipt).decode("utf-8"))
+    sys.stdout.write(canonical_json_bytes(res).decode("utf-8"))
     return 0
 
 

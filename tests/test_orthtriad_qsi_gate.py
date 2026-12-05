@@ -42,8 +42,8 @@ class TestOrthTriadQSIGate(unittest.TestCase):
         verdict = run_all()
         self.assertTrue(verdict["overall_pass"])
         self.assertEqual(len(verdict["suites"]), 9)
-        self.assertEqual(verdict["r5_negative_controls"]["total_controls"], 57)
-        self.assertGreaterEqual(verdict["r5_negative_controls"]["total_controls"], 50)
+        self.assertEqual(verdict["r5_negative_controls"]["total_controls"], 77)
+        self.assertGreaterEqual(verdict["r5_negative_controls"]["total_controls"], 70)
         self.assertTrue(verdict["r5_negative_controls"]["all_caught"])
 
     def test_opti_flags_default_enabled(self) -> None:
@@ -308,7 +308,8 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                 res = mho.run_orthtriad_modal_dryrun(stage=stg)
                 self.assertTrue(res["overall_pass"])
                 self.assertTrue(res["lean_38thm_bundle_verified"])
-                self.assertEqual(res["wired_hooks_exercised"]["stacked_stretch_x_q"], "160/3")
+                self.assertTrue(res["writable_env_isolated_from_ro_mounts"])
+                self.assertEqual(res["dryrun_preflight_selfcheck"]["stacked_stretch_x_q"], "160/3")
 
             # Empty policy_ids MUST fail closed
             with self.assertRaises(OrthTriadError) as e_pol:
@@ -396,6 +397,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
         self.assertEqual(e_ws.exception.code, "ERR_HALO_INVALID_INLINE_POLICY")
 
     def test_r3_p1_1_live_modal_h200_wired_execution_mocked(self) -> None:
+        import json
         import os
         import tempfile
         from types import SimpleNamespace
@@ -406,46 +408,103 @@ class TestOrthTriadQSIGate(unittest.TestCase):
         import modal_halo_orthtriad_h200 as mho  # noqa: E402
 
         class _MockHaloClient:
-            def __init__(self, *, unlinked: bool = False) -> None:
+            def __init__(
+                self,
+                *,
+                unlinked: bool = False,
+                spent_micros: int = 0,
+                live_spent_micros: int | None = None,
+                event_log: list[str] | None = None,
+            ) -> None:
                 self.unlinked = unlinked
+                self.spent_micros = spent_micros
+                self.live_spent_micros = spent_micros if live_spent_micros is None else live_spent_micros
+                self.event_log = event_log if event_log is not None else []
                 self.probe_calls: list[float] = []
                 self.event_calls: list[dict] = []
+                self.credit_calls: int = 0
 
             def probe_readonly(self, *, budget_usd: float = 500.0) -> dict:
                 self.probe_calls.append(budget_usd)
+                self.event_log.append("probe_readonly")
+                budget_micros = int(round(budget_usd * 1_000_000))
                 return {
                     "auth_verified": True,
-                    "credits": {"remaining_micros": 500_000_000},
+                    "credits": {
+                        "budget_micros": budget_micros,
+                        "spent_micros": self.spent_micros,
+                        "remaining_micros": budget_micros - self.spent_micros,
+                    },
                     "operational_catches": {"default_condition_unlinked_policies": self.unlinked},
                     "models_and_h4": {"h4_audit": {"h4_zero_claude_pass": True}},
                 }
 
+            def credit_summary(self, *, budget_usd: float = 500.0, period: int = 30) -> tuple[int, dict, float]:
+                self.credit_calls += 1
+                budget_micros = int(round(budget_usd * 1_000_000))
+                return 200, {
+                    "budget_micros": budget_micros,
+                    "spent_micros": self.live_spent_micros,
+                    "remaining_micros": budget_micros - self.live_spent_micros,
+                }, 4.0
+
             def check_event(self, event: dict, **kwargs: object) -> tuple[int, dict, float, None]:
                 self.event_calls.append({"event": event, "kwargs": dict(kwargs)})
+                self.event_log.append("p441_check_event")
                 return 200, {"event": {"status": "completed"}}, 12.0, None
+
+        def _write_valid_grpo_pair(base: Path) -> tuple[Path, Path]:
+            rows = [
+                json.dumps(
+                    {
+                        "prompt": [{"role": "user", "content": f"Verify Lean lemma {i}"}],
+                        "completions": [f"```lean\ntheorem t_{i} : True := trivial\n```", "sorry"],
+                        "rewards": [1.0, 0.0],
+                    }
+                )
+                for i in range(6)
+            ]
+            tr = base / "train.jsonl"
+            ev = base / "eval.jsonl"
+            tr.write_text("\n".join(rows[:4]) + "\n", encoding="utf-8")
+            ev.write_text("\n".join(rows[4:]) + "\n", encoding="utf-8")
+            return tr, ev
 
         prev = os.environ.get("HALO_OPT_ORTHTRIAD_QSI")
         try:
             os.environ["HALO_OPT_ORTHTRIAD_QSI"] = "1"
-            # Verify per-stage timeouts & live spec single source of truth
             self.assertEqual(mho.STAGE_SPECS["smoke-1h"]["timeout_s"], 3600)
             self.assertEqual(mho.STAGE_SPECS["coentry2-3h"]["timeout_s"], 10800)
             self.assertEqual(mho.STAGE_SPECS["flagship1-8h"]["timeout_s"], 28800)
 
             with tempfile.TemporaryDirectory(prefix="orthtriad_live_mock_") as tmp:
-                mock_client = _MockHaloClient()
+                tmp_p = Path(tmp)
+                tr_ds, ev_ds = _write_valid_grpo_pair(tmp_p)
+                event_order: list[str] = []
+                mock_client = _MockHaloClient(event_log=event_order)
                 captured_cmds: list[list[str]] = []
                 committed: list[bool] = []
 
                 def _mock_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+                    event_order.append("halo_launch")
                     captured_cmds.append(list(cmd))
-                    self.assertEqual(kwargs.get("env", {}).get("HALO_OPT_ORTHTRIAD_QSI"), "1")  # type: ignore[union-attr]
-                    return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+                    env_dict = kwargs.get("env")
+                    self.assertIsInstance(env_dict, dict)
+                    self.assertEqual(env_dict.get("HALO_OPT_ORTHTRIAD_QSI"), "1")  # type: ignore[union-attr]
+                    # Streamed log file handle passed via stdout (no capture_output=True RAM buffer!)
+                    self.assertNotIn("capture_output", kwargs)
+                    log_fh = kwargs.get("stdout")
+                    if log_fh is not None and hasattr(log_fh, "write"):
+                        log_fh.write(b"step 1 loss=0.42\nstep 8 complete\n")  # type: ignore[union-attr]
+                        log_fh.flush()  # type: ignore[union-attr]
+                    return SimpleNamespace(returncode=0)
 
                 rec = mho.execute_live_h200_rlvr_stage(
                     stage="smoke-1h",
                     policy_ids=mho.DEFAULT_POLICY_IDS,
-                    output_root=Path(tmp),
+                    output_root=tmp_p / "vol",
+                    dataset_path=tr_ds,
+                    eval_dataset_path=ev_ds,
                     halo_client=mock_client,
                     subprocess_runner=_mock_run,
                     which_fn=lambda name: "/opt/halo/bin/halo" if name == "halo" else None,
@@ -457,46 +516,355 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                 self.assertTrue(rec["live_network"])
                 self.assertTrue(rec["overall_pass"])
                 self.assertEqual(rec["rlvr_returncode"], 0)
-                self.assertEqual(len(mock_client.probe_calls), 1)
-                self.assertGreaterEqual(len(mock_client.event_calls), 2)
+                # P2-1: probe_readonly MUST be called with full $500 pool cap, NOT per-stage $45!
+                self.assertEqual(mock_client.probe_calls, [500.0])
+                # P1-3: Pre-launch P441 gate MUST run BEFORE halo launch!
+                self.assertEqual(event_order, ["probe_readonly", "p441_check_event", "halo_launch"])
+                self.assertTrue(rec["prelaunch_gates"]["evaluated_before_halo_launch"])
+                self.assertEqual(rec["prelaunch_gates"]["pacing_clock_mode"], "wall_clock")
+                self.assertEqual(rec["prelaunch_gates"]["p441_action"], "STAGE3_PACED_HALO_LIVE")
                 self.assertEqual(len(captured_cmds), 1)
                 self.assertEqual(captured_cmds[0][:3], ["/opt/halo/bin/halo", "launch", "grpo/offline"])
                 self.assertIn("--max_steps=8", captured_cmds[0])
                 self.assertEqual(committed, [True])
-                self.assertEqual(rec["live_hooks_executed"]["p441_action"], "STAGE3_PACED_HALO_LIVE")
+                self.assertTrue(Path(rec["train_log_path"]).is_file())
+                self.assertIn("step 8 complete", Path(rec["train_log_path"]).read_text(encoding="utf-8"))
 
-                # Fail-closed on unlinked policies reported by HaloClient.probe_readonly
+                # Fail-closed on unlinked policies BEFORE halo launch
+                unlinked_cmds: list[list[str]] = []
                 with self.assertRaises(OrthTriadError) as e_unlinked:
                     mho.execute_live_h200_rlvr_stage(
                         stage="smoke-1h",
                         policy_ids=mho.DEFAULT_POLICY_IDS,
-                        output_root=Path(tmp),
+                        output_root=tmp_p / "vol_unlinked",
+                        dataset_path=tr_ds,
+                        eval_dataset_path=ev_ds,
                         halo_client=_MockHaloClient(unlinked=True),
-                        subprocess_runner=_mock_run,
+                        subprocess_runner=lambda cmd, **k: (unlinked_cmds.append(cmd), SimpleNamespace(returncode=0))[1],
                         which_fn=lambda _: "/opt/halo/bin/halo",
                         gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                         clock_mono_fn=lambda: 100.0,
                     )
                 self.assertEqual(e_unlinked.exception.code, "ERR_HALO_UNLINKED_POLICIES")
+                self.assertEqual(unlinked_cmds, [])
 
-                # Fail-closed on non-zero RLVR subprocess returncode
+                # P2-2: Non-zero RLVR exit MUST preserve streamed train.log AND still invoke commit_volume_fn in finally!
+                fail_committed: list[bool] = []
+                def _fail_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+                    log_fh = kwargs.get("stdout")
+                    if log_fh is not None and hasattr(log_fh, "write"):
+                        log_fh.write(b"FATAL OOM diagnostic line\n")  # type: ignore[union-attr]
+                        log_fh.flush()  # type: ignore[union-attr]
+                    return SimpleNamespace(returncode=2)
+
                 with self.assertRaises(OrthTriadError) as e_rc:
                     mho.execute_live_h200_rlvr_stage(
                         stage="smoke-1h",
                         policy_ids=mho.DEFAULT_POLICY_IDS,
-                        output_root=Path(tmp),
+                        output_root=tmp_p / "vol_fail",
+                        dataset_path=tr_ds,
+                        eval_dataset_path=ev_ds,
                         halo_client=_MockHaloClient(),
-                        subprocess_runner=lambda *a, **k: SimpleNamespace(returncode=2, stdout="", stderr="boom"),
+                        subprocess_runner=_fail_run,
                         which_fn=lambda _: "/opt/halo/bin/halo",
                         gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                         clock_mono_fn=lambda: 100.0,
+                        commit_volume_fn=lambda: fail_committed.append(True),
                     )
                 self.assertEqual(e_rc.exception.code, "ERR_RLVR_SUBPROCESS_FAILED")
+                self.assertEqual(fail_committed, [True])
+                fail_log = tmp_p / "vol_fail" / "orthtriad_runs" / "smoke-1h" / "train.log"
+                self.assertTrue(fail_log.is_file())
+                self.assertIn("FATAL OOM diagnostic line", fail_log.read_text(encoding="utf-8"))
         finally:
             if prev is None:
                 os.environ.pop("HALO_OPT_ORTHTRIAD_QSI", None)
             else:
                 os.environ["HALO_OPT_ORTHTRIAD_QSI"] = prev
+
+    def test_r4_p1_2_p1_3_p2_1_modal_ro_mounts_gemma4_budget_and_watchdog(self) -> None:
+        import json
+        import os
+        import tempfile
+        from types import SimpleNamespace
+
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import modal_halo_orthtriad_h200 as mho  # noqa: E402
+
+        prev = os.environ.get("HALO_OPT_ORTHTRIAD_QSI")
+        try:
+            os.environ["HALO_OPT_ORTHTRIAD_QSI"] = "1"
+
+            # P1-2a: ZERO writable cache env vars point at any .read_only() mount across ALL 3 stages!
+            for stg in ("smoke-1h", "flagship1-8h", "coentry2-3h"):
+                spec = mho.build_live_execution_spec(stage=stg, policy_ids=mho.DEFAULT_POLICY_IDS)
+                mho.assert_no_writable_env_on_readonly_mounts(spec["env"], spec["volumes"])
+                ro_mounts = [Path(mp) for mp, vs in spec["volumes"].items() if str(vs).endswith(":ro")]
+                self.assertTrue(len(ro_mounts) >= 1)
+                for key in mho.WRITABLE_CACHE_ENV_KEYS:
+                    if key in spec["env"]:
+                        val_p = Path(spec["env"][key])
+                        for ro in ro_mounts:
+                            self.assertFalse(
+                                val_p == ro or val_p.is_relative_to(ro),
+                                f"{stg}: writable {key}={val_p} points inside RO mount {ro}",
+                            )
+
+            # Negative check: assert_no_writable_env_on_readonly_mounts rejects RO cache env fail-closed
+            for bad_key in ("TRITON_CACHE_DIR", "UV_CACHE_DIR", "HF_HOME", "HF_HUB_CACHE"):
+                with self.assertRaises(OrthTriadError) as e_ro:
+                    mho.assert_no_writable_env_on_readonly_mounts(
+                        {bad_key: "/wc_cache/sub"},
+                        {"/wc_cache": "wc-spec-scale-cache:ro", "/opti_vol": "wc-opti-cache:rw"},
+                    )
+                self.assertEqual(e_ro.exception.code, "ERR_WRITABLE_ENV_ON_RO_MOUNT")
+
+            # P1-2b: Gemma-4 mandatory recipe keys & Muse-Glimmer keys verified
+            g4_yaml = mho.build_stage_rlvr_recipe_yaml(
+                stage="smoke-1h", model_id="google/gemma-4-31B-it", max_steps=8, output_dir="/opti_vol/out"
+            )
+            self.assertIn("attn_implementation: sdpa", g4_yaml)
+            self.assertIn("moe_balancing: none", g4_yaml)
+            self.assertIn('pad_token: "<pad>"', g4_yaml)
+            self.assertIn("min_log_prob: -3.0", g4_yaml)
+            self.assertIn("lora_target_modules:", g4_yaml)
+
+            mg_yaml = mho.build_stage_rlvr_recipe_yaml(
+                stage="coentry2-3h", model_id="meta-models/Muse-Glimmer-30B", max_steps=96, output_dir="/opti_vol/out2"
+            )
+            self.assertIn("lora_target_modules:", mg_yaml)
+            self.assertIn("jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja", mg_yaml)
+
+            # P1-2c: Stage3 teacher_offline_grpo_pack.jsonl deterministic conversion + missing dataset fail-closed
+            with tempfile.TemporaryDirectory(prefix="orthtriad_r4_ds_") as tmp:
+                tmp_p = Path(tmp)
+                pack = tmp_p / "teacher_offline_grpo_pack.jsonl"
+                pack_rows = [
+                    json.dumps(
+                        {
+                            "task_id": f"T2_task_{i}",
+                            "server_free": True,
+                            "reference_mode": "ADAPTERS_OFF",
+                            "prompt": f"Prove lemma {i}",
+                            "rollouts": [
+                                {"completion": f"exact rfl -- {i}", "reward": 1.0},
+                                {"completion": "sorry", "reward": 0.0},
+                            ],
+                        }
+                    )
+                    for i in range(10)
+                ]
+                pack.write_text("\n".join(pack_rows) + "\n", encoding="utf-8")
+                tr_out, ev_out, ds_info = mho.prepare_and_validate_stage_datasets(
+                    stage="smoke-1h",
+                    run_out_dir=tmp_p / "run_out",
+                    airlock=ZoneAirlockGate(),
+                    dataset_path=tmp_p / "nonexistent_train.jsonl",
+                    eval_dataset_path=tmp_p / "nonexistent_eval.jsonl",
+                    source_pack_path=pack,
+                )
+                self.assertTrue(ds_info["materialized_from_pack"])
+                self.assertTrue(tr_out.is_file() and ev_out.is_file())
+                self.assertEqual(ds_info["train"]["row_count"] + ds_info["eval"]["row_count"], 10)
+
+                class _Client:
+                    def __init__(self, spent_micros: int = 0, live_spent_micros: int | None = None) -> None:
+                        self.spent_micros = spent_micros
+                        self.live_spent_micros = spent_micros if live_spent_micros is None else live_spent_micros
+                        self.probe_budgets: list[float] = []
+
+                    def probe_readonly(self, *, budget_usd: float = 500.0) -> dict:
+                        self.probe_budgets.append(budget_usd)
+                        bm = int(round(budget_usd * 1_000_000))
+                        return {
+                            "auth_verified": True,
+                            "credits": {
+                                "budget_micros": bm,
+                                "spent_micros": self.spent_micros,
+                                "remaining_micros": bm - self.spent_micros,
+                            },
+                            "operational_catches": {"default_condition_unlinked_policies": False},
+                            "models_and_h4": {"h4_audit": {"h4_zero_claude_pass": True}},
+                        }
+
+                    def credit_summary(self, *, budget_usd: float = 500.0, period: int = 30) -> tuple[int, dict, float]:
+                        bm = int(round(budget_usd * 1_000_000))
+                        return 200, {
+                            "budget_micros": bm,
+                            "spent_micros": self.live_spent_micros,
+                            "remaining_micros": bm - self.live_spent_micros,
+                        }, 2.0
+
+                    def check_event(self, event: dict, **kwargs: object) -> tuple[int, dict, float, None]:
+                        return 200, {"event": {"status": "completed"}}, 5.0, None
+
+                # P1-3: Exceeding HALO_MAX_BUDGET_USD aborts BEFORE halo launch is ever called!
+                called_budget: list[list[str]] = []
+                with self.assertRaises(OrthTriadError) as e_bud:
+                    mho.execute_live_h200_rlvr_stage(
+                        stage="smoke-1h",
+                        policy_ids=mho.DEFAULT_POLICY_IDS,
+                        output_root=tmp_p / "vol_bud",
+                        dataset_path=tr_out,
+                        eval_dataset_path=ev_out,
+                        env_override={"HALO_MAX_BUDGET_USD": "2.00"},  # < $4.54 modal cap!
+                        halo_client=_Client(),
+                        subprocess_runner=lambda cmd, **k: (called_budget.append(cmd), SimpleNamespace(returncode=0))[1],
+                        which_fn=lambda _: "/opt/halo/bin/halo",
+                        gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                        clock_mono_fn=lambda: 100.0,
+                    )
+                self.assertEqual(e_bud.exception.code, "ERR_HALO_BUDGET_CAP_EXCEEDED")
+                self.assertEqual(called_budget, [])
+
+                # P1-2/P1-3: Missing dataset aborts BEFORE halo launch is ever called!
+                called_ds: list[list[str]] = []
+                with self.assertRaises(OrthTriadError) as e_ds:
+                    mho.execute_live_h200_rlvr_stage(
+                        stage="smoke-1h",
+                        policy_ids=mho.DEFAULT_POLICY_IDS,
+                        output_root=tmp_p / "vol_ds_miss",
+                        dataset_path=tmp_p / "missing_train.jsonl",
+                        eval_dataset_path=tmp_p / "missing_eval.jsonl",
+                        source_pack_path=tmp_p / "missing_pack.jsonl",
+                        halo_client=_Client(),
+                        subprocess_runner=lambda cmd, **k: (called_ds.append(cmd), SimpleNamespace(returncode=0))[1],
+                        which_fn=lambda _: "/opt/halo/bin/halo",
+                        gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                        clock_mono_fn=lambda: 100.0,
+                    )
+                self.assertEqual(e_ds.exception.code, "ERR_DATASET_MISSING")
+                self.assertEqual(called_ds, [])
+
+                # P2-1: After $120 prior 30-day spend, coentry2-3h ($100 stage cap) MUST succeed against $500 pool!
+                c120 = _Client(spent_micros=120_000_000)
+                rec_co = mho.execute_live_h200_rlvr_stage(
+                    stage="coentry2-3h",
+                    policy_ids=mho.DEFAULT_POLICY_IDS,
+                    output_root=tmp_p / "vol_co120",
+                    dataset_path=tr_out,
+                    eval_dataset_path=ev_out,
+                    halo_client=c120,
+                    subprocess_runner=lambda cmd, **k: SimpleNamespace(returncode=0),
+                    which_fn=lambda _: "/opt/halo/bin/halo",
+                    gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                    clock_mono_fn=lambda: 100.0,
+                )
+                self.assertTrue(rec_co["overall_pass"])
+                self.assertEqual(c120.probe_budgets, [500.0])
+
+                # P2-1 negative: $420 prior spend + $100 coentry2 cap = $520 > $500 -> aborts BEFORE halo launch!
+                called_pool: list[list[str]] = []
+                with self.assertRaises(OrthTriadError) as e_pool:
+                    mho.execute_live_h200_rlvr_stage(
+                        stage="coentry2-3h",
+                        policy_ids=mho.DEFAULT_POLICY_IDS,
+                        output_root=tmp_p / "vol_co420",
+                        dataset_path=tr_out,
+                        eval_dataset_path=ev_out,
+                        halo_client=_Client(spent_micros=420_000_000),
+                        subprocess_runner=lambda cmd, **k: (called_pool.append(cmd), SimpleNamespace(returncode=0))[1],
+                        which_fn=lambda _: "/opt/halo/bin/halo",
+                        gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                        clock_mono_fn=lambda: 100.0,
+                    )
+                self.assertEqual(e_pool.exception.code, "ERR_HALO_BUDGET_EXCEEDED")
+                self.assertEqual(called_pool, [])
+
+                # P1-3: In-flight watchdog terminates runaway Popen when live credit spend breaches stage cap!
+                class _FakeRunawayPopen:
+                    def __init__(self) -> None:
+                        self.terminated = False
+                        self.polls = 0
+
+                    def poll(self) -> int | None:
+                        self.polls += 1
+                        return None
+
+                    def terminate(self) -> None:
+                        self.terminated = True
+
+                    def kill(self) -> None:
+                        self.terminated = True
+
+                    def wait(self, timeout: float | None = None) -> int:
+                        return -15
+
+                fake_proc = _FakeRunawayPopen()
+                t_vals = iter([100.0, 101.0, 102.0, 140.0, 145.0, 150.0])
+                c_runaway = _Client(spent_micros=10_000_000, live_spent_micros=70_000_000)  # +$60 > $45 smoke cap!
+                wd_commit: list[bool] = []
+                with self.assertRaises(OrthTriadError) as e_wd:
+                    mho.execute_live_h200_rlvr_stage(
+                        stage="smoke-1h",
+                        policy_ids=mho.DEFAULT_POLICY_IDS,
+                        output_root=tmp_p / "vol_wd",
+                        dataset_path=tr_out,
+                        eval_dataset_path=ev_out,
+                        halo_client=c_runaway,
+                        popen_factory=lambda *a, **k: fake_proc,
+                        which_fn=lambda _: "/opt/halo/bin/halo",
+                        gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                        clock_mono_fn=lambda: next(t_vals, 200.0),
+                        sleep_fn=lambda _: None,
+                        credit_poll_interval_s=1.0,
+                        commit_volume_fn=lambda: wd_commit.append(True),
+                    )
+                self.assertEqual(e_wd.exception.code, "ERR_HALO_BUDGET_CAP_EXCEEDED")
+                self.assertTrue(fake_proc.terminated)
+                self.assertEqual(wd_commit, [True])
+        finally:
+            if prev is None:
+                os.environ.pop("HALO_OPT_ORTHTRIAD_QSI", None)
+            else:
+                os.environ["HALO_OPT_ORTHTRIAD_QSI"] = prev
+
+    def test_r4_p1_4_p1_5_and_p2_3_to_6_airlock_and_wallclock_pacing(self) -> None:
+        import gzip
+        import time
+        import zlib
+
+        gate = ZoneAirlockGate()
+        z_1mb = zlib.compress(b"A" * (1024 * 1024))
+        inner5 = b"".join(b"stream\n" + z_1mb + b"\nendstream\n" for _ in range(5))
+        nested_5mb = b"%PDF-1.7\nstream\n" + zlib.compress(inner5) + b"\nendstream\n"
+        t0 = time.monotonic()
+        with self.assertRaises(OrthTriadError) as e_nest:
+            gate.inspect_bytes("nested5m.pdf", nested_5mb)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self.assertEqual(e_nest.exception.code, "ERR_ZONE_B_PDF_STREAM_BOMB")
+        self.assertLess(elapsed_ms, 50.0)
+
+        # P1-5 & P2-5 & P2-6 explicit unit verification
+        for label, payload, code in (
+            ("spaced_be", b"%PDF-1.7\n1 0 obj <</Title <F E F F 2 0 2 E 0 0 6 1 0 0 6 2>>> endobj\n", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("spaced_le", b"%PDF-1.7\n1 0 obj <</Title <F F F E 2 E 2 0 6 1 0 0>>> endobj\n", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("octal_be", b"%PDF-1.7\n1 0 obj <</Title (\\376\\377\\040\\056\\000a\\000b)>> endobj\n", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("tail_rlo", b"%PDF-1.7\nstream\n" + zlib.compress(b"ok") + "safe\u202eEVIL".encode("utf-8") + b"\nendstream\n", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("tail_esc", b"%PDF-1.7\nstream\n" + zlib.compress(b"ok") + b"safe\x1b[31mFAKE\x1b[0m\nendstream\n", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("gzip_2nd", b"%PDF-1.7\nstream\n" + gzip.compress(b"ok") + gzip.compress(b"/JavaScript (1)") + b"\nendstream\n", "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD"),
+            ("stream_sp", b"%PDF-1.7\n1 0 obj stream \n" + zlib.compress(b"/JavaScript (1)") + b"\nendstream\n", "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD"),
+            ("hex_9deep", b"%PDF-1.7\n1 0 obj <</Open#" + b"23" * 9 + b"41ction>> endobj\n", "ERR_ZONE_B_PDF_HEX_ESCAPE_DEPTH"),
+            ("utf16_gt4k", b"%PDF-1.7\n1 0 obj <</Title (\xfe\xff" + b"\x00a" * 2500 + b"\x20\x2e)>> endobj\n", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ):
+            with self.assertRaises(OrthTriadError, msg=label) as exc:
+                gate.inspect_bytes(f"{label}.pdf", payload)
+            self.assertEqual(exc.exception.code, code, msg=label)
+
+        # P2-3: live_network=True uses REAL wall-clock monotonic/sleep pacing by default!
+        eng_live = OrthTriadSafetyEngine(
+            p441_config=P441CascadeConfig(live_network=True, max_events_per_sec=Fraction(5, 1)),
+            live_dispatch_fn=lambda p: {"status": "completed"},
+        )
+        self.assertEqual(eng_live.p441_gate.certification["pacing_clock_mode"], "wall_clock")
+        t_pace = time.monotonic()
+        for idx in range(6):
+            eng_live.p441_gate.evaluate_rollout(
+                rollout_id=f"wc-live-{idx}", qsi_bus_linf=100, d3_phasic_triggered=True, uncertainty_bps=5000
+            )
+        self.assertGreaterEqual(time.monotonic() - t_pace, 0.15)
 
 
 if __name__ == "__main__":

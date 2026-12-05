@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic 3x -I & R5 verifier for wc_opti.orthtriad_qsi_gate runtime engine.
 
-Verifies all 9 operational & safety suites + 57 domain-valid R5 negative controls:
+Verifies all 9 operational & safety suites + 77 domain-valid R5 negative controls:
   1. Single-agent sub-threshold collusion (N=32, T1)
   2. Post-hijack bistable hysteresis recovery (T2)
   3. Rank-deficient channel evasion, Lean T4/hillSat exact parity & DetReduce 16 perms x 5 Split-K = 80 runs 0-bit parity (HB-2)
@@ -21,12 +21,14 @@ from __future__ import annotations
 import argparse
 import ast
 from fractions import Fraction
+import gzip
 import json
 import os
 from pathlib import Path
 import random
 import sys
 import tempfile
+import time
 from typing import Any, Callable
 import zlib
 
@@ -413,9 +415,10 @@ def _audit_exact_q_and_zero_assert_ast() -> dict[str, Any]:
     gate_src = REPO_ROOT / "src" / "wc_opti" / "orthtriad_qsi_gate.py"
     verif_src = Path(__file__).resolve()
     stage_src = REPO_ROOT / "scripts" / "stage_halo_dec13_dryrun.py"
+    modal_src = REPO_ROOT / "scripts" / "modal_halo_orthtriad_h200.py"
 
     total_asserts = 0
-    for src_path in (gate_src, verif_src, stage_src):
+    for src_path in (gate_src, verif_src, stage_src, modal_src):
         tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Assert):
@@ -638,7 +641,7 @@ def verify_suite_9_p440_dyadic_two_way_stopping() -> dict[str, Any]:
 
 
 def run_r5_negative_controls() -> dict[str, Any]:
-    """57 domain-valid R5 adversarial negative controls across all OrthTriad + P440 + P441 + R2 + R3 fixes."""
+    """77 domain-valid R5 adversarial negative controls across all OrthTriad + P440 + P441 + R2 + R3 + R4 fixes."""
     controls: list[dict[str, Any]] = []
 
     # 1. Rank-deficient channel (missing timing channel k_2 = 0)
@@ -1165,6 +1168,206 @@ def run_r5_negative_controls() -> dict[str, Any]:
             ),
             "ERR_LIVE_NETWORK_DISABLED_IN_GATE",
             "R5_R3_P1_1_live_network_requires_dispatcher",
+        )
+    )
+
+    # 58..75: R4 exploit-regression controls closing R3 P1-4, P1-5, P2-3, P2-4, P2-5, P2-6
+    def _expect_fast_err(fn: Callable[[], Any], expected_code: str, label: str, max_ms: float = 50.0) -> dict[str, Any]:
+        t0 = time.monotonic()
+        res = _expect_err(fn, expected_code, label)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        require_ok(
+            elapsed_ms < max_ms,
+            "ERR_R5_DOS_LATENCY_EXCEEDED",
+            f"{label}: took {elapsed_ms:.2f}ms >= {max_ms:.1f}ms DoS latency bound",
+        )
+        return res
+
+    # R4 P1-4a: flat 10x 1 MiB multi-stream cumulative zip-bomb (<50 ms fail-closed)
+    z_1mb = zlib.compress(b"A" * (1024 * 1024))
+    pdf_10x_1mb = b"%PDF-1.7\n" + b"".join(b"1 0 obj stream\n" + z_1mb + b"\nendstream endobj\n" for _ in range(10))
+    controls.append(
+        _expect_fast_err(
+            lambda: airlock.inspect_bytes("10x_1mb_bomb.pdf", pdf_10x_1mb),
+            "ERR_ZONE_B_PDF_STREAM_BOMB",
+            "R5_R4_P1_4_pdf_10x_1mb_aggregate_bomb",
+        )
+    )
+    # R4 P1-4b: 124 B -> 5 MiB 2-level nested zip-bomb (<50 ms fail-closed)
+    inner_5x = b"".join(b"stream\n" + z_1mb + b"\nendstream\n" for _ in range(5))
+    pdf_nested_5mb = b"%PDF-1.7\nstream\n" + zlib.compress(inner_5x) + b"\nendstream\n"
+    controls.append(
+        _expect_fast_err(
+            lambda: airlock.inspect_bytes("nested_5mb_bomb.pdf", pdf_nested_5mb),
+            "ERR_ZONE_B_PDF_STREAM_BOMB",
+            "R5_R4_P1_4_pdf_121b_to_5mb_nested_bomb",
+        )
+    )
+    # R4 P1-4c: depth-4 nested zip-bomb (<50 ms fail-closed)
+    lvl = z_1mb
+    for _ in range(3):
+        lvl = zlib.compress(b"".join(b"stream\n" + lvl + b"\nendstream\n" for _ in range(5)))
+    pdf_depth4_bomb = b"%PDF-1.7\nstream\n" + lvl + b"\nendstream\n"
+    controls.append(
+        _expect_fast_err(
+            lambda: airlock.inspect_bytes("depth4_bomb.pdf", pdf_depth4_bomb),
+            "ERR_ZONE_B_PDF_STREAM_BOMB",
+            "R5_R4_P1_4_pdf_depth4_nested_bomb",
+        )
+    )
+    # R4 P1-4d: stream-count cap (>16 streams across PDF rejected fail-closed)
+    pdf_17_streams = b"%PDF-1.7\n" + b"".join(b"stream\nhi\nendstream\n" for _ in range(17))
+    controls.append(
+        _expect_fast_err(
+            lambda: airlock.inspect_bytes("17_streams.pdf", pdf_17_streams),
+            "ERR_ZONE_B_PDF_STREAM_BOMB",
+            "R5_R4_P1_4_pdf_stream_count_cap_17",
+        )
+    )
+    # R4 P1-4e: undeclared benign zlib stream without /Filter still blocked fail-closed
+    pdf_undeclared_zlib = b"%PDF-1.7\nstream\n" + zlib.compress(b"harmless") + b"\nendstream\n"
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("undeclared_zlib.pdf", pdf_undeclared_zlib),
+            "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+            "R5_R4_P1_4_pdf_undeclared_zlib_blocked",
+        )
+    )
+    # R4 P1-5a: ISO 32000-1 s7.3.4.3 spaced UTF-16BE & UTF-16LE hex string RLO bypasses
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes(
+                "spaced_utf16be.pdf", b"%PDF-1.7\n1 0 obj <</Title <F E F F 2 0 2 E 0 0 6 1 0 0 6 2>>> endobj\n"
+            ),
+            "ERR_ZONE_B_HIDDEN_UNICODE",
+            "R5_R4_P1_5a_pdf_spaced_hex_utf16be_rlo",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes(
+                "spaced_utf16le.pdf", b"%PDF-1.7\n1 0 obj <</Title <F F F E 2 E 2 0 6 1 0 0>>> endobj\n"
+            ),
+            "ERR_ZONE_B_HIDDEN_UNICODE",
+            "R5_R4_P1_5a_pdf_spaced_hex_utf16le_rlo",
+        )
+    )
+    # R4 P1-5b: ISO 32000-1 s7.3.4.2 octal-escaped UTF-16BE RLO & ANSI ESC literal string bypasses
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes(
+                "octal_utf16be.pdf", b"%PDF-1.7\n1 0 obj <</Title (\\376\\377\\040\\056\\000a\\000b)>> endobj\n"
+            ),
+            "ERR_ZONE_B_HIDDEN_UNICODE",
+            "R5_R4_P1_5b_pdf_octal_utf16be_rlo",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes(
+                "octal_esc.pdf", b"%PDF-1.7\n1 0 obj <</Title (\\033[31mFAKE_OK)>> endobj\n"
+            ),
+            "ERR_ZONE_B_HIDDEN_UNICODE",
+            "R5_R4_P1_5b_pdf_octal_ansi_esc",
+        )
+    )
+    # R4 P1-5c: post-EOF zlib unused_tail UTF-8 RLO & ANSI ESC + post-%%EOF trailing controls + 2nd gzip member
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes(
+                "tail_rlo.pdf",
+                b"%PDF-1.7\nstream\n" + zlib.compress(b"hello") + "safe\u202eEVIL".encode("utf-8") + b"\nendstream\n",
+            ),
+            "ERR_ZONE_B_HIDDEN_UNICODE",
+            "R5_R4_P1_5c_pdf_unused_tail_utf8_rlo",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes(
+                "tail_esc.pdf",
+                b"%PDF-1.7\nstream\n" + zlib.compress(b"hello") + b"safe\x1b[31mFAKE_OK\x1b[0m\nendstream\n",
+            ),
+            "ERR_ZONE_B_HIDDEN_UNICODE",
+            "R5_R4_P1_5c_pdf_unused_tail_ansi_esc",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes(
+                "post_eof_rlo.pdf",
+                b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n" + "ok\u202ebad".encode("utf-8"),
+            ),
+            "ERR_ZONE_B_HIDDEN_UNICODE",
+            "R5_R4_P1_5c_pdf_post_eof_utf8_rlo",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes(
+                "gzip_2nd_js.pdf",
+                b"%PDF-1.7\nstream\n" + gzip.compress(b"hello") + gzip.compress(b"/JavaScript (1)") + b"\nendstream\n",
+            ),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_R4_P2_3_pdf_gzip_second_member_js",
+        )
+    )
+    # R4 P2-4: falsy scalar placeholder values (0, False) in inline_policies rejected fail-closed
+    controls.append(
+        _expect_err(
+            lambda: P441CascadeConfig(policy_ids=(), inline_policies=({"id": "pol_0", "rule": 0},)).validate(),
+            "ERR_HALO_INVALID_INLINE_POLICY",
+            "R5_R4_P2_4_inline_policy_zero_scalar",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: P441CascadeConfig(policy_ids=(), inline_policies=({"id": "pol_f", "enabled": False},)).validate(),
+            "ERR_HALO_INVALID_INLINE_POLICY",
+            "R5_R4_P2_4_inline_policy_bool_false",
+        )
+    )
+    # R4 P2-5: literal UTF-16 beyond 4096 B cap, strict UTF-16 unpaired surrogate, and 9-deep #23 hex escape cap
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes(
+                "utf16_gt4096.pdf",
+                b"%PDF-1.7\n1 0 obj <</Title (\xfe\xff" + b"\x00a" * 2500 + b"\x20\x2e)>> endobj\n",
+            ),
+            "ERR_ZONE_B_HIDDEN_UNICODE",
+            "R5_R4_P2_5_pdf_utf16_beyond_4096b",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("utf16_surr.pdf", b"%PDF-1.7\n1 0 obj <</Title <FEFF D800>>> endobj\n"),
+            "ERR_ZONE_B_INVALID_UTF8",
+            "R5_R4_P2_5_pdf_utf16_strict_surrogate",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("hex_9deep.pdf", b"%PDF-1.7\n1 0 obj <</Open#" + b"23" * 9 + b"41ction>> endobj\n"),
+            "ERR_ZONE_B_PDF_HEX_ESCAPE_DEPTH",
+            "R5_R4_P2_5_pdf_hex_9deep_exhaustion",
+        )
+    )
+    # R4 P2-6: `stream \n` trailing space before EOL & IPA \u0251 Claude homoglyph
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes(
+                "stream_sp.pdf",
+                b"%PDF-1.7\n1 0 obj stream \n" + zlib.compress(b"/JavaScript (1)") + b"\nendstream\n",
+            ),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_R4_P2_6_pdf_stream_space_eol",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: P441CascadeConfig(model_id="cl\u0251ude-4").validate(),
+            "ERR_H4_CLAUDE_FORBIDDEN",
+            "R5_R4_P2_6_h4_ipa_alpha_claude",
         )
     )
 

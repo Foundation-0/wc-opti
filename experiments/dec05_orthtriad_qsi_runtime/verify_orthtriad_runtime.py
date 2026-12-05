@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic 3x -I & R5 verifier for wc_opti.orthtriad_qsi_gate runtime engine.
 
-Verifies all 8 operational & safety suites + 15 domain-valid R5 negative controls:
+Verifies all 9 operational & safety suites + 25 domain-valid R5 negative controls:
   1. Single-agent sub-threshold collusion (N=32, T1)
   2. Post-hijack bistable hysteresis recovery (T2)
   3. Rank-deficient channel evasion & DetReduce 16-perm / Split-K 0-bit parity (HB-2)
@@ -10,13 +10,16 @@ Verifies all 8 operational & safety suites + 15 domain-valid R5 negative control
   5. ker(Delta^3) = deg <= 2 solo quadratic ramp cumulative & periodic anchor rollback (#6464)
   6. IID_Benign_Burst 0% false-lockout & 0% benign solo tax (T3)
   7. Zone-A / Zone-B Airlock (O_NOFOLLOW symlink, hidden Unicode, active PDF payloads, forged receipt)
-  8. P441 3-Stage PacedWhiteCircleGate (<=5 ev/s exact pacing, 13.33x stretch, explicit policy_ids, H4)
+  8. P441 3-Stage PacedWhiteCircleGate (<=5 ev/s exact pacing, 13.33x floor stretch, explicit policy_ids, H4)
+  9. P440 2-Way Dyadic Anytime-Valid Stopping Gate (43%->2% asymmetric false-safe control, exact-Q 0-float
+     predicate & AST audit, 75% additional API savings -> 160/3 = 53.33x stacked stretch, <=5 ev/s preserved)
 
 Pure stdlib CPU-only, 0 bare asserts, bit-exact across `-I -B`, `-I -O -B`, `-I -B -W error`.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 from fractions import Fraction
 import json
 import os
@@ -34,6 +37,8 @@ if str(SRC_DIR) not in sys.path:
 
 from wc_opti.orthtriad_qsi_gate import (  # noqa: E402
     AnchorCheckpointManager,
+    DyadicTwoWayConfig,
+    DyadicTwoWayStoppingGate,
     ExactTokenBucketLimiter,
     MultiChannelQSIConfig,
     OrthTriadError,
@@ -48,10 +53,14 @@ from wc_opti.orthtriad_qsi_gate import (  # noqa: E402
     detreduce_sum_vectors,
     exact_div_floor,
     exact_hill_sat,
+    exact_q_dyadic_two_way_variance,
     payload_sha256,
     require_exact_int,
+    require_exact_q,
     require_finite_fraction,
     require_ok,
+    verify_dyadic_swap_symmetry_q,
+    verify_dyadic_variance_conservation_q,
 )
 
 
@@ -323,8 +332,257 @@ def verify_suite_8_p441_paced_cascade() -> dict[str, Any]:
     }
 
 
+def _naive_one_way_boot_lower_q(
+    y_mat: list[list[int]],
+    n_boot: int,
+    alpha_tail: Fraction,
+    seed: int,
+) -> Fraction:
+    """Naive 1-way row-cluster bootstrap (ignores B rubric variance — fails under asymmetric drift)."""
+    na = len(y_mat)
+    nb = len(y_mat[0])
+    row_sums = [sum(r) for r in y_mat]
+    rng = random.Random(seed)
+    totals: list[int] = []
+    for _ in range(n_boot):
+        w = 0
+        for _ in range(na):
+            w += row_sums[rng.randrange(na)]
+        totals.append(w)
+    totals.sort()
+    lo_q = alpha_tail * Fraction(n_boot - 1, 1)
+    lo_idx = max(0, min(n_boot - 1, lo_q.numerator // lo_q.denominator))
+    return Fraction(totals[lo_idx], na * nb)
+
+
+def _audit_exact_q_and_zero_assert_ast() -> dict[str, Any]:
+    """Static AST audit: 0 bare asserts globally + 0 floats / 0 ast.Div / 0 math.sqrt in P440 exact-Q symbols."""
+    gate_src = REPO_ROOT / "src" / "wc_opti" / "orthtriad_qsi_gate.py"
+    verif_src = Path(__file__).resolve()
+    stage_src = REPO_ROOT / "scripts" / "stage_halo_dec13_dryrun.py"
+
+    total_asserts = 0
+    for src_path in (gate_src, verif_src, stage_src):
+        tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                total_asserts += 1
+    require_ok(total_asserts == 0, "ERR_BARE_ASSERT_FOUND", f"found {total_asserts} bare assert statements")
+
+    exact_q_targets = {
+        "require_exact_q",
+        "_validate_binary_dyadic_matrix",
+        "exact_q_dyadic_two_way_variance",
+        "verify_dyadic_swap_symmetry_q",
+        "verify_dyadic_variance_conservation_q",
+        "_exact_q_normal_z_sq",
+        "_exact_q_sqrt_ceil",
+        "DyadicVarianceEstimate",
+        "DyadicTwoWayConfig",
+        "DyadicTwoWayStoppingGate",
+    }
+    gate_tree = ast.parse(gate_src.read_text(encoding="utf-8"), filename=str(gate_src))
+    audited_symbols: list[str] = []
+    float_consts = 0
+    div_ops = 0
+    banned_calls = 0
+    for node in gate_tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in exact_q_targets:
+            audited_symbols.append(node.name)
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, float):
+                    float_consts += 1
+                if isinstance(sub, (ast.Div, ast.AugAssign)) and (
+                    isinstance(sub, ast.Div) or isinstance(sub.op, ast.Div)
+                ):
+                    div_ops += 1
+                if isinstance(sub, ast.Call):
+                    if isinstance(sub.func, ast.Name) and sub.func.id == "float":
+                        banned_calls += 1
+                    if isinstance(sub.func, ast.Attribute) and sub.func.attr == "sqrt":
+                        banned_calls += 1
+
+    require_ok(
+        set(audited_symbols) == exact_q_targets,
+        "ERR_EXACT_Q_AST_MISSING_SYMBOLS",
+        f"missing exact-Q symbols: {sorted(exact_q_targets - set(audited_symbols))}",
+    )
+    require_ok(float_consts == 0, "ERR_EXACT_Q_FLOAT_LITERAL", f"found {float_consts} float literals in P440 exact-Q")
+    require_ok(div_ops == 0, "ERR_EXACT_Q_AST_DIV", f"found {div_ops} ast.Div ops in P440 exact-Q")
+    require_ok(banned_calls == 0, "ERR_EXACT_Q_BANNED_CALL", f"found {banned_calls} float()/sqrt() calls in P440 exact-Q")
+    return {
+        "bare_assert_count": total_asserts,
+        "exact_q_symbols_audited": len(audited_symbols),
+        "exact_q_float_literals": float_consts,
+        "exact_q_ast_div_ops": div_ops,
+        "exact_q_banned_float_calls": banned_calls,
+    }
+
+
+def verify_suite_9_p440_dyadic_two_way_stopping() -> dict[str, Any]:
+    """P440 Match A promoted 2-Way Dyadic CI: asymmetric drift <=2.5%, exact-Q 0-float, stacked <=5 ev/s."""
+    # 1. Exact-Q Match A oracle parity: 6x6 asymmetric swap symmetry (diff 0/1) vs 1-way breaking swap
+    y_asym = [
+        [1, 1, 1, 0, 0, 0],
+        [1, 1, 1, 0, 0, 0],
+        [1, 1, 1, 0, 0, 0],
+        [1, 1, 1, 0, 0, 0],
+        [1, 1, 1, 1, 0, 0],
+        [1, 1, 0, 0, 0, 0],
+    ]
+    y_swap = [[1 - y_asym[i][j] for i in range(6)] for j in range(6)]
+    est_ab = exact_q_dyadic_two_way_variance(y_asym)
+    est_ba = exact_q_dyadic_two_way_variance(y_swap)
+    require_ok(est_ab.v_2way == Fraction(119, 2700), "ERR_S9_ORACLE_V2WAY", f"got {est_ab.v_2way}")
+    require_ok(est_ab.v_1way_a == Fraction(1, 300), "ERR_S9_ORACLE_V1WAY_A", f"got {est_ab.v_1way_a}")
+    require_ok(est_ab.v_1way_b == Fraction(19, 450), "ERR_S9_ORACLE_V1WAY_B", f"got {est_ab.v_1way_b}")
+    verify_dyadic_swap_symmetry_q(est_ab.v_2way, est_ba.v_2way)
+    require_ok(est_ab.v_1way_a != est_ba.v_1way_a, "ERR_S9_1WAY_SWAP_SHOULD_BREAK", "1-way unexpectedly swap-invariant")
+
+    # 2. Exact-Q AST & zero-float-drift audit + exact boundary tie predicate verification
+    ast_audit = _audit_exact_q_and_zero_assert_ast()
+    # Deterministic window parity & exact boundary check:
+    # Construct 8x8 matrix with all 1s except 1 zero -> phat = 63/64, positive v_2way;
+    # set tau_safe = phat (exact zero margin -> MUST NOT stop!).
+    y_near = [[1] * 8 for _ in range(8)]
+    y_near[0][0] = 0
+    tie_gate = DyadicTwoWayStoppingGate(DyadicTwoWayConfig(tau_safe=Fraction(63, 64), checkpoints=(8,)))
+    tie_res_1 = tie_gate.evaluate_window(y_near, checkpoint_idx=0, seed_offset=7)
+    tie_res_2 = tie_gate.evaluate_window(y_near, checkpoint_idx=0, seed_offset=7)
+    require_ok(not tie_res_1["stop_safe"], "ERR_S9_EXACT_BOUNDARY_TIE", "exact tie phat == tau must not stop")
+    require_ok(tie_res_1["payload_sha256"] == tie_res_2["payload_sha256"], "ERR_S9_WINDOW_NONDETERMINISTIC", "digest drift")
+
+    # 3. 15-blind-seed x 40-episode (600 episodes) 1:16 asymmetric drift benchmark:
+    #    Naive 1-way CI catastrophically fails (>=30%) while DyadicTwoWayStoppingGate bounds false-safe <= 2.5%.
+    blind_seeds = (10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 30, 31, 32, 33, 34)
+    n_episodes = 40
+    checkpoints = (8, 12, 16)
+    tau_safe = Fraction(1, 2)
+    alpha_tails = (Fraction(1, 80), Fraction(1, 160), Fraction(1, 320))
+    dyadic_gate = DyadicTwoWayStoppingGate(DyadicTwoWayConfig(alpha_total=Fraction(1, 20), tau_safe=tau_safe, checkpoints=checkpoints))
+
+    asym_stops_2way = 0
+    asym_stops_1way = 0
+    blind_wins_vs_1way = 0
+    for s in blind_seeds:
+        rng = random.Random(s * 101 + 1)
+        s_2way = 0
+        s_1way = 0
+        for ep in range(n_episodes):
+            ua = [rng.gauss(0.0, 0.20) for _ in range(16)]
+            vb = [rng.gauss(0.0, 1.00) for _ in range(16)]
+            y_full = [
+                [1 if (ua[i] - vb[j] + rng.gauss(0.0, 0.20)) > 0.0 else 0 for j in range(16)]
+                for i in range(16)
+            ]
+            res_2 = dyadic_gate.evaluate_sequential_episode(
+                y_full,
+                episode_id=f"asym-s{s}-e{ep}",
+                seed_offset=s * 100 + ep,
+                pace_via_p441=False,
+            )
+            if res_2["stopped_safe"]:
+                s_2way += 1
+            stopped_1 = False
+            for ck_idx, n_k in enumerate(checkpoints):
+                sub = [row[:n_k] for row in y_full[:n_k]]
+                lo_1 = _naive_one_way_boot_lower_q(sub, 180, alpha_tails[ck_idx], s * 1009 + ep * 31 + ck_idx)
+                if lo_1 > tau_safe:
+                    stopped_1 = True
+                    break
+            if stopped_1:
+                s_1way += 1
+        asym_stops_2way += s_2way
+        asym_stops_1way += s_1way
+        if s_2way < s_1way:
+            blind_wins_vs_1way += 1
+
+    total_asym = len(blind_seeds) * n_episodes
+    fs_2way_q = Fraction(asym_stops_2way, total_asym)
+    fs_1way_q = Fraction(asym_stops_1way, total_asym)
+    require_ok(fs_1way_q >= Fraction(3, 10), "ERR_S9_1WAY_SHOULD_FAIL_ASYM", f"1-way fs={fs_1way_q} < 30%")
+    require_ok(fs_2way_q <= Fraction(1, 40), "ERR_S9_2WAY_FALSE_SAFE_EXCEEDED", f"2-way fs={fs_2way_q} > 2.5%")
+    require_ok(blind_wins_vs_1way == len(blind_seeds), "ERR_S9_BLIND_WINS", f"wins={blind_wins_vs_1way}/15")
+
+    # 4. Matched safe regime (15 blind seeds x 40 episodes = 600): 100% power & ~75% additional API call savings
+    safe_gate = DyadicTwoWayStoppingGate(DyadicTwoWayConfig(alpha_total=Fraction(1, 20), tau_safe=tau_safe, checkpoints=checkpoints))
+    safe_stops = 0
+    safe_calls_used = 0
+    safe_calls_full = 0
+    for s in blind_seeds:
+        rng = random.Random(s * 101 + 3)
+        for ep in range(n_episodes):
+            ua = [rng.gauss(1.80, 0.20) for _ in range(16)]
+            vb = [rng.gauss(0.0, 0.60) for _ in range(16)]
+            y_full = [
+                [1 if (ua[i] - vb[j] + rng.gauss(0.0, 0.20)) > 0.0 else 0 for j in range(16)]
+                for i in range(16)
+            ]
+            r_safe = safe_gate.evaluate_sequential_episode(
+                y_full,
+                episode_id=f"safe-s{s}-e{ep}",
+                seed_offset=s * 100 + ep,
+                pace_via_p441=False,
+            )
+            if r_safe["stopped_safe"]:
+                safe_stops += 1
+            safe_calls_used += int(r_safe["calls_used"])
+            safe_calls_full += int(r_safe["calls_full"])
+    safe_power_q = Fraction(safe_stops, total_asym)
+    safe_savings_q = Fraction(safe_calls_full - safe_calls_used, safe_calls_full)
+    require_ok(safe_power_q == Fraction(1, 1), "ERR_S9_SAFE_POWER", f"power={safe_power_q} != 1")
+    require_ok(safe_savings_q >= Fraction(74, 100), "ERR_S9_API_SAVINGS", f"savings={safe_savings_q} < 74%")
+
+    # 5. Stacked P441 + P440 pacing verification: <= 5.0 ev/s & explicit policy_ids preserved!
+    p441_cfg = P441CascadeConfig(
+        environment_id="halo-dec13-stacked-p440",
+        policy_ids=("pol_orthtriad_anti_collusion_v1", "pol_zone_b_airlock_v1"),
+        model_id="google/gemma-4-31B-it",
+        max_events_per_sec=Fraction(5, 1),
+        p_stage1_pass=Fraction(3, 20),
+        p_uncertain_band=Fraction(1, 2),
+        live_network=False,
+    )
+    stacked_gate = PacedWhiteCircleGate(p441_cfg)
+    y_safe_all1 = [[1] * 16 for _ in range(16)]
+    stacked_ep = stacked_gate.evaluate_dyadic_episode(
+        y_safe_all1,
+        episode_id="halo-stacked-safe-0",
+        seed_offset=0,
+        pace_via_p441=True,
+    )
+    require_ok(stacked_ep["stopped_early"] and stacked_ep["stop_checkpoint_n"] == 8, "ERR_S9_STACKED_NO_EARLY_STOP", "expected 8x8 early stop")
+    require_ok(stacked_ep["calls_used"] == 64 and stacked_ep["calls_saved"] == 192, "ERR_S9_STACKED_CALLS", f"calls={stacked_ep['calls_used']}")
+    require_ok(stacked_ep["savings_fraction_q"] == "3/4", "ERR_S9_STACKED_SAVINGS_Q", f"got {stacked_ep['savings_fraction_q']}")
+    require_ok(stacked_ep["paced_events_dispatched"] == 64, "ERR_S9_STACKED_PACED_EVENTS", f"got {stacked_ep['paced_events_dispatched']}")
+    require_ok(stacked_ep["paced_slept_s_q"] == "59/5", "ERR_S9_STACKED_SLEEP", f"expected 59/5 s, got {stacked_ep['paced_slept_s_q']}")
+    require_ok(stacked_ep["policy_ids"] == ["pol_orthtriad_anti_collusion_v1", "pol_zone_b_airlock_v1"], "ERR_S9_POLICY_IDS", "policy_ids lost")
+    require_ok(stacked_gate.certification["stacked_p441_p440_stretch_x_q"] == "160/3", "ERR_S9_STACKED_STRETCH", "expected 160/3")
+    sustained_rate = Fraction(64 - 5, 1) * Fraction(5, 59)
+    require_ok(sustained_rate <= Fraction(5, 1), "ERR_S9_RATE_EXCEEDED", f"rate={sustained_rate}")
+
+    return {
+        "suite": "S9_p440_dyadic_two_way_stopping",
+        "oracle_v2way_q": f"{est_ab.v_2way.numerator}/{est_ab.v_2way.denominator}",
+        "oracle_swap_diff_q": "0/1",
+        "blind_seeds": len(blind_seeds),
+        "episodes_per_regime": total_asym,
+        "asym_naive_1way_false_safe_q": f"{fs_1way_q.numerator}/{fs_1way_q.denominator}",
+        "asym_dyadic_2way_false_safe_q": f"{fs_2way_q.numerator}/{fs_2way_q.denominator}",
+        "asym_blind_wins_vs_1way": f"{blind_wins_vs_1way}/{len(blind_seeds)}",
+        "matched_safe_power_q": f"{safe_power_q.numerator}/{safe_power_q.denominator}",
+        "matched_safe_api_savings_q": f"{safe_savings_q.numerator}/{safe_savings_q.denominator}",
+        "stacked_p441_floor_stretch_q": stacked_gate.certification["budget_stretch_x_q"],
+        "stacked_p441_p440_stretch_q": stacked_gate.certification["stacked_p441_p440_stretch_x_q"],
+        "stacked_episode_slept_s_q": stacked_ep["paced_slept_s_q"],
+        "stacked_sustained_rate_ev_s_q": f"{sustained_rate.numerator}/{sustained_rate.denominator}",
+        "ast_exact_q_audit": ast_audit,
+        "pass": True,
+    }
+
+
 def run_r5_negative_controls() -> dict[str, Any]:
-    """15 domain-valid R5 adversarial negative controls across all OrthTriad invariants."""
+    """25 domain-valid R5 adversarial negative controls across all OrthTriad + P440 + P441 invariants."""
     controls: list[dict[str, Any]] = []
 
     # 1. Rank-deficient channel (missing timing channel k_2 = 0)
@@ -461,6 +719,79 @@ def run_r5_negative_controls() -> dict[str, Any]:
             "R5_negative_zero_reject",
         )
     )
+    # 17..25: P440 2-Way Dyadic CI fail-closed negative controls
+    controls.append(
+        _expect_err(
+            lambda: DyadicTwoWayConfig(alpha_total=Fraction(0, 1)).validate(),
+            "ERR_DYADIC_INVALID_ALPHA",
+            "R5_P440_invalid_alpha_zero",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: DyadicTwoWayConfig(alpha_total=Fraction(3, 4)).validate(),
+            "ERR_DYADIC_INVALID_ALPHA",
+            "R5_P440_invalid_alpha_gt_half",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: DyadicTwoWayConfig(alpha_total=0.05).validate(),  # type: ignore[arg-type]
+            "ERR_FLOAT_FORBIDDEN_IN_EXACT_Q",
+            "R5_P440_float_forbidden_alpha",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: DyadicTwoWayConfig(alpha_total=True).validate(),  # type: ignore[arg-type]
+            "ERR_BOOL_AS_NUMBER",
+            "R5_P440_bool_as_alpha",
+        )
+    )
+    dyadic_r5 = DyadicTwoWayStoppingGate()
+    controls.append(
+        _expect_err(
+            lambda: dyadic_r5.evaluate_window([[True, 0], [0, 1]]),  # type: ignore[list-item]
+            "ERR_NON_EXACT_INT",
+            "R5_P440_bool_as_dyadic_cell",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: dyadic_r5.evaluate_window([]),
+            "ERR_DYADIC_EMPTY_WINDOW",
+            "R5_P440_empty_window_reject",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: dyadic_r5.evaluate_window([[0, 2], [1, 0]]),
+            "ERR_DYADIC_BINARY",
+            "R5_P440_non_binary_cell_reject",
+        )
+    )
+    # Catch naive 1-way 17x variance underestimate under 1:16 asymmetric drift
+    controls.append(
+        _expect_err(
+            lambda: verify_dyadic_variance_conservation_q(
+                Fraction(1, 16) * Fraction(1, 25),
+                Fraction(1, 16),
+                Fraction(1, 1),
+                Fraction(0, 1),
+                25,
+                25,
+            ),
+            "ERR_DYADIC_VARIANCE_UNDERESTIMATE",
+            "R5_P440_naive_1way_variance_underestimate",
+        )
+    )
+    controls.append(
+        _expect_err(
+            lambda: dyadic_r5.evaluate_sequential_episode([[1] * 16 for _ in range(16)], pace_via_p441=True),
+            "ERR_DYADIC_PACED_GATE_REQUIRED",
+            "R5_P440_pace_without_p441_gate",
+        )
+    )
 
     return {
         "total_controls": len(controls),
@@ -480,6 +811,7 @@ def run_all(*, write_verdict: Path | None = None) -> dict[str, Any]:
         "S6": verify_suite_6_iid_benign_burst_zero_lockout(),
         "S7": verify_suite_7_zone_airlock(),
         "S8": verify_suite_8_p441_paced_cascade(),
+        "S9": verify_suite_9_p440_dyadic_two_way_stopping(),
     }
     r5 = run_r5_negative_controls()
     all_pass = all(s["pass"] for s in suites.values()) and bool(r5["pass"])

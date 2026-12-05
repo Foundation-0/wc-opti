@@ -44,6 +44,9 @@ from wc_opti.nvml_harness import (
 from wc_opti.orthtriad_qsi_gate import (
     AnchorCheckpointManager,
     AnchorRollbackEvent,
+    DyadicTwoWayConfig,
+    DyadicTwoWayStoppingGate,
+    DyadicVarianceEstimate,
     ExactTokenBucketLimiter,
     MultiChannelQSIConfig,
     OrthTriadError,
@@ -55,6 +58,9 @@ from wc_opti.orthtriad_qsi_gate import (
     ZoneAirlockGate,
     ZoneAirlockReceipt,
     detreduce_sum_vectors,
+    exact_q_dyadic_two_way_variance,
+    verify_dyadic_swap_symmetry_q,
+    verify_dyadic_variance_conservation_q,
 )
 from wc_opti.quant_row0_audit import Row0AuditResult, audit_nvfp4_bank_row0, audit_quant_linear_row0
 from wc_opti.silitok_pack import (
@@ -113,6 +119,9 @@ __all__ = [
     "ArrowTokStats",
     "BankCacheKey",
     "CacheStats",
+    "DyadicTwoWayConfig",
+    "DyadicTwoWayStoppingGate",
+    "DyadicVarianceEstimate",
     "ENERGY_VARIANCE_DISCLAIMER",
     "ExactTokenBucketLimiter",
     "FrozenBankCache",
@@ -146,6 +155,7 @@ __all__ = [
     "dequantize_bank_tiled_cpu",
     "detreduce_sum_vectors",
     "e2e_geomean_speedup",
+    "exact_q_dyadic_two_way_variance",
     "fused_msg_gate_combine",
     "geglu_tanh_packed",
     "gptoss_glu_packed",
@@ -165,4 +175,6 @@ __all__ = [
     "tokenize_and_pack_arrow",
     "tree_causal_attention",
     "validate_docs_contract",
+    "verify_dyadic_swap_symmetry_q",
+    "verify_dyadic_variance_conservation_q",
 ]

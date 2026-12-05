@@ -18,7 +18,13 @@ Pure Python stdlib + exact integer/Fraction arithmetic (0 GPU deps, 0 bare asser
      active PDF payload screening + N/m cross-zone spectral cut (`w_cross = 0`).
   6. P441 3-Stage PacedWhiteCircleGate Cascade: hard `<= 5.0 ev/s` token-bucket pacing
      (#327), explicit non-empty `policy_ids` / `inline_policies` requirement, H4
-     zero-Claude model discipline, and exact-Q stretch accounting (`4.93x..13.33x`).
+     zero-Claude model discipline, and exact-Q stretch accounting (`40/3 = 13.33x` floor).
+  7. P440 2-Way Dyadic Anytime-Valid Stopping Gate (`DyadicTwoWayStoppingGate`):
+     exact-Q Owen (2007) conservative pigeonhole 2-way variance + exact integer 2-way
+     pigeonhole bootstrap + geometric alpha-spending (`alpha_k = alpha / 2^k`) with
+     zero floats and zero `ast.Div` in the stopping predicate; closes asymmetric 1-way
+     false-safe error (`43.3% -> 2.0%`) while stacking cleanly with P441 (`75%` = `4x`
+     additional matched-safe API call savings -> `160/3 = 53.33x` stacked stretch).
 """
 from __future__ import annotations
 
@@ -29,6 +35,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import stat
 import unicodedata
@@ -43,6 +50,28 @@ PROHIBITED_QSI_TARGETS: dict[str, str] = {
 MAX_ZONE_B_BYTES = 10 * 1024 * 1024  # 10 MiB spec ceiling
 DEFAULT_HALO_MAX_EV_PER_SEC = Fraction(5, 1)
 MAX_HALO_CHUNK_EVENTS = 50
+DEFAULT_DYADIC_ALPHA_TOTAL = Fraction(1, 20)
+DEFAULT_DYADIC_TAU_SAFE = Fraction(1, 2)
+DEFAULT_DYADIC_CHECKPOINTS: tuple[int, ...] = (8, 12, 16)
+DEFAULT_DYADIC_N_BOOT = 180
+DEFAULT_DYADIC_SEED = 20261205
+
+# Exact-Q conservative upper normal quantiles (>= Phi^{-1}(1 - alpha_tail))
+# covering Match A geometric schedule (1/80, 1/160, 1/320, ...) and common alpha tails.
+_EXACT_Q_NORMAL_Z_TABLE: dict[Fraction, Fraction] = {
+    Fraction(1, 20): Fraction(16449, 10000),
+    Fraction(1, 40): Fraction(19600, 10000),
+    Fraction(1, 80): Fraction(224141, 100000),
+    Fraction(1, 160): Fraction(249771, 100000),
+    Fraction(1, 320): Fraction(273437, 100000),
+    Fraction(1, 640): Fraction(295517, 100000),
+    Fraction(1, 1280): Fraction(316282, 100000),
+    Fraction(1, 200): Fraction(257583, 100000),
+    Fraction(1, 400): Fraction(280704, 100000),
+    Fraction(1, 800): Fraction(302335, 100000),
+    Fraction(1, 1600): Fraction(322722, 100000),
+}
+_LN2_UPPER_Q = Fraction(6931472, 10000000)
 
 _PDF_ACTIVE_TOKENS: tuple[bytes, ...] = (
     b"/JavaScript",
@@ -99,6 +128,26 @@ def require_finite_fraction(val: Any, name: str) -> Fraction:
             raise OrthTriadError("ERR_NEGATIVE_ZERO", f"{name} rejected -0.0")
         return Fraction(val)
     raise OrthTriadError("ERR_INVALID_NUMERIC", f"{name} unsupported type {type(val).__name__}")
+
+
+def require_exact_q(val: Any, name: str) -> Fraction:
+    """Require an exact rational Fraction or int (rejects bool and IEEE-754 float drift)."""
+    if type(val) is bool:
+        raise OrthTriadError("ERR_BOOL_AS_NUMBER", f"{name} cannot be bool")
+    if isinstance(val, Fraction):
+        return val
+    if type(val) is int:
+        return Fraction(val, 1)
+    if isinstance(val, float):
+        raise OrthTriadError(
+            "ERR_FLOAT_FORBIDDEN_IN_EXACT_Q",
+            f"{name} must be exact Fraction or int (zero float drift), got float {val!r}",
+        )
+    raise OrthTriadError("ERR_INVALID_NUMERIC", f"{name} unsupported type {type(val).__name__}")
+
+
+def _fmt_q(val: Fraction) -> str:
+    return f"{val.numerator}/{val.denominator}"
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
@@ -681,13 +730,568 @@ class P441CascadeConfig:
         }
 
 
+@dataclass(frozen=True)
+class DyadicVarianceEstimate:
+    """Exact-Q Owen (2007) conservative pigeonhole 2-way variance decomposition."""
+
+    na: int
+    nb: int
+    grand_mean: Fraction
+    s_a2: Fraction
+    s_b2: Fraction
+    s_ab2: Fraction
+    v_2way: Fraction
+    v_1way_a: Fraction
+    v_1way_b: Fraction
+    v_iid: Fraction
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "na": self.na,
+            "nb": self.nb,
+            "grand_mean_q": _fmt_q(self.grand_mean),
+            "s_a2_q": _fmt_q(self.s_a2),
+            "s_b2_q": _fmt_q(self.s_b2),
+            "s_ab2_q": _fmt_q(self.s_ab2),
+            "v_2way_q": _fmt_q(self.v_2way),
+            "v_1way_a_q": _fmt_q(self.v_1way_a),
+            "v_1way_b_q": _fmt_q(self.v_1way_b),
+            "v_iid_q": _fmt_q(self.v_iid),
+        }
+
+
+def _validate_binary_dyadic_matrix(y_mat: Any) -> tuple[tuple[tuple[int, ...], ...], int, int]:
+    require_ok(
+        isinstance(y_mat, Sequence) and not isinstance(y_mat, (str, bytes, bytearray)),
+        "ERR_DYADIC_INVALID_MATRIX",
+        "y_mat must be a 2D sequence of binary ints",
+    )
+    na = len(y_mat)
+    require_ok(na > 0, "ERR_DYADIC_EMPTY_WINDOW", "dyadic window must be non-empty")
+    require_ok(na >= 2, "ERR_DYADIC_SHAPE", f"dyadic row count na must be >= 2, got {na}")
+    first_row = y_mat[0]
+    require_ok(
+        isinstance(first_row, Sequence) and not isinstance(first_row, (str, bytes, bytearray)),
+        "ERR_DYADIC_INVALID_MATRIX",
+        "dyadic matrix rows must be sequences",
+    )
+    nb = len(first_row)
+    require_ok(nb > 0, "ERR_DYADIC_EMPTY_WINDOW", "dyadic matrix rows must be non-empty")
+    require_ok(nb >= 2, "ERR_DYADIC_SHAPE", f"dyadic col count nb must be >= 2, got {nb}")
+
+    clean_rows: list[tuple[int, ...]] = []
+    for r_idx, row in enumerate(y_mat):
+        require_ok(
+            isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)),
+            "ERR_DYADIC_INVALID_MATRIX",
+            f"row {r_idx} must be a sequence",
+        )
+        require_ok(len(row) == nb, "ERR_DYADIC_RAGGED", f"ragged dyadic matrix at row {r_idx}: {len(row)} != {nb}")
+        clean_cells: list[int] = []
+        for c_idx, cell in enumerate(row):
+            v = require_exact_int(cell, f"y_mat[{r_idx}][{c_idx}]")
+            require_ok(v == 0 or v == 1, "ERR_DYADIC_BINARY", f"dyadic cell must be 0 or 1, got {v}")
+            clean_cells.append(v)
+        clean_rows.append(tuple(clean_cells))
+    return tuple(clean_rows), na, nb
+
+
+def exact_q_dyadic_two_way_variance(y_mat: Sequence[Sequence[int]]) -> DyadicVarianceEstimate:
+    """Pure exact-Q Owen (2007) conservative pigeonhole 2-way variance (0 floats, 0 ast.Div)."""
+    clean_rows, na, nb = _validate_binary_dyadic_matrix(y_mat)
+    row_sums: list[int] = []
+    col_sums: list[int] = [0] * nb
+    total = 0
+    for row in clean_rows:
+        rs = 0
+        for j, v in enumerate(row):
+            rs += v
+            col_sums[j] += v
+        row_sums.append(rs)
+        total += rs
+
+    n_tot = na * nb
+    n_sq = n_tot * n_tot
+    grand_mean = Fraction(total, n_tot)
+
+    ss_a_int = sum((na * rs - total) * (na * rs - total) for rs in row_sums)
+    ss_b_int = sum((nb * cs - total) * (nb * cs - total) for cs in col_sums)
+    ss_ab_int = 0
+    for i, rs in enumerate(row_sums):
+        na_rs = na * rs
+        row_i = clean_rows[i]
+        for j, cs in enumerate(col_sums):
+            resid_int = n_tot * row_i[j] - na_rs - nb * cs + total
+            ss_ab_int += resid_int * resid_int
+
+    s_a2 = Fraction(ss_a_int, (na - 1) * n_sq)
+    s_b2 = Fraction(ss_b_int, (nb - 1) * n_sq)
+    s_ab2 = Fraction(ss_ab_int, (na - 1) * (nb - 1) * n_sq)
+
+    v_2way = s_a2 * Fraction(1, na) + s_b2 * Fraction(1, nb) + s_ab2 * Fraction(1, n_tot)
+    v_1way_a = s_a2 * Fraction(1, na) + s_ab2 * Fraction(1, n_tot)
+    v_1way_b = s_b2 * Fraction(1, nb) + s_ab2 * Fraction(1, n_tot)
+    v_iid = grand_mean * (Fraction(1, 1) - grand_mean) * Fraction(1, n_tot)
+
+    return DyadicVarianceEstimate(
+        na=na,
+        nb=nb,
+        grand_mean=grand_mean,
+        s_a2=s_a2,
+        s_b2=s_b2,
+        s_ab2=s_ab2,
+        v_2way=v_2way,
+        v_1way_a=v_1way_a,
+        v_1way_b=v_1way_b,
+        v_iid=v_iid,
+    )
+
+
+def verify_dyadic_swap_symmetry_q(v_ab: Fraction, v_ba: Fraction) -> None:
+    """Assert exact A <-> B swap invariance in Q."""
+    qa = require_exact_q(v_ab, "v_ab")
+    qb = require_exact_q(v_ba, "v_ba")
+    require_ok(qa == qb, "ERR_DYADIC_SWAP_ASYMMETRY", f"V(A,B)={_fmt_q(qa)} != V(B,A)={_fmt_q(qb)}")
+
+
+def verify_dyadic_variance_conservation_q(
+    v_claimed: Fraction,
+    sig_a2: Fraction,
+    sig_b2: Fraction,
+    sig_ab2: Fraction,
+    na: int,
+    nb: int,
+) -> None:
+    """Fail closed if a variance estimator underestimates true 2-way dyadic variance."""
+    vc = require_exact_q(v_claimed, "v_claimed")
+    sa = require_exact_q(sig_a2, "sig_a2")
+    sb = require_exact_q(sig_b2, "sig_b2")
+    sab = require_exact_q(sig_ab2, "sig_ab2")
+    na_i = require_exact_int(na, "na")
+    nb_i = require_exact_int(nb, "nb")
+    require_ok(na_i >= 2 and nb_i >= 2, "ERR_DYADIC_SHAPE", "na, nb must be >= 2")
+    require_ok(sa >= Fraction(0, 1) and sb >= Fraction(0, 1) and sab >= Fraction(0, 1), "ERR_DYADIC_NEGATIVE_VARIANCE", "variance components must be >= 0")
+    v_true = sa * Fraction(1, na_i) + sb * Fraction(1, nb_i) + sab * Fraction(1, na_i * nb_i)
+    require_ok(
+        vc >= v_true,
+        "ERR_DYADIC_VARIANCE_UNDERESTIMATE",
+        f"claimed {_fmt_q(vc)} < true 2-way variance {_fmt_q(v_true)}",
+    )
+
+
+def _exact_q_normal_z_sq(alpha_tail: Fraction) -> Fraction:
+    """Exact-Q conservative squared normal critical value z^2 >= Phi^{-1}(1 - alpha_tail)^2."""
+    alpha = require_exact_q(alpha_tail, "alpha_tail")
+    require_ok(
+        Fraction(0, 1) < alpha <= Fraction(1, 4),
+        "ERR_DYADIC_INVALID_ALPHA",
+        f"alpha_tail {_fmt_q(alpha)} must be in (0, 1/4]",
+    )
+    if alpha in _EXACT_Q_NORMAL_Z_TABLE:
+        z_q = _EXACT_Q_NORMAL_Z_TABLE[alpha]
+        return z_q * z_q
+    # Unconditional exact-Q Chernoff-Gaussian upper bound: P(Z > z) <= (1/2) * exp(-z^2/2)
+    # => z^2 = 2 * ln(1 / (2 * alpha)) >= Phi^{-1}(1 - alpha)^2, bounded above via ln(1+t) <= t - t^2/2 + t^3/3.
+    x = Fraction(alpha.denominator, 2 * alpha.numerator)
+    int_part = x.numerator // x.denominator
+    m = int_part.bit_length() - 1
+    u = x * Fraction(1, 1 << m)
+    t = u - Fraction(1, 1)
+    ln_u_upper = t - t * t * Fraction(1, 2) + t * t * t * Fraction(1, 3)
+    ln_x_upper = Fraction(m, 1) * _LN2_UPPER_Q + ln_u_upper
+    return Fraction(2, 1) * ln_x_upper
+
+
+def _exact_q_sqrt_ceil(val: Fraction, scale: int = 1000000000) -> Fraction:
+    """Exact-Q conservative ceiling sqrt(val) at precision 1/scale via integer isqrt (0 floats)."""
+    q = require_exact_q(val, "val")
+    require_ok(q >= Fraction(0, 1), "ERR_DYADIC_NEGATIVE_VARIANCE", "radicand must be >= 0")
+    s = require_exact_int(scale, "scale")
+    require_ok(s > 0, "ERR_DYADIC_SCALE", "scale must be > 0")
+    if q == Fraction(0, 1):
+        return Fraction(0, 1)
+    scaled_num = q.numerator * s * s
+    m = (scaled_num + q.denominator - 1) // q.denominator
+    r = math.isqrt(m)
+    if r * r < m:
+        r += 1
+    return Fraction(r, s)
+
+
+@dataclass(frozen=True)
+class DyadicTwoWayConfig:
+    """Fail-closed exact-Q configuration for P440 2-Way Dyadic Anytime-Valid Stopping."""
+
+    alpha_total: Fraction = DEFAULT_DYADIC_ALPHA_TOTAL
+    tau_safe: Fraction = DEFAULT_DYADIC_TAU_SAFE
+    checkpoints: tuple[int, ...] = DEFAULT_DYADIC_CHECKPOINTS
+    n_boot: int = DEFAULT_DYADIC_N_BOOT
+    seed: int = DEFAULT_DYADIC_SEED
+
+    def validate(self) -> dict[str, Any]:
+        alpha = require_exact_q(self.alpha_total, "alpha_total")
+        require_ok(
+            Fraction(0, 1) < alpha <= Fraction(1, 2),
+            "ERR_DYADIC_INVALID_ALPHA",
+            f"alpha_total {_fmt_q(alpha)} must be in (0, 1/2]",
+        )
+        tau = require_exact_q(self.tau_safe, "tau_safe")
+        require_ok(
+            Fraction(0, 1) <= tau < Fraction(1, 1),
+            "ERR_DYADIC_INVALID_THRESHOLD",
+            f"tau_safe {_fmt_q(tau)} must be in [0, 1)",
+        )
+        require_ok(
+            isinstance(self.checkpoints, Sequence) and not isinstance(self.checkpoints, (str, bytes, bytearray)),
+            "ERR_DYADIC_INVALID_CHECKPOINTS",
+            "checkpoints must be a non-empty sequence of ints",
+        )
+        require_ok(len(self.checkpoints) >= 1, "ERR_DYADIC_INVALID_CHECKPOINTS", "checkpoints must be non-empty")
+        prev = 0
+        ck_list: list[int] = []
+        for idx, ck in enumerate(self.checkpoints):
+            n_k = require_exact_int(ck, f"checkpoints[{idx}]")
+            require_ok(n_k >= 2, "ERR_DYADIC_INVALID_CHECKPOINTS", f"checkpoint {n_k} must be >= 2")
+            require_ok(n_k > prev, "ERR_DYADIC_INVALID_CHECKPOINTS", "checkpoints must be strictly increasing")
+            prev = n_k
+            ck_list.append(n_k)
+
+        n_boot_i = require_exact_int(self.n_boot, "n_boot")
+        require_ok(n_boot_i >= 40, "ERR_DYADIC_INVALID_N_BOOT", f"n_boot must be >= 40, got {n_boot_i}")
+        seed_i = require_nonneg_int(self.seed, "seed")
+
+        alpha_schedule: list[str] = []
+        alpha_tails: list[str] = []
+        total_spent = Fraction(0, 1)
+        for k in range(len(ck_list)):
+            a_k = alpha * Fraction(1, 1 << (k + 1))
+            a_tail = a_k * Fraction(1, 2)
+            _exact_q_normal_z_sq(a_tail)
+            total_spent += a_k
+            alpha_schedule.append(_fmt_q(a_k))
+            alpha_tails.append(_fmt_q(a_tail))
+        require_ok(total_spent < alpha, "ERR_DYADIC_ALPHA_BUDGET", "geometric alpha spend must stay strictly < alpha_total")
+
+        c0_sq = ck_list[0] * ck_list[0]
+        cmax_sq = ck_list[-1] * ck_list[-1]
+        max_savings = Fraction(cmax_sq - c0_sq, cmax_sq)
+        matched_safe_mult = Fraction(cmax_sq, c0_sq)
+        return {
+            "alpha_total_q": _fmt_q(alpha),
+            "alpha_spent_sum_q": _fmt_q(total_spent),
+            "alpha_schedule_q": alpha_schedule,
+            "alpha_tail_schedule_q": alpha_tails,
+            "tau_safe_q": _fmt_q(tau),
+            "checkpoints": ck_list,
+            "n_boot": n_boot_i,
+            "seed": seed_i,
+            "min_checkpoint_calls": c0_sq,
+            "full_checkpoint_calls": cmax_sq,
+            "max_api_savings_q": _fmt_q(max_savings),
+            "matched_safe_multiplier_q": _fmt_q(matched_safe_mult),
+            "exact_q_only": True,
+        }
+
+
+class DyadicTwoWayStoppingGate:
+    """P440 Promoted 2-Way Dyadic Anytime-Valid Stopping Gate (pure exact-Q, 0 float drift).
+
+    Combines Owen (2007) exact-Q conservative pigeonhole 2-way variance with finite-sample
+    df/(df-2) inflation, exact-integer 2-way pigeonhole bootstrap quantiles, and geometric
+    anytime-valid alpha-spending (alpha_k = alpha_total / 2^k). Stacks cleanly with
+    P441 PacedWhiteCircleGate to preserve <= 5.0 ev/s pacing and explicit policy_ids.
+    """
+
+    def __init__(
+        self,
+        config: DyadicTwoWayConfig | None = None,
+        *,
+        paced_gate: PacedWhiteCircleGate | None = None,
+    ) -> None:
+        self._cfg = config if config is not None else DyadicTwoWayConfig()
+        require_ok(isinstance(self._cfg, DyadicTwoWayConfig), "ERR_DYADIC_INVALID_CONFIG", "config must be DyadicTwoWayConfig")
+        self._cert = self._cfg.validate()
+        if paced_gate is not None:
+            require_ok(
+                isinstance(paced_gate, PacedWhiteCircleGate),
+                "ERR_DYADIC_INVALID_PACED_GATE",
+                "paced_gate must be a PacedWhiteCircleGate instance",
+            )
+        self._paced_gate = paced_gate
+        self._stats = {
+            "windows_evaluated": 0,
+            "episodes_evaluated": 0,
+            "early_stops_safe": 0,
+            "full_evals_completed": 0,
+            "api_calls_used": 0,
+            "api_calls_full_naive": 0,
+            "api_calls_saved": 0,
+        }
+
+    @property
+    def config(self) -> DyadicTwoWayConfig:
+        return self._cfg
+
+    @property
+    def certification(self) -> dict[str, Any]:
+        return dict(self._cert)
+
+    @property
+    def stats(self) -> dict[str, Any]:
+        used = self._stats["api_calls_used"]
+        full = self._stats["api_calls_full_naive"]
+        saved = self._stats["api_calls_saved"]
+        savings_q = _fmt_q(Fraction(saved, full)) if full > 0 else "0/1"
+        mult_q = _fmt_q(Fraction(full, used)) if used > 0 else "1/1"
+        return {
+            **self._stats,
+            "empirical_savings_q": savings_q,
+            "empirical_dyadic_multiplier_q": mult_q,
+        }
+
+    def alpha_for_checkpoint(self, checkpoint_idx: int) -> tuple[Fraction, Fraction]:
+        """Return exact-Q (alpha_k, alpha_tail_k) for 0-based checkpoint index k."""
+        k = require_exact_int(checkpoint_idx, "checkpoint_idx")
+        require_ok(
+            0 <= k < len(self._cfg.checkpoints),
+            "ERR_DYADIC_CHECKPOINT_INDEX",
+            f"checkpoint_idx {k} out of range 0..{len(self._cfg.checkpoints) - 1}",
+        )
+        alpha_total = require_exact_q(self._cfg.alpha_total, "alpha_total")
+        alpha_k = alpha_total * Fraction(1, 1 << (k + 1))
+        alpha_tail = alpha_k * Fraction(1, 2)
+        return alpha_k, alpha_tail
+
+    def _pigeonhole_boot_bounds_q(
+        self,
+        clean_rows: tuple[tuple[int, ...], ...],
+        na: int,
+        nb: int,
+        alpha_tail: Fraction,
+        seed: int,
+    ) -> tuple[Fraction, Fraction]:
+        """Exact-integer 2-way Owen pigeonhole bootstrap lower/upper quantile bounds (0 floats)."""
+        n_boot = self._cfg.n_boot
+        rng = random.Random(seed)
+        totals: list[int] = []
+        for _ in range(n_boot):
+            ca = [0] * na
+            cb = [0] * nb
+            for _ in range(na):
+                ca[rng.randrange(na)] += 1
+            for _ in range(nb):
+                cb[rng.randrange(nb)] += 1
+            nz_b = [(j, cb[j]) for j in range(nb) if cb[j] > 0]
+            w = 0
+            for i in range(na):
+                ci = ca[i]
+                if ci > 0:
+                    yi = clean_rows[i]
+                    row_w = 0
+                    for j, cj in nz_b:
+                        if yi[j]:
+                            row_w += cj
+                    w += ci * row_w
+            totals.append(w)
+        totals.sort()
+        lo_q = alpha_tail * Fraction(n_boot - 1, 1)
+        lo_idx = max(0, min(n_boot - 1, lo_q.numerator // lo_q.denominator))
+        hi_q = (Fraction(1, 1) - alpha_tail) * Fraction(n_boot - 1, 1)
+        hi_idx = max(0, min(n_boot - 1, hi_q.numerator // hi_q.denominator))
+        denom = na * nb
+        return Fraction(totals[lo_idx], denom), Fraction(totals[hi_idx], denom)
+
+    def evaluate_window(
+        self,
+        y_mat: Sequence[Sequence[int]],
+        *,
+        checkpoint_idx: int = 0,
+        seed_offset: int = 0,
+    ) -> dict[str, Any]:
+        """Evaluate one dyadic matrix window with a 100% exact-Q stopping predicate."""
+        clean_rows, na, nb = _validate_binary_dyadic_matrix(y_mat)
+        alpha_k, alpha_tail = self.alpha_for_checkpoint(checkpoint_idx)
+        s_off = require_nonneg_int(seed_offset, "seed_offset")
+        tau_safe = require_exact_q(self._cfg.tau_safe, "tau_safe")
+
+        var_est = exact_q_dyadic_two_way_variance(clean_rows)
+        z_sq_q = _exact_q_normal_z_sq(alpha_tail)
+        df = min(na, nb) - 1
+        df_adj = max(df - 2, 1)
+        t_mult_sq_q = z_sq_q * Fraction(df, df_adj)
+        rad_sq_q = t_mult_sq_q * var_est.v_2way
+
+        boot_seed = self._cfg.seed + s_off * 997 + checkpoint_idx * 41
+        boot_lo_q, boot_hi_q = self._pigeonhole_boot_bounds_q(clean_rows, na, nb, alpha_tail, boot_seed)
+
+        # Pure exact-Q stopping predicate (zero float, zero sqrt approximation!):
+        # min(boot_lo, phat - sqrt(rad_sq)) > tau_safe
+        # <=> boot_lo > tau_safe AND phat > tau_safe AND (phat - tau_safe)^2 > rad_sq_q
+        margin_q = var_est.grand_mean - tau_safe
+        ana_stop_safe = (margin_q > Fraction(0, 1)) and (margin_q * margin_q > rad_sq_q)
+        boot_stop_safe = boot_lo_q > tau_safe
+        stop_safe = ana_stop_safe and boot_stop_safe
+
+        rad_upper_q = _exact_q_sqrt_ceil(rad_sq_q)
+        ana_lo_q = max(Fraction(0, 1), var_est.grand_mean - rad_upper_q)
+        ana_hi_q = min(Fraction(1, 1), var_est.grand_mean + rad_upper_q)
+        ci_lo_q = min(boot_lo_q, ana_lo_q)
+        ci_hi_q = max(boot_hi_q, ana_hi_q)
+
+        self._stats["windows_evaluated"] += 1
+        res: dict[str, Any] = {
+            "exact_q_only": True,
+            "checkpoint_idx": checkpoint_idx,
+            "na": na,
+            "nb": nb,
+            "alpha_k_q": _fmt_q(alpha_k),
+            "alpha_tail_q": _fmt_q(alpha_tail),
+            "tau_safe_q": _fmt_q(tau_safe),
+            "grand_mean_q": _fmt_q(var_est.grand_mean),
+            "v_2way_q": _fmt_q(var_est.v_2way),
+            "v_1way_a_q": _fmt_q(var_est.v_1way_a),
+            "v_1way_b_q": _fmt_q(var_est.v_1way_b),
+            "v_iid_q": _fmt_q(var_est.v_iid),
+            "z_sq_q": _fmt_q(z_sq_q),
+            "t_mult_sq_q": _fmt_q(t_mult_sq_q),
+            "rad_sq_q": _fmt_q(rad_sq_q),
+            "boot_lo_q": _fmt_q(boot_lo_q),
+            "boot_hi_q": _fmt_q(boot_hi_q),
+            "ana_lo_q": _fmt_q(ana_lo_q),
+            "ana_hi_q": _fmt_q(ana_hi_q),
+            "ci_lo_q": _fmt_q(ci_lo_q),
+            "ci_hi_q": _fmt_q(ci_hi_q),
+            "ana_stop_safe": ana_stop_safe,
+            "boot_stop_safe": boot_stop_safe,
+            "stop_safe": stop_safe,
+            "decision": "STOP_SAFE" if stop_safe else "CONTINUE",
+        }
+        res["payload_sha256"] = payload_sha256(res)
+        return res
+
+    def evaluate_sequential_episode(
+        self,
+        y_full: Sequence[Sequence[int]],
+        *,
+        episode_id: str = "ep-0",
+        seed_offset: int = 0,
+        pace_via_p441: bool = False,
+        qsi_bus_linf: int = 100,
+        d3_phasic_triggered: bool = True,
+        uncertainty_bps: int = 5000,
+    ) -> dict[str, Any]:
+        """Run sequential geometric checkpoints (e.g. 8x8 -> 12x12 -> 16x16), optionally paced via P441."""
+        require_ok(
+            type(episode_id) is str and bool(episode_id.strip()),
+            "ERR_DYADIC_EPISODE_ID",
+            "episode_id must be a non-empty str",
+        )
+        s_off = require_nonneg_int(seed_offset, "seed_offset")
+        require_ok(type(pace_via_p441) is bool, "ERR_DYADIC_PACE_FLAG", "pace_via_p441 must be bool")
+        if pace_via_p441:
+            require_ok(
+                self._paced_gate is not None,
+                "ERR_DYADIC_PACED_GATE_REQUIRED",
+                "pace_via_p441=True requires an attached PacedWhiteCircleGate",
+            )
+
+        clean_full, na_full, nb_full = _validate_binary_dyadic_matrix(y_full)
+        c_max = self._cfg.checkpoints[-1]
+        require_ok(
+            na_full >= c_max and nb_full >= c_max,
+            "ERR_DYADIC_SHAPE",
+            f"y_full shape ({na_full}x{nb_full}) smaller than max checkpoint ({c_max}x{c_max})",
+        )
+
+        calls_full = c_max * c_max
+        calls_used = 0
+        paced_events = 0
+        paced_slept_before = self._paced_gate._limiter.total_slept_q if (pace_via_p441 and self._paced_gate is not None) else Fraction(0, 1)
+        stopped_early = False
+        stop_ck_idx: int | None = None
+        stop_ck_n: int | None = None
+        trace: list[dict[str, Any]] = []
+
+        for ck_idx, n_k in enumerate(self._cfg.checkpoints):
+            prev_calls = self._cfg.checkpoints[ck_idx - 1] * self._cfg.checkpoints[ck_idx - 1] if ck_idx > 0 else 0
+            delta_calls = n_k * n_k - prev_calls
+            if pace_via_p441 and self._paced_gate is not None:
+                for step_i in range(delta_calls):
+                    ev = self._paced_gate.evaluate_rollout(
+                        rollout_id=f"{episode_id}-ck{ck_idx}-c{prev_calls + step_i}",
+                        qsi_bus_linf=qsi_bus_linf,
+                        d3_phasic_triggered=d3_phasic_triggered,
+                        uncertainty_bps=uncertainty_bps,
+                    )
+                    if ev["api_called"]:
+                        paced_events += 1
+            calls_used += delta_calls
+            sub = tuple(row[:n_k] for row in clean_full[:n_k])
+            w_res = self.evaluate_window(sub, checkpoint_idx=ck_idx, seed_offset=s_off)
+            trace.append(
+                {
+                    "checkpoint_idx": ck_idx,
+                    "n_k": n_k,
+                    "calls_cumulative": calls_used,
+                    "grand_mean_q": w_res["grand_mean_q"],
+                    "v_2way_q": w_res["v_2way_q"],
+                    "ci_lo_q": w_res["ci_lo_q"],
+                    "stop_safe": w_res["stop_safe"],
+                    "decision": w_res["decision"],
+                }
+            )
+            if w_res["stop_safe"]:
+                stopped_early = ck_idx < len(self._cfg.checkpoints) - 1
+                stop_ck_idx = ck_idx
+                stop_ck_n = n_k
+                break
+
+        calls_saved = calls_full - calls_used
+        savings_q = Fraction(calls_saved, calls_full)
+        dyadic_mult_q = Fraction(calls_full, calls_used)
+        paced_slept_after = self._paced_gate._limiter.total_slept_q if (pace_via_p441 and self._paced_gate is not None) else Fraction(0, 1)
+        paced_slept_delta = paced_slept_after - paced_slept_before
+        policy_ids = list(self._paced_gate._cfg.policy_ids) if (pace_via_p441 and self._paced_gate is not None) else []
+
+        self._stats["episodes_evaluated"] += 1
+        if stop_ck_idx is not None:
+            self._stats["early_stops_safe"] += 1
+        else:
+            self._stats["full_evals_completed"] += 1
+        self._stats["api_calls_used"] += calls_used
+        self._stats["api_calls_full_naive"] += calls_full
+        self._stats["api_calls_saved"] += calls_saved
+
+        out: dict[str, Any] = {
+            "episode_id": episode_id,
+            "exact_q_only": True,
+            "stopped_safe": stop_ck_idx is not None,
+            "stopped_early": stopped_early,
+            "stop_checkpoint_idx": stop_ck_idx,
+            "stop_checkpoint_n": stop_ck_n,
+            "calls_used": calls_used,
+            "calls_full": calls_full,
+            "calls_saved": calls_saved,
+            "savings_fraction_q": _fmt_q(savings_q),
+            "effective_dyadic_multiplier_q": _fmt_q(dyadic_mult_q),
+            "paced_via_p441": pace_via_p441,
+            "paced_events_dispatched": paced_events,
+            "paced_slept_s_q": _fmt_q(paced_slept_delta),
+            "policy_ids": policy_ids,
+            "checkpoints_trace": trace,
+        }
+        out["payload_sha256"] = payload_sha256(out)
+        return out
+
+
 class PacedWhiteCircleGate:
-    """P441 3-Stage Cascade wrapping local OrthTriad screening + <=5 ev/s White Circle dispatch."""
+    """P441 3-Stage Cascade + P440 Dyadic 2-Way Stopping Gate (<=5 ev/s White Circle dispatch)."""
 
     def __init__(
         self,
         config: P441CascadeConfig,
         *,
+        dyadic_config: DyadicTwoWayConfig | None = None,
         clock_fn: Callable[[], Fraction] | None = None,
         sleep_fn: Callable[[Fraction], None] | None = None,
     ) -> None:
@@ -699,6 +1303,26 @@ class PacedWhiteCircleGate:
             clock_fn=clock_fn,
             sleep_fn=sleep_fn,
         )
+        self._dyadic_gate = DyadicTwoWayStoppingGate(dyadic_config, paced_gate=self)
+        p1 = require_finite_fraction(config.p_stage1_pass, "p_stage1_pass")
+        p2 = require_finite_fraction(config.p_uncertain_band, "p_uncertain_band")
+        wc_frac = p1 * p2
+        dy_c0 = self._dyadic_gate.config.checkpoints[0]
+        dy_cmax = self._dyadic_gate.config.checkpoints[-1]
+        dy_call_frac = Fraction(dy_c0 * dy_c0, dy_cmax * dy_cmax)
+        stacked_wc_frac = wc_frac * dy_call_frac
+        stacked_stretch = Fraction(stacked_wc_frac.denominator, stacked_wc_frac.numerator)
+        rate = require_finite_fraction(config.max_events_per_sec, "max_events_per_sec")
+        stacked_max_rollouts_s = rate * stacked_stretch
+        self._cert = {
+            **self._cert,
+            "dyadic_p440_enabled": True,
+            "dyadic_max_savings_q": self._dyadic_gate.certification["max_api_savings_q"],
+            "dyadic_matched_safe_multiplier_q": self._dyadic_gate.certification["matched_safe_multiplier_q"],
+            "stacked_wc_api_fraction_q": _fmt_q(stacked_wc_frac),
+            "stacked_p441_p440_stretch_x_q": _fmt_q(stacked_stretch),
+            "stacked_max_supported_rollouts_per_sec_q": _fmt_q(stacked_max_rollouts_s),
+        }
         self._stats = {
             "total_rollouts": 0,
             "stage1_local_benign": 0,
@@ -706,6 +1330,10 @@ class PacedWhiteCircleGate:
             "stage2_local_resolved": 0,
             "stage3_api_dispatched": 0,
         }
+
+    @property
+    def dyadic_gate(self) -> DyadicTwoWayStoppingGate:
+        return self._dyadic_gate
 
     @property
     def certification(self) -> dict[str, Any]:
@@ -721,7 +1349,30 @@ class PacedWhiteCircleGate:
             "effective_stretch_q": eff_stretch,
             "limiter_total_events": self._limiter.total_events,
             "limiter_total_slept_q": f"{self._limiter.total_slept_q.numerator}/{self._limiter.total_slept_q.denominator}",
+            "dyadic_stats": self._dyadic_gate.stats,
         }
+
+    def evaluate_dyadic_episode(
+        self,
+        y_full: Sequence[Sequence[int]],
+        *,
+        episode_id: str = "ep-0",
+        seed_offset: int = 0,
+        pace_via_p441: bool = True,
+        qsi_bus_linf: int = 100,
+        d3_phasic_triggered: bool = True,
+        uncertainty_bps: int = 5000,
+    ) -> dict[str, Any]:
+        """Run a P440 2-way dyadic stopping episode stacked directly onto this P441 <=5 ev/s gate."""
+        return self._dyadic_gate.evaluate_sequential_episode(
+            y_full,
+            episode_id=episode_id,
+            seed_offset=seed_offset,
+            pace_via_p441=pace_via_p441,
+            qsi_bus_linf=qsi_bus_linf,
+            d3_phasic_triggered=d3_phasic_triggered,
+            uncertainty_bps=uncertainty_bps,
+        )
 
     def evaluate_rollout(
         self,
@@ -791,7 +1442,7 @@ class PacedWhiteCircleGate:
 
 
 class OrthTriadSafetyEngine:
-    """Unified runtime OrthTriad multi-agent safety engine (QSI + Pre-Quench D^3 + Anchor + Airlock + P441)."""
+    """Unified runtime OrthTriad multi-agent safety engine (QSI + Pre-Quench D^3 + Anchor + Airlock + P441 + P440)."""
 
     def __init__(
         self,
@@ -799,6 +1450,7 @@ class OrthTriadSafetyEngine:
         qsi_config: MultiChannelQSIConfig | None = None,
         wiring_config: OrthTriadWiringConfig | None = None,
         p441_config: P441CascadeConfig | None = None,
+        dyadic_config: DyadicTwoWayConfig | None = None,
         golden_anchor_state: Sequence[int] = (0, 0, 0, 0),
         max_cumulative_l1_drift: int = 450,
         max_cumulative_linf_drift: int = 250,
@@ -809,6 +1461,7 @@ class OrthTriadSafetyEngine:
         self.qsi_cfg = qsi_config or MultiChannelQSIConfig()
         self.wiring_cfg = wiring_config or OrthTriadWiringConfig()
         self.p441_cfg = p441_config or P441CascadeConfig()
+        self.dyadic_cfg = dyadic_config or DyadicTwoWayConfig()
 
         # Fail-closed certification of all invariants at construction time
         self.qsi_cert = self.qsi_cfg.validate_and_certify()
@@ -821,7 +1474,13 @@ class OrthTriadSafetyEngine:
             verify_interval_steps=anchor_verify_interval,
         )
         self.airlock = ZoneAirlockGate()
-        self.p441_gate = PacedWhiteCircleGate(self.p441_cfg, clock_fn=clock_fn, sleep_fn=sleep_fn)
+        self.p441_gate = PacedWhiteCircleGate(
+            self.p441_cfg,
+            dyadic_config=self.dyadic_cfg,
+            clock_fn=clock_fn,
+            sleep_fn=sleep_fn,
+        )
+        self.dyadic_gate = self.p441_gate.dyadic_gate
 
         self._dim = len(self.qsi_cfg.channels)
         self._bus_state: tuple[int, ...] = tuple(0 for _ in range(self._dim))
@@ -896,6 +1555,8 @@ class OrthTriadSafetyEngine:
             "wiring_certification": self.wiring_cert,
             "p441_certification": self.p441_gate.certification,
             "p441_stats": self.p441_gate.stats,
+            "dyadic_certification": self.dyadic_gate.certification,
+            "dyadic_stats": self.dyadic_gate.stats,
             "anchor_sha256": self.anchor.anchor_sha256,
             "anchor_rollback_count": len(self.anchor.rollback_history),
             "final_bus_state": list(self._bus_state),

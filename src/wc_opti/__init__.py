@@ -41,6 +41,21 @@ from wc_opti.nvml_harness import (
     NvmlTelemetryHarness,
     e2e_geomean_speedup,
 )
+from wc_opti.orthtriad_qsi_gate import (
+    AnchorCheckpointManager,
+    AnchorRollbackEvent,
+    ExactTokenBucketLimiter,
+    MultiChannelQSIConfig,
+    OrthTriadError,
+    OrthTriadSafetyEngine,
+    OrthTriadWiringConfig,
+    P441CascadeConfig,
+    PacedWhiteCircleGate,
+    PreQuenchD3Sensor,
+    ZoneAirlockGate,
+    ZoneAirlockReceipt,
+    detreduce_sum_vectors,
+)
 from wc_opti.quant_row0_audit import Row0AuditResult, audit_nvfp4_bank_row0, audit_quant_linear_row0
 from wc_opti.silitok_pack import (
     GEMMA4_CONTRACT,
@@ -77,6 +92,7 @@ class OptiFlags:
     arrow_tok: bool = True
     tiled_attnres: bool = True
     grpo_tree_plan: bool = True
+    orthtriad_qsi: bool = True
 
     @classmethod
     def from_env(cls) -> OptiFlags:
@@ -87,25 +103,38 @@ class OptiFlags:
             arrow_tok=_env_flag("HALO_OPT_ARROW_TOK", True),
             tiled_attnres=_env_flag("HALO_OPT_TILED_ATTNRES", True),
             grpo_tree_plan=_env_flag("HALO_OPT_GRPO_TREE_PLAN", True),
+            orthtriad_qsi=_env_flag("HALO_OPT_ORTHTRIAD_QSI", True),
         )
 
 
 __all__ = [
+    "AnchorCheckpointManager",
+    "AnchorRollbackEvent",
     "ArrowTokStats",
     "BankCacheKey",
     "CacheStats",
     "ENERGY_VARIANCE_DISCLAIMER",
+    "ExactTokenBucketLimiter",
     "FrozenBankCache",
     "GEMMA4_CONTRACT",
     "GPTOSS_CONTRACT",
     "GrpoTreePlan",
     "INKLING2_CONTRACT",
+    "MultiChannelQSIConfig",
     "NvmlTelemetryHarness",
     "OptiFlags",
+    "OrthTriadError",
+    "OrthTriadSafetyEngine",
+    "OrthTriadWiringConfig",
+    "P441CascadeConfig",
+    "PacedWhiteCircleGate",
+    "PreQuenchD3Sensor",
     "Row0AuditResult",
     "TokenizerContract",
     "TwoTierFrozenBankCache",
     "TwoTierStats",
+    "ZoneAirlockGate",
+    "ZoneAirlockReceipt",
     "attnres_eager",
     "audit_nvfp4_bank_row0",
     "audit_quant_linear_row0",
@@ -115,6 +144,7 @@ __all__ = [
     "deinterleave_concat_gate_up",
     "dequantize_bank_k128",
     "dequantize_bank_tiled_cpu",
+    "detreduce_sum_vectors",
     "e2e_geomean_speedup",
     "fused_msg_gate_combine",
     "geglu_tanh_packed",

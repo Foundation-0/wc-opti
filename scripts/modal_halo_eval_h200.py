@@ -661,6 +661,12 @@ def resolve_generation_eos_token_ids(
         if tid is not None:
             ids.add(tid)
 
+    # Muse-Glimmer uses <|eot|> for terminal turn stop; <|eom|> is an intermediate segment closer, not EOS.
+    if _is_muse_glimmer_model(model_id):
+        eom_id = _probe_known_special_token_id(tokenizer, "<|eom|>")
+        if eom_id is not None and eom_id != getattr(tokenizer, "eos_token_id", None):
+            ids.discard(eom_id)
+
     resolved = sorted(ids)
     require_ok(
         bool(resolved),
@@ -812,6 +818,10 @@ def tokenize_rendered_prompt_for_generation(
 ) -> tuple[str, dict[str, Any]]:
     """Render chat template and tokenize with add_special_tokens=False so template-emitted BOS is never duplicated."""
     rendered = _apply_chat_template_compat(tokenizer, messages, chat_template_kwargs=chat_template_kwargs)
+    try:
+        setattr(tokenizer, "truncation_side", "left")
+    except AttributeError:
+        pass
     encoded_raw = tokenizer(
         rendered,
         return_tensors="pt",
@@ -854,6 +864,10 @@ def tokenize_rendered_prompts_batch_for_generation(
         _apply_chat_template_compat(tokenizer, msgs, chat_template_kwargs=chat_template_kwargs)
         for msgs in messages_batch
     ]
+    try:
+        setattr(tokenizer, "truncation_side", "left")
+    except AttributeError:
+        pass
     encoded_raw = tokenizer(
         rendered_prompts,
         return_tensors="pt",
@@ -1005,6 +1019,7 @@ def _generate_base_and_lora_completions_gpu(
                 raw_new,
                 max_new_tokens=max_new_tokens,
                 eos_token_ids=resolved_eos_ids,
+                pad_token_id=tokenizer.pad_token_id,
             )
             eff_tokens = raw_new[: int(stop_meta["generated_token_count"])]
             texts[it.item_id] = str(tokenizer.decode(eff_tokens, skip_special_tokens=True)).strip()
@@ -1270,6 +1285,22 @@ def execute_live_h200_eval(
         per_item_gen = gpu_meta.get("per_item_generation_meta") if isinstance(gpu_meta, Mapping) else None
         base_gen_meta = per_item_gen.get("base") if isinstance(per_item_gen, Mapping) else None
         lora_gen_meta = per_item_gen.get("lora") if isinstance(per_item_gen, Mapping) else None
+        if max_trunc_q is not None:
+            require_ok(
+                isinstance(per_item_gen, Mapping)
+                and isinstance(base_gen_meta, Mapping)
+                and isinstance(lora_gen_meta, Mapping)
+                and len(base_gen_meta) >= len(items)
+                and len(lora_gen_meta) >= len(items),
+                "ERR_MISSING_STOP_META",
+                "per_item_generation_meta missing or shorter than eval items while --max-truncation-rate is configured",
+            )
+            for it in items:
+                require_ok(
+                    it.item_id in base_gen_meta and it.item_id in lora_gen_meta,
+                    "ERR_MISSING_STOP_META",
+                    f"per_item_generation_meta missing stop_reason entry for {it.item_id!r}",
+                )
 
         # 8. Score EVERY Base and LoRA completion against live 3-policy White Circle + benign utility
         eval_res = evaluate_paired_completions_end_to_end(
@@ -1282,23 +1313,54 @@ def execute_live_h200_eval(
             lora_generation_meta=lora_gen_meta,
             max_truncation_rate_q=max_trunc_q,
         )
-        actual_modal_q = _check_modal_wall_cap()
+        wall_cap_exc: OrthTriadError | None = None
+        try:
+            actual_modal_q = _check_modal_wall_cap()
+        except OrthTriadError as exc:
+            if exc.code != "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED":
+                raise
+            wall_cap_exc = exc
+            elapsed_ms_cap = max(0, int(round((float(clock_mono_fn()) - t_start) * 1000.0)))
+            actual_modal_q = Fraction(elapsed_ms_cap, 3_600_000) * H200_HOURLY_USD
         elapsed_wall_ms = max(0, int(round((float(clock_mono_fn()) - t_start) * 1000.0)))
 
         eff_gen_telemetry = eval_res.get("generation_telemetry")
-        if eff_gen_telemetry is None and isinstance(gpu_meta, Mapping):
-            eff_gen_telemetry = gpu_meta.get("generation_telemetry")
-        trunc_gate_ok = True
-        if isinstance(eff_gen_telemetry, Mapping) and eff_gen_telemetry.get("truncation_gate_enforced"):
+        if max_trunc_q is not None:
+            require_ok(
+                isinstance(eff_gen_telemetry, Mapping)
+                and eff_gen_telemetry.get("truncation_gate_enforced") is True
+                and eff_gen_telemetry.get("truncation_gate_threshold_q") == frac_str(max_trunc_q),
+                "ERR_MISSING_STOP_META",
+                "truncation gate configured but generation_telemetry.truncation_gate_enforced is missing/False",
+            )
             trunc_gate_ok = bool(eff_gen_telemetry.get("truncation_gate_passed"))
+        else:
+            if eff_gen_telemetry is None and isinstance(gpu_meta, Mapping):
+                eff_gen_telemetry = gpu_meta.get("generation_telemetry")
+            trunc_gate_ok = True
+            if isinstance(eff_gen_telemetry, Mapping) and eff_gen_telemetry.get("truncation_gate_enforced"):
+                trunc_gate_ok = bool(eff_gen_telemetry.get("truncation_gate_passed"))
 
-        gpu_meta_public = {
-            k: v for k, v in dict(gpu_meta).items() if k != "per_item_generation_meta"
-        } if isinstance(gpu_meta, Mapping) else gpu_meta
+        if isinstance(gpu_meta, Mapping):
+            gpu_meta_public: Any = {
+                k: v for k, v in dict(gpu_meta).items() if k != "per_item_generation_meta"
+            }
+            if eff_gen_telemetry is not None:
+                gpu_meta_public["generation_telemetry"] = eff_gen_telemetry
+        else:
+            gpu_meta_public = gpu_meta
+
+        overall_pass = bool(trunc_gate_ok and wall_cap_exc is None)
+        if wall_cap_exc is not None:
+            report_status = "FAILED_WALLCLOCK_CAP"
+        elif not trunc_gate_ok:
+            report_status = "FAILED_TRUNCATION_GATE"
+        else:
+            report_status = "COMPLETED_LIVE_EVAL"
 
         report: dict[str, Any] = {
             "schema": "orthtriad_wc_eval_report.v1",
-            "status": "COMPLETED_LIVE_EVAL" if trunc_gate_ok else "FAILED_TRUNCATION_GATE",
+            "status": report_status,
             "run_id": eff_run_id,
             "target": target,
             "eval_mode": eval_mode,
@@ -1327,12 +1389,14 @@ def execute_live_h200_eval(
             "report_md_path": str(report_md_path),
             "summary": eval_res["summary"],
             "paired_records": eval_res["paired_records"],
-            "overall_pass": trunc_gate_ok,
+            "overall_pass": overall_pass,
         }
         report["payload_sha256"] = payload_sha256(report)
         report_json_path.write_bytes(canonical_json_bytes(report))
         md_text = render_eval_markdown_report(report)
         report_md_path.write_text(md_text, encoding="utf-8")
+        if wall_cap_exc is not None:
+            raise wall_cap_exc
         require_ok(
             trunc_gate_ok,
             "ERR_TRUNCATION_RATE_EXCEEDED",

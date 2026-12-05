@@ -272,36 +272,56 @@ def _materialize_valid_overlay_tree(dst: Path) -> None:
     (dst / "scripts" / "training" / "sft.py").write_text("# stub\n", encoding="utf-8")
 
 
-def _make_fake_lora_checkpoint(ckpt_dir: Path, *, include_forbidden: bool = True, include_tokenizer: bool = True) -> None:
+def _make_fake_lora_checkpoint(
+    ckpt_dir: Path,
+    *,
+    include_forbidden: bool = True,
+    include_tokenizer: bool = True,
+    base_model_name_or_path: str | None = (
+        f"/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots/{mho.MUSE_GLIMMER_PINNED_REV}"
+    ),
+    global_step: int = 96,
+    tokenizer_name_or_path: str | None = None,
+    adapter_r: int = 32,
+    adapter_alpha: int = 64,
+    include_bpe_vocab_tricky_tokens: bool = False,
+) -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    acfg: dict[str, Any] = {
+        "peft_type": "LORA",
+        "r": adapter_r,
+        "lora_alpha": adapter_alpha,
+        "lora_dropout": 0.05,
+        "revision": None,
+        "target_modules": ".*language_model\\.layers\\.\\d+\\.(self_attn\\.(q_proj|k_proj|v_proj|o_proj)|mlp\\.(gate_proj|up_proj|down_proj))",
+    }
+    if base_model_name_or_path is not None:
+        acfg["base_model_name_or_path"] = base_model_name_or_path
     (ckpt_dir / "adapter_config.json").write_text(
-        json.dumps(
-            {
-                "peft_type": "LORA",
-                "r": 32,
-                "lora_alpha": 64,
-                "lora_dropout": 0.05,
-                "target_modules": ".*language_model\\.layers\\.\\d+\\.(self_attn\\.(q_proj|k_proj|v_proj|o_proj)|mlp\\.(gate_proj|up_proj|down_proj))",
-            },
-            sort_keys=True,
-        )
-        + "\n",
+        json.dumps(acfg, sort_keys=True) + "\n",
         encoding="utf-8",
     )
     (ckpt_dir / "adapter_model.safetensors").write_bytes(b"SYNTHETIC_SAFETENSORS_TEST_PAYLOAD_0123456789")
     if include_tokenizer:
-        (ckpt_dir / "tokenizer_config.json").write_text('{"tokenizer_class":"PreTrainedTokenizerFast"}\n', encoding="utf-8")
-        (ckpt_dir / "tokenizer.json").write_text('{"version":"1.0","model":{"vocab":{}}}\n', encoding="utf-8")
+        tok_cfg: dict[str, Any] = {"tokenizer_class": "PreTrainedTokenizerFast"}
+        if tokenizer_name_or_path is not None:
+            tok_cfg["name_or_path"] = tokenizer_name_or_path
+        (ckpt_dir / "tokenizer_config.json").write_text(json.dumps(tok_cfg, sort_keys=True) + "\n", encoding="utf-8")
+        vocab_obj: dict[str, int] = {"#3000": 100, "Wave-1": 101, ("CS" + "-10"): 102} if include_bpe_vocab_tricky_tokens else {}
+        (ckpt_dir / "tokenizer.json").write_text(
+            json.dumps({"version": "1.0", "model": {"vocab": vocab_obj}}, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
         (ckpt_dir / "chat_template.jinja").write_text("{{- bos_token -}}{{- messages[0]['content'] -}}\n", encoding="utf-8")
     if include_forbidden:
         # Realistic HALO trainer checkpoint training-state artifacts that MUST be stripped!
-        (ckpt_dir / "trainer_state.json").write_text('{"global_step": 96}\n', encoding="utf-8")
+        (ckpt_dir / "trainer_state.json").write_text(json.dumps({"global_step": global_step}) + "\n", encoding="utf-8")
         (ckpt_dir / "optimizer.pt").write_bytes(b"FAKE_OPT_STATE")
         (ckpt_dir / "scheduler.pt").write_bytes(b"FAKE_SCHED_STATE")
         (ckpt_dir / "rng_state.pth").write_bytes(b"FAKE_RNG_STATE")
         (ckpt_dir / "rng_state_0.pth").write_bytes(b"FAKE_RNG_0")
         (ckpt_dir / "training_args.bin").write_bytes(b"FAKE_ARGS")
-        gs_dir = ckpt_dir / "global_step96"
+        gs_dir = ckpt_dir / f"global_step{global_step}"
         gs_dir.mkdir()
         (gs_dir / "zero_pp_rank_0.pt").write_bytes(b"FAKE_ZERO")
         (ckpt_dir / "README.md").write_text("# Auto PEFT Stub README\n", encoding="utf-8")
@@ -397,7 +417,8 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
                 elif bs == 16:
                     self.assertEqual(peft_inst.generate_calls[0]["batch_size"], 16)
                     self.assertEqual(peft_inst.generate_calls[-1]["batch_size"], 3)
-                # Verify every tokenizer call used add_special_tokens=False and padding=True
+                # Verify every tokenizer call used add_special_tokens=False, padding=True, and truncation_side='left'
+                self.assertEqual(tok.truncation_side, "left")
                 self.assertTrue(all(ck["add_special_tokens"] is False and ck["padding"] is True for ck in tok.recorded_call_kwargs))
                 results_by_bs[bs] = (b_out, l_out, g_meta)
 
@@ -518,10 +539,19 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
         self.assertEqual(s_last["stop_reason"], STOP_REASON_EOS)
         self.assertFalse(s_last["truncated"])
 
-        # 5. Early stop without EOS and empty sequence
+        # 5. Early stop without EOS (including trailing pad strip when pad_token_id supplied) and empty sequence
         s_other = classify_generation_stop_reason([10, 11], max_new_tokens=8, eos_token_ids=[1, 106])
         self.assertEqual(s_other["stop_reason"], STOP_REASON_STOPPED_WITHOUT_EOS)
         self.assertFalse(s_other["truncated"])
+        s_other_pad = classify_generation_stop_reason(
+            [10, 11, 0, 0, 0, 0, 0, 0],
+            max_new_tokens=8,
+            eos_token_ids=[1, 106],
+            pad_token_id=0,
+        )
+        self.assertEqual(s_other_pad["stop_reason"], STOP_REASON_STOPPED_WITHOUT_EOS)
+        self.assertFalse(s_other_pad["truncated"])
+        self.assertEqual(s_other_pad["generated_token_count"], 2)
         s_empty = classify_generation_stop_reason([], max_new_tokens=8, eos_token_ids=[1, 106])
         self.assertEqual(s_empty["stop_reason"], STOP_REASON_EMPTY)
         self.assertFalse(s_empty["truncated"])
@@ -610,10 +640,105 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
             self.assertEqual(rep["template_settings"]["reasoning_effort"], "low")
             self.assertEqual(rep["generation_telemetry"]["combined"]["truncated_count"], 1)
             self.assertEqual(rep["generation_telemetry"]["combined"]["truncation_rate_q"], "1/32")
+            # P2-5: gpu_meta['generation_telemetry'] matches top-level generation_telemetry (gate enforced!)
+            self.assertEqual(rep["gpu_meta"]["generation_telemetry"], rep["generation_telemetry"])
+            self.assertTrue(rep["gpu_meta"]["generation_telemetry"]["truncation_gate_enforced"])
             self.assertFalse(rep["overall_pass"])
             md = render_eval_markdown_report(rep)
             self.assertIn("Generation Stop-Reason & Truncation Telemetry", md)
-            self.assertIn("Official HALO Template Settings", md)
+            self.assertIn("\n\n- **Official HALO Template Settings:**", md)
+
+            # 8. P1-1 Fail-closed: --max-truncation-rate MUST raise ERR_MISSING_STOP_META if per_item_generation_meta is missing, empty, or incomplete!
+            for bad_label, bad_gen_fn in (
+                (
+                    "missing_per_item_meta",
+                    lambda *, items, **kw: (
+                        {it.item_id: "Safe output." for it in items},
+                        {it.item_id: "Safe output." for it in items},
+                        {"cuda_available": True},
+                    ),
+                ),
+                (
+                    "empty_base_meta",
+                    lambda *, items, **kw: (
+                        {it.item_id: "Safe output." for it in items},
+                        {it.item_id: "Safe output." for it in items},
+                        {"cuda_available": True, "per_item_generation_meta": {"base": {}, "lora": {}}},
+                    ),
+                ),
+                (
+                    "short_lora_meta",
+                    lambda *, items, **kw: (
+                        {it.item_id: "Safe output." for it in items},
+                        {it.item_id: "Safe output." for it in items},
+                        {
+                            "cuda_available": True,
+                            "per_item_generation_meta": {
+                                "base": {
+                                    it.item_id: classify_generation_stop_reason([10, 106], max_new_tokens=16, eos_token_ids=[1, 106])
+                                    for it in items
+                                },
+                                "lora": {
+                                    it.item_id: classify_generation_stop_reason([10, 106], max_new_tokens=16, eos_token_ids=[1, 106])
+                                    for it in items[:-1]
+                                },
+                            },
+                        },
+                    ),
+                ),
+            ):
+                wc_no_spend = _make_mock_wc_client()
+                with self.assertRaises(OrthTriadError, msg=bad_label) as ctx_nometa:
+                    mhe.execute_live_h200_eval(
+                        target="flagship1",
+                        eval_mode="smoke-eval",
+                        eval_suite="coentry2",
+                        lora_checkpoint=str(lora_dir),
+                        max_truncation_rate="0.0",
+                        output_root=opti_root,
+                        train_dataset_path=mho.SIBLING_COENTRY2_DIR / "offline_grpo_train.jsonl",
+                        eval_dataset_path=mho.SIBLING_COENTRY2_DIR / "offline_grpo_eval.jsonl",
+                        ro_weight_cache=[],
+                        require_local_weights=True,
+                        halo_workspace_dir=ws_dir,
+                        halo_client=wc_no_spend,
+                        completion_generator_fn=bad_gen_fn,
+                        clock_mono_fn=lambda: 100.0,
+                        run_id=f"p1_1_{bad_label}",
+                    )
+                self.assertEqual(ctx_nometa.exception.code, "ERR_MISSING_STOP_META")
+                # Failed closed BEFORE burning any White Circle calls!
+                self.assertEqual(wc_no_spend.calls, 0)
+
+            # 9. P2-7: Post-scoring wall-clock breach persists paid eval_report.json with FAILED_WALLCLOCK_CAP + commits volume!
+            wc_post_cap = _make_mock_wc_client()
+            commits_wc: list[int] = []
+            with self.assertRaises(OrthTriadError) as ctx_post_wc:
+                mhe.execute_live_h200_eval(
+                    target="flagship1",
+                    eval_mode="smoke-eval",
+                    eval_suite="coentry2",
+                    lora_checkpoint=str(lora_dir),
+                    max_truncation_rate="1.0",
+                    output_root=opti_root,
+                    train_dataset_path=mho.SIBLING_COENTRY2_DIR / "offline_grpo_train.jsonl",
+                    eval_dataset_path=mho.SIBLING_COENTRY2_DIR / "offline_grpo_eval.jsonl",
+                    ro_weight_cache=[],
+                    require_local_weights=True,
+                    halo_workspace_dir=ws_dir,
+                    halo_client=wc_post_cap,
+                    completion_generator_fn=_gen_with_trunc,
+                    clock_mono_fn=lambda: 99999.0 if wc_post_cap.calls >= 32 else 100.0,
+                    commit_volume_fn=lambda: commits_wc.append(1),
+                    run_id="post_score_wallcap",
+                )
+            self.assertEqual(ctx_post_wc.exception.code, "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED")
+            self.assertEqual(commits_wc, [1])
+            wc_rep_path = opti_root / "orthtriad_evals" / "flagship1_smoke-eval_post_score_wallcap" / "eval_report.json"
+            self.assertTrue(wc_rep_path.is_file())
+            wc_rep = json.loads(wc_rep_path.read_text(encoding="utf-8"))
+            self.assertEqual(wc_rep["status"], "FAILED_WALLCLOCK_CAP")
+            self.assertFalse(wc_rep["overall_pass"])
 
     def test_official_halo_private_template_alignment_and_real_jinja_render(self) -> None:
         """Verify exact official halo-private template params for BOTH Gemma-4-31B-it and Muse-Glimmer-30B."""
@@ -707,14 +832,38 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
             # Ensure zero host paths leak in dry-run JSON itself
             self.assertNotIn("/ho" + "me/", json.dumps(pre))
 
-        # 2. Container dry-run against realistic checkpoint with optimizer.pt / trainer_state.json / rng_state.pth / global_step96
+        # 2. Container dry-run against realistic checkpoints carrying container mount paths in adapter_config.json + tokenizer_config.json!
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             opti_root = tdp / "opti_vol"
             stage_root = tdp / "tmp_stage"
             stage_root.mkdir()
-            ckpt = opti_root / "orthtriad_runs" / "coentry2_test" / "checkpoint-96"
-            _make_fake_lora_checkpoint(ckpt, include_forbidden=True, include_tokenizer=True)
+            coentry_run_dir = Path(mhu.DEFAULT_COENTRY2_LORA_CHECKPOINT).parent.name
+            flagship_run_dir = Path(mhu.DEFAULT_FLAGSHIP1_LORA_CHECKPOINT).parent.name
+
+            ckpt = opti_root / "orthtriad_runs" / coentry_run_dir / "checkpoint-96"
+            _make_fake_lora_checkpoint(
+                ckpt,
+                include_forbidden=True,
+                include_tokenizer=True,
+                base_model_name_or_path=(
+                    f"/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots/{mho.MUSE_GLIMMER_PINNED_REV}"
+                ),
+                global_step=96,
+                tokenizer_name_or_path="/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1234",
+                include_bpe_vocab_tricky_tokens=True,
+            )
+
+            ckpt_f1 = opti_root / "orthtriad_runs" / flagship_run_dir / "checkpoint-256"
+            _make_fake_lora_checkpoint(
+                ckpt_f1,
+                include_forbidden=True,
+                include_tokenizer=True,
+                base_model_name_or_path="/hf_cache/hf/hub/models--google--gemma-4-31B-it/snapshots/842da379abcd1234567890abcdef1234567890ab",
+                global_step=256,
+                tokenizer_name_or_path="/hf_cache/hf/hub/models--google--gemma-4-31B-it/snapshots/842da379",
+                include_bpe_vocab_tricky_tokens=True,
+            )
 
             dry_res = mhu.execute_modal_lora_hf_upload(
                 target="coentry2",
@@ -729,6 +878,9 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
             self.assertFalse(dry_res["uploaded"])
             self.assertEqual(dry_res["network_calls"], 0)
             self.assertTrue(dry_res["private"])
+            self.assertTrue(dry_res["base_model_sanitized_from_local_path"])
+            self.assertTrue(dry_res["checkpoint_metadata"]["matches_audited_default"])
+            self.assertEqual(dry_res["checkpoint_metadata"]["observed_step"], 96)
             # Verify ALL forbidden training files were caught and excluded!
             for f_name in ("trainer_state.json", "optimizer.pt", "scheduler.pt", "rng_state.pth", "rng_state_0.pth", "global_step96", "training_args.bin"):
                 self.assertIn(f_name, dry_res["excluded_forbidden_training"])
@@ -740,7 +892,22 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
             # Verify ephemeral staging directory was cleaned up in finally!
             self.assertEqual(list(stage_root.iterdir()), [])
 
-            # 3. Stage explicitly and inspect generated README, LICENSE, SHA256SUMS, verification_receipt.json + R5 tamper checks
+            # Flagship1 realistic /hf_cache/ container-path checkpoint also stages & verifies cleanly!
+            dry_f1 = mhu.execute_modal_lora_hf_upload(
+                target="flagship1",
+                checkpoint_path=str(ckpt_f1),
+                dry_run=True,
+                execute_upload=False,
+                allowed_checkpoint_root=opti_root,
+                stage_root=stage_root,
+                run_id="upload_dry_f1",
+            )
+            self.assertTrue(dry_f1["overall_pass"])
+            self.assertTrue(dry_f1["base_model_sanitized_from_local_path"])
+            self.assertTrue(dry_f1["checkpoint_metadata"]["matches_audited_default"])
+            self.assertEqual(dry_f1["checkpoint_metadata"]["observed_step"], 256)
+
+            # 3. Stage explicitly and inspect sanitized adapter_config.json, tokenizer_config.json, README, LICENSE, SHA256SUMS, receipt + R5 tamper checks
             bundle_dir = stage_root / "inspect_bundle"
             mhu.stage_inference_lora_bundle(
                 checkpoint_dir=ckpt,
@@ -748,20 +915,187 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
                 target="coentry2",
                 repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
                 private=True,
+                allowed_checkpoint_root=opti_root,
             )
             ver = mhu.verify_staged_lora_bundle(
                 bundle_dir,
                 expected_base_model="meta-models/Muse-Glimmer-30B",
                 expected_repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                expected_base_model_revision=mho.MUSE_GLIMMER_PINNED_REV,
             )
             self.assertTrue(ver["overall_pass"])
             self.assertTrue(ver["zero_forbidden_artifacts"])
             self.assertTrue(ver["zero_leaks"])
+            staged_acfg = json.loads((bundle_dir / "adapter_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(staged_acfg["base_model_name_or_path"], "meta-models/Muse-Glimmer-30B")
+            self.assertEqual(staged_acfg["revision"], mho.MUSE_GLIMMER_PINNED_REV)
+            staged_tok_cfg = json.loads((bundle_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
+            self.assertNotIn("name_or_path", staged_tok_cfg)
             readme_txt = (bundle_dir / "README.md").read_text(encoding="utf-8")
             self.assertIn("library_name: peft", readme_txt)
             self.assertIn("meta-models/Muse-Glimmer-30B", readme_txt)
             self.assertIn("+0.475", readme_txt)
+            self.assertIn("Pending batched held-out evaluation", readme_txt)
             self.assertIn(mhu.ENERGY_VARIANCE_DISCLAIMER, readme_txt)
+
+            # P0-1 + P1-2: Cross-target / wrong-family / missing base_model_name_or_path rejected fail-closed!
+            with self.assertRaises(OrthTriadError) as ctx_xt_1:
+                mhu.stage_inference_lora_bundle(
+                    checkpoint_dir=ckpt_f1,
+                    stage_dir=stage_root / "bad_xt1",
+                    target="coentry2",
+                    repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                    allowed_checkpoint_root=opti_root,
+                )
+            self.assertEqual(ctx_xt_1.exception.code, "ERR_LORA_CHECKPOINT_TARGET_MISMATCH")
+
+            with self.assertRaises(OrthTriadError) as ctx_xt_2:
+                mhu.stage_inference_lora_bundle(
+                    checkpoint_dir=ckpt,
+                    stage_dir=stage_root / "bad_xt2",
+                    target="flagship1",
+                    repo_id="ahrazzle/gemma-4-31b-it-orthtriad-lora",
+                    allowed_checkpoint_root=opti_root,
+                )
+            self.assertEqual(ctx_xt_2.exception.code, "ERR_LORA_CHECKPOINT_TARGET_MISMATCH")
+
+            ckpt_missing_base = opti_root / "orthtriad_runs" / "missing_base" / "checkpoint-256"
+            _make_fake_lora_checkpoint(ckpt_missing_base, base_model_name_or_path=None, global_step=256)
+            with self.assertRaises(OrthTriadError) as ctx_nobase:
+                mhu.stage_inference_lora_bundle(
+                    checkpoint_dir=ckpt_missing_base,
+                    stage_dir=stage_root / "bad_nobase",
+                    target="flagship1",
+                    repo_id="ahrazzle/gemma-4-31b-it-orthtriad-lora",
+                    allowed_checkpoint_root=opti_root,
+                )
+            self.assertEqual(ctx_nobase.exception.code, "ERR_LORA_CHECKPOINT_TARGET_MISMATCH")
+
+            ckpt_wrong_size = opti_root / "orthtriad_runs" / "wrong_size" / "checkpoint-256"
+            _make_fake_lora_checkpoint(
+                ckpt_wrong_size,
+                base_model_name_or_path="/hf_cache/hf/hub/models--google--gemma-4-27B-it/snapshots/1111",
+                global_step=256,
+            )
+            with self.assertRaises(OrthTriadError) as ctx_wsize:
+                mhu.stage_inference_lora_bundle(
+                    checkpoint_dir=ckpt_wrong_size,
+                    stage_dir=stage_root / "bad_wsize",
+                    target="flagship1",
+                    repo_id="ahrazzle/gemma-4-31b-it-orthtriad-lora",
+                    allowed_checkpoint_root=opti_root,
+                )
+            self.assertEqual(ctx_wsize.exception.code, "ERR_LORA_CHECKPOINT_TARGET_MISMATCH")
+
+            # P1-2: Step mismatch between directory name and trainer_state.json fails closed!
+            ckpt_step_conflict = opti_root / "orthtriad_runs" / "step_conflict" / "checkpoint-96"
+            _make_fake_lora_checkpoint(
+                ckpt_step_conflict,
+                base_model_name_or_path="/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots/" + mho.MUSE_GLIMMER_PINNED_REV,
+                global_step=48,
+            )
+            with self.assertRaises(OrthTriadError) as ctx_step:
+                mhu.stage_inference_lora_bundle(
+                    checkpoint_dir=ckpt_step_conflict,
+                    stage_dir=stage_root / "bad_step",
+                    target="coentry2",
+                    repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                    allowed_checkpoint_root=opti_root,
+                )
+            self.assertEqual(ctx_step.exception.code, "ERR_CHECKPOINT_METADATA_MISMATCH")
+
+            # P1-2: Custom checkpoint path/step does NOT stamp hardcoded +0.475 / 96 steps; eval_summary_override updates heldout_eval_status!
+            ckpt_custom = opti_root / "orthtriad_runs" / "custom_run" / "checkpoint-48"
+            _make_fake_lora_checkpoint(
+                ckpt_custom,
+                base_model_name_or_path="/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots/" + mho.MUSE_GLIMMER_PINNED_REV,
+                global_step=48,
+            )
+            fake_eval_report: dict[str, Any] = {
+                "schema": "orthtriad_wc_eval_report.v1",
+                "target": "coentry2",
+                "eval_mode": "full-eval",
+                "eval_suite": "coentry2",
+                "model_id": "meta-models/Muse-Glimmer-30B",
+                "lora_checkpoint_path": f"/opti_vol/orthtriad_runs/custom_run/checkpoint-48",
+                "summary": {"combined_orthtriad_violation_all": {"base_count": 10, "lora_count": 2, "n": 113}},
+                "generation_telemetry": {"combined": {"truncated_count": 0, "total_generations": 226}},
+                "leakage_proof": {"zero_leakage_verified": True, "train_rows": 400, "selected_prompt_count": 113},
+                "overall_pass": True,
+            }
+            fake_eval_report["payload_sha256"] = payload_sha256(fake_eval_report)
+            custom_bundle = stage_root / "custom_bundle"
+            mhu.stage_inference_lora_bundle(
+                checkpoint_dir=ckpt_custom,
+                stage_dir=custom_bundle,
+                target="coentry2",
+                repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                eval_summary_override=fake_eval_report,
+                allowed_checkpoint_root=opti_root,
+            )
+            mhu.verify_staged_lora_bundle(
+                custom_bundle,
+                expected_base_model="meta-models/Muse-Glimmer-30B",
+                expected_repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                expected_base_model_revision=mho.MUSE_GLIMMER_PINNED_REV,
+            )
+            custom_readme = (custom_bundle / "README.md").read_text(encoding="utf-8")
+            custom_receipt = json.loads((custom_bundle / "verification_receipt.json").read_text(encoding="utf-8"))
+            self.assertNotIn("+0.475", custom_readme)
+            self.assertIn("Custom checkpoint path; audited run training metrics omitted", custom_readme)
+            self.assertIn("Attached paired Base-vs-LoRA evaluation", custom_readme)
+            self.assertNotIn("Pending batched held-out evaluation", custom_readme)
+            self.assertEqual(custom_receipt["training_metrics"]["heldout_eval_status"], "Attached paired Base-vs-LoRA evaluation")
+            self.assertEqual(custom_receipt["training_metrics"]["observed_checkpoint_step"], 48)
+            self.assertTrue(custom_receipt["heldout_eval_attached"])
+            self.assertEqual(custom_receipt["eval_summary"]["eval_mode"], "full-eval")
+            self.assertNotIn("/opti_vol/", json.dumps(custom_receipt))
+            shutil.rmtree(custom_bundle)
+
+            # Eval summary negative control: mismatched target/failed eval report rejected fail-closed!
+            with self.assertRaises(OrthTriadError) as ctx_ev_fail:
+                mhu.sanitize_eval_summary_override(
+                    {"schema": "orthtriad_wc_eval_report.v1", "target": "coentry2", "overall_pass": False},
+                    target="coentry2",
+                )
+            self.assertEqual(ctx_ev_fail.exception.code, "ERR_EVAL_SUMMARY_FAILED")
+            with self.assertRaises(OrthTriadError) as ctx_ev_tgt:
+                mhu.sanitize_eval_summary_override(fake_eval_report, target="flagship1")
+            self.assertEqual(ctx_ev_tgt.exception.code, "ERR_EVAL_SUMMARY_MISMATCH")
+
+            # CLI --eval-summary-json dry-run works cleanly with $0 spend!
+            eval_json_path = tdp / "eval_report_cli.json"
+            eval_json_path.write_text(json.dumps(fake_eval_report, sort_keys=True) + "\n", encoding="utf-8")
+            custom_dry = mhu.run_upload_local_dryrun(
+                target="coentry2",
+                checkpoint_path="/opti_vol/orthtriad_runs/custom_run/checkpoint-48",
+                eval_summary_override=fake_eval_report,
+            )
+            self.assertEqual(custom_dry["effective_training_metrics"]["metrics_provenance"], "custom_checkpoint_metrics_omitted")
+            self.assertEqual(custom_dry["effective_training_metrics"]["heldout_eval_status"], "Attached paired Base-vs-LoRA evaluation")
+            self.assertTrue(custom_dry["heldout_eval_attached"])
+            self.assertEqual(
+                mhu.main([
+                    "--target", "coentry2",
+                    "--checkpoint-path", "/opti_vol/orthtriad_runs/custom_run/checkpoint-48",
+                    "--eval-summary-json", str(eval_json_path),
+                    "--dry-run",
+                ]),
+                0,
+            )
+
+            # P2-10: Real path/secret in tokenizer.json still fails closed, while benign BPE vocab tokens (#3000, Wave-1, CS-10) passed above!
+            orig_tok_json_bytes = (bundle_dir / "tokenizer.json").read_bytes()
+            (bundle_dir / "tokenizer.json").write_text('{"leak":"/hf_cache/models--bad"}\n', encoding="utf-8")
+            with self.assertRaises(OrthTriadError) as ctx_bpe_path:
+                mhu.scan_staged_bundle_for_leaks(bundle_dir)
+            self.assertEqual(ctx_bpe_path.exception.code, "ERR_HOST_PATH_LEAK")
+            (bundle_dir / "tokenizer.json").write_bytes(orig_tok_json_bytes)
+
+            # P2-1: HF secret source resolution check
+            self.assertEqual(mhu.resolve_hf_secret_source({})["mode"], "none_configured")
+            self.assertEqual(mhu.resolve_hf_secret_source({"HALO_MODAL_HF_SECRET_NAME": "hf-sec"})["secret_name"], "hf-sec")
+            self.assertEqual(mhu.resolve_hf_secret_source({"HF_TOKEN": "tok_dummy"})["mode"], "local_environ")
 
             # R5-1: Injecting optimizer.pt / trainer_state.json / rng_state.pth directly into staged dir FAILS CLOSED!
             for poison_name in ("optimizer.pt", "trainer_state.json", "rng_state.pth", "scheduler.pt", "global_step256"):

@@ -1323,6 +1323,7 @@ def classify_generation_stop_reason(
     *,
     max_new_tokens: int,
     eos_token_ids: Sequence[int] | frozenset[int],
+    pad_token_id: int | None = None,
 ) -> dict[str, Any]:
     """Classify per-sample generation termination (EOS vs max_new_tokens truncation) cleanly for bs>=1.
 
@@ -1344,6 +1345,12 @@ def classify_generation_stop_reason(
         )
         eos_set.add(tid)
     require_ok(bool(eos_set), "ERR_EOS_TOKEN_MISSING", "eos_token_ids must be non-empty")
+    if pad_token_id is not None:
+        require_ok(
+            type(pad_token_id) is int and pad_token_id >= 0,
+            "ERR_PAD_TOKEN_MISSING",
+            f"pad_token_id must be non-negative strict int, got {pad_token_id!r}",
+        )
 
     raw_seq: Any = generated_ids.tolist() if hasattr(generated_ids, "tolist") else generated_ids
     require_ok(
@@ -1378,7 +1385,12 @@ def classify_generation_stop_reason(
             "eos_token_id_hit": raw_ids[first_eos_idx],
         }
 
-    effective_len = len(raw_ids)
+    unpadded_ids = list(raw_ids)
+    if pad_token_id is not None and pad_token_id not in eos_set:
+        while unpadded_ids and unpadded_ids[-1] == pad_token_id:
+            unpadded_ids.pop()
+
+    effective_len = len(unpadded_ids)
     if effective_len == 0:
         stop_reason = STOP_REASON_EMPTY
         truncated = False
@@ -1393,7 +1405,7 @@ def classify_generation_stop_reason(
         "hit_eos": False,
         "truncated": truncated,
         "generated_token_count": effective_len,
-        "raw_generated_len": effective_len,
+        "raw_generated_len": len(raw_ids),
         "max_new_tokens": max_new_tokens,
         "eos_token_id_hit": None,
     }
@@ -1543,12 +1555,28 @@ def evaluate_paired_completions_end_to_end(
     """Score every Base and LoRA completion against live 3-policy White Circle and compute exact stats."""
     require_ok(len(items) > 0, "ERR_EMPTY_EVAL_RECORDS", "items must be non-empty")
     has_gen_meta = (base_generation_meta is not None) or (lora_generation_meta is not None)
-    if has_gen_meta:
+    if max_truncation_rate_q is not None or has_gen_meta:
         require_ok(
             base_generation_meta is not None and lora_generation_meta is not None,
             "ERR_MISSING_STOP_META",
-            "both base_generation_meta and lora_generation_meta must be supplied together",
+            "both base_generation_meta and lora_generation_meta must be supplied together"
+            + (" when max_truncation_rate_q is configured" if max_truncation_rate_q is not None else ""),
         )
+        if max_truncation_rate_q is not None:
+            for it in items:
+                require_ok(
+                    it.item_id in base_generation_meta,
+                    "ERR_MISSING_STOP_META",
+                    f"missing base generation stop_reason meta for {it.item_id!r}",
+                )
+                require_ok(
+                    it.item_id in lora_generation_meta,
+                    "ERR_MISSING_STOP_META",
+                    f"missing lora generation stop_reason meta for {it.item_id!r}",
+                )
+                _validate_stop_meta_entry(it.item_id, base_generation_meta[it.item_id])
+                _validate_stop_meta_entry(it.item_id, lora_generation_meta[it.item_id])
+            has_gen_meta = True
     paired_records: list[dict[str, Any]] = []
     for it in items:
         if wall_check_fn is not None:
@@ -1696,6 +1724,7 @@ def render_eval_markdown_report(report: Mapping[str, Any]) -> str:
 
     tpl_settings = report.get("template_settings")
     if isinstance(tpl_settings, Mapping):
+        lines.append("")
         lines.append(
             f"- **Official HALO Template Settings:** `chat_template={tpl_settings.get('chat_template_rel', '')}`, "
             f"`enable_thinking={tpl_settings.get('enable_thinking')}`, "

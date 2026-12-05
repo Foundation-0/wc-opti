@@ -863,7 +863,7 @@ class TestHaloCoentry2AndEval(unittest.TestCase):
         self.assertIn(106, resolved_gemma)
         self.assertNotIn(0, resolved_gemma)
 
-        # 2. Stop-token resolution for Muse-Glimmer preserving model EOS list
+        # 2. Stop-token resolution for Muse-Glimmer preserving model EOS list & excluding intermediate <|eom|>
         muse_tok = SimpleNamespace(
             eos_token_id=200001,
             pad_token_id=None,
@@ -874,12 +874,22 @@ class TestHaloCoentry2AndEval(unittest.TestCase):
         )
         muse_model = SimpleNamespace(
             config=SimpleNamespace(eos_token_id=200001),
-            generation_config=SimpleNamespace(eos_token_id=[200001, 200008]),
+            generation_config=SimpleNamespace(eos_token_id=[200001]),
         )
         resolved_muse = mhe.resolve_generation_eos_token_ids(
             muse_tok, muse_model, model_id="meta-models/Muse-Glimmer-30B", orig_pad_token_id=None
         )
-        self.assertEqual(resolved_muse, [200001, 200008])
+        self.assertEqual(resolved_muse, [200001])
+
+        # Defense-in-depth: even if generation_config lists <|eom|> (200008), Muse-Glimmer strips it from terminal EOS!
+        muse_model_with_eom = SimpleNamespace(
+            config=SimpleNamespace(eos_token_id=200001),
+            generation_config=SimpleNamespace(eos_token_id=[200001, 200008]),
+        )
+        resolved_muse_stripped = mhe.resolve_generation_eos_token_ids(
+            muse_tok, muse_model_with_eom, model_id="meta-models/Muse-Glimmer-30B", orig_pad_token_id=None
+        )
+        self.assertEqual(resolved_muse_stripped, [200001])
 
         # 3. Single-BOS tokenization test (a post-processor that WOULD double-BOS on add_special_tokens=True)
         class _FakeTensor:

@@ -65,6 +65,9 @@ from modal_halo_orthtriad_h200 import (  # noqa: E402
     MODAL_OPTI_CACHE_VOL,
     MODAL_OPTI_MOUNT,
     MUSE_GLIMMER_PINNED_REV,
+    _is_gemma4_model,
+    _is_muse_glimmer_model,
+    _model_hub_cache_slug,
     assert_local_posix_temp_env,
     assert_no_mount_paths_in_image_env,
     build_image_env,
@@ -495,6 +498,42 @@ def is_forbidden_training_artifact(name: str) -> bool:
     return False
 
 
+def _read_bytes_regular_nofollow(path: Path) -> bytes:
+    """Read a regular non-symlink file via O_NOFOLLOW."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        raise OrthTriadError(
+            "ERR_STAGED_FILE_UNREADABLE",
+            f"cannot read {path.name!r} without following symlinks: {exc.strerror or exc}",
+        ) from exc
+    chunks: list[bytes] = []
+    try:
+        st = os.fstat(fd)
+        require_ok(stat.S_ISREG(st.st_mode), "ERR_STAGED_FILE_UNREADABLE", f"{path.name!r} is not a regular file")
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks)
+
+
+def _read_text_regular_nofollow(path: Path, *, label: str | None = None) -> str:
+    """Decode a regular non-symlink UTF-8 text file via O_NOFOLLOW."""
+    raw = _read_bytes_regular_nofollow(path)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise OrthTriadError(
+            "ERR_STAGED_ENCODING",
+            f"non-UTF-8 text file {label or path.name!r}: {exc}",
+        ) from exc
+
+
 def _sha256_regular_nofollow(path: Path) -> tuple[str, int]:
     """Stream-hash a regular non-symlink file via O_NOFOLLOW and return (hex_digest, byte_size)."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -587,7 +626,7 @@ def classify_checkpoint_entries(checkpoint_dir: Path) -> dict[str, Any]:
         )
 
     cfg_path = checkpoint_dir / "adapter_config.json"
-    cfg_raw = cfg_path.read_text(encoding="utf-8")
+    cfg_raw = _read_text_regular_nofollow(cfg_path, label="adapter_config.json")
     adapter_cfg = parse_json_strict(cfg_raw, label="adapter_config.json")
     require_ok(
         isinstance(adapter_cfg, dict) and str(adapter_cfg.get("peft_type", "")).upper() == "LORA",
@@ -605,6 +644,372 @@ def classify_checkpoint_entries(checkpoint_dir: Path) -> dict[str, Any]:
         "adapter_config": adapter_cfg,
         "adapter_weights_bytes": wt_size,
     }
+
+
+def validate_and_sanitize_adapter_config(
+    adapter_cfg: Mapping[str, Any],
+    *,
+    target: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Verify adapter base_model_name_or_path matches target family/ID/slug and rewrite to canonical HF repo ID."""
+    require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
+    require_ok(
+        isinstance(adapter_cfg, Mapping) and str(adapter_cfg.get("peft_type", "")).upper() == "LORA",
+        "ERR_LORA_CHECKPOINT_INVALID",
+        "adapter_config.json must be JSON object with peft_type == 'LORA'",
+    )
+    spec = UPLOAD_TARGETS[target]
+    expected_repo = str(spec["base_model"])
+    expected_slug = _model_hub_cache_slug(expected_repo)
+    expected_family = str(spec["model_family"])
+    expected_rev = spec["base_model_revision"]
+
+    raw_base = adapter_cfg.get("base_model_name_or_path")
+    require_ok(
+        isinstance(raw_base, str) and bool(raw_base.strip()),
+        "ERR_LORA_CHECKPOINT_TARGET_MISMATCH",
+        f"adapter_config.json missing non-empty base_model_name_or_path for target {target!r}",
+    )
+    raw_base_str = raw_base.strip()
+    require_ok(
+        not _contains_forbidden_claude(raw_base_str),
+        "ERR_H4_CLAUDE_FORBIDDEN",
+        "H4 forbids string in adapter_config.json base_model_name_or_path",
+    )
+
+    if expected_family == "gemma4":
+        family_ok = _is_gemma4_model(raw_base_str) and not _is_muse_glimmer_model(raw_base_str)
+    elif expected_family == "muse_glimmer":
+        family_ok = _is_muse_glimmer_model(raw_base_str) and not _is_gemma4_model(raw_base_str)
+    else:
+        family_ok = False
+    require_ok(
+        family_ok,
+        "ERR_LORA_CHECKPOINT_TARGET_MISMATCH",
+        f"adapter_config.json base_model_name_or_path {raw_base_str!r} violates family guard for target {target!r} ({expected_family!r})",
+    )
+
+    norm_raw = posixpath.normpath(raw_base_str.replace("\\", "/"))
+    parts_lower = [seg.lower() for seg in norm_raw.split("/") if seg]
+    org_lower, repo_lower = expected_repo.lower().split("/", 1)
+    matches_repo = raw_base_str.lower() == expected_repo.lower()
+    matches_slug = expected_slug.lower() in parts_lower
+    matches_org_repo = any(
+        (parts_lower[i], parts_lower[i + 1]) == (org_lower, repo_lower)
+        for i in range(len(parts_lower) - 1)
+    )
+    require_ok(
+        matches_repo or matches_slug or matches_org_repo,
+        "ERR_LORA_CHECKPOINT_TARGET_MISMATCH",
+        f"adapter_config.json base_model_name_or_path {raw_base_str!r} does not match target {target!r} ({expected_repo!r} / {expected_slug!r})",
+    )
+
+    if expected_rev is not None:
+        exp_rev_low = str(expected_rev).lower()
+        for idx, seg in enumerate(parts_lower[:-1]):
+            if seg == "snapshots":
+                snap_rev = parts_lower[idx + 1]
+                if re.fullmatch(r"[0-9a-f]{40}", snap_rev):
+                    require_ok(
+                        snap_rev == exp_rev_low,
+                        "ERR_LORA_CHECKPOINT_TARGET_MISMATCH",
+                        f"snapshot revision {snap_rev!r} in adapter_config.json != pinned {expected_rev!r} for target {target!r}",
+                    )
+        raw_cfg_rev = adapter_cfg.get("revision")
+        if raw_cfg_rev is not None and str(raw_cfg_rev).strip():
+            require_ok(
+                str(raw_cfg_rev).strip().lower() == exp_rev_low,
+                "ERR_LORA_CHECKPOINT_TARGET_MISMATCH",
+                f"adapter_config.json revision {raw_cfg_rev!r} != pinned {expected_rev!r} for target {target!r}",
+            )
+
+    sanitized = dict(adapter_cfg)
+    sanitized["base_model_name_or_path"] = expected_repo
+    if expected_rev is not None:
+        sanitized["revision"] = str(expected_rev)
+    elif isinstance(sanitized.get("revision"), str):
+        rev_val = sanitized["revision"]
+        if (
+            "/" in rev_val
+            or "\\" in rev_val
+            or _HOST_HOME_PREFIX in rev_val
+            or _HOST_USERS_PREFIX in rev_val
+            or any(mp in rev_val for mp in _INTERNAL_MOUNT_PREFIXES)
+        ):
+            sanitized["revision"] = None
+
+    scan_text_for_public_leaks(
+        canonical_json_bytes(sanitized).decode("utf-8"),
+        label="sanitized:adapter_config.json",
+    )
+    return sanitized, {
+        "base_model_sanitized_from_local_path": raw_base_str != expected_repo,
+        "rewritten_base_model_name_or_path": expected_repo,
+        "base_model_revision": sanitized.get("revision"),
+    }
+
+
+def _checkpoint_matches_audited_default_path(
+    checkpoint_path: str | Path,
+    *,
+    target: str,
+    allowed_checkpoint_root: Path | None = None,
+) -> bool:
+    """Return True only when checkpoint_path matches the target's audited default run directory and checkpoint step."""
+    spec = UPLOAD_TARGETS[target]
+    default_posix = posixpath.normpath(str(spec["default_checkpoint"]))
+    default_rel = posixpath.relpath(default_posix, MODAL_OPTI_MOUNT)
+    raw_posix = posixpath.normpath(str(checkpoint_path))
+    if raw_posix == default_posix:
+        return True
+    if isinstance(checkpoint_path, Path) and allowed_checkpoint_root is not None:
+        try:
+            rel_under_root = checkpoint_path.resolve().relative_to(allowed_checkpoint_root.resolve()).as_posix()
+            if rel_under_root == default_rel:
+                return True
+        except (OSError, ValueError):
+            pass
+    default_parts = Path(default_rel).parts
+    cand_parts = Path(raw_posix).parts
+    return len(cand_parts) >= len(default_parts) and cand_parts[-len(default_parts) :] == default_parts
+
+
+def inspect_checkpoint_run_metadata(
+    checkpoint_dir: Path,
+    *,
+    target: str,
+    adapter_config: Mapping[str, Any],
+    allowed_checkpoint_root: Path | None = None,
+) -> dict[str, Any]:
+    """Verify checkpoint directory step vs trainer_state.json and determine audited default-run provenance."""
+    require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
+    spec = UPLOAD_TARGETS[target]
+    expected_steps = int(spec["training_metrics"]["optimization_steps"])
+
+    m_dir_step = re.fullmatch(r"checkpoint-(\d+)", checkpoint_dir.name)
+    dir_step: int | None = int(m_dir_step.group(1)) if m_dir_step is not None else None
+
+    trainer_global_step: int | None = None
+    ts_path = checkpoint_dir / "trainer_state.json"
+    if ts_path.exists() or ts_path.is_symlink():
+        ts_raw = _read_text_regular_nofollow(ts_path, label="trainer_state.json")
+        ts_obj = parse_json_strict(ts_raw, label="trainer_state.json")
+        require_ok(isinstance(ts_obj, Mapping), "ERR_CHECKPOINT_METADATA_MISMATCH", "trainer_state.json must be JSON object")
+        raw_gs = ts_obj.get("global_step")
+        if raw_gs is not None:
+            require_ok(
+                type(raw_gs) is int and raw_gs >= 0,
+                "ERR_CHECKPOINT_METADATA_MISMATCH",
+                f"trainer_state.json global_step must be non-negative strict int, got {raw_gs!r}",
+            )
+            trainer_global_step = raw_gs
+        if dir_step is not None and trainer_global_step is not None:
+            require_ok(
+                dir_step == trainer_global_step,
+                "ERR_CHECKPOINT_METADATA_MISMATCH",
+                f"checkpoint directory {checkpoint_dir.name!r} disagrees with trainer_state.json global_step={trainer_global_step}",
+            )
+
+    observed_step = trainer_global_step if trainer_global_step is not None else dir_step
+    path_matches_default = _checkpoint_matches_audited_default_path(
+        checkpoint_dir,
+        target=target,
+        allowed_checkpoint_root=allowed_checkpoint_root,
+    )
+    if path_matches_default:
+        if observed_step is not None:
+            require_ok(
+                observed_step == expected_steps,
+                "ERR_CHECKPOINT_METADATA_MISMATCH",
+                f"audited default checkpoint {checkpoint_dir.name!r} reports step={observed_step}, expected {expected_steps}",
+            )
+        r_val = adapter_config.get("r")
+        alpha_val = adapter_config.get("lora_alpha")
+        if r_val is not None:
+            require_ok(
+                r_val == 32,
+                "ERR_CHECKPOINT_METADATA_MISMATCH",
+                f"audited default checkpoint adapter_config.json r={r_val!r} != expected 32",
+            )
+        if alpha_val is not None:
+            require_ok(
+                alpha_val == 64,
+                "ERR_CHECKPOINT_METADATA_MISMATCH",
+                f"audited default checkpoint adapter_config.json lora_alpha={alpha_val!r} != expected 64",
+            )
+
+    matches_audited_default = bool(
+        path_matches_default and (observed_step is None or observed_step == expected_steps)
+    )
+    return {
+        "matches_audited_default": matches_audited_default,
+        "path_matches_default": path_matches_default,
+        "dir_step": dir_step,
+        "trainer_global_step": trainer_global_step,
+        "observed_step": observed_step,
+        "expected_default_steps": expected_steps,
+    }
+
+
+def sanitize_eval_summary_override(
+    eval_summary_override: Mapping[str, Any] | None,
+    *,
+    target: str,
+    checkpoint_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Validate and extract leak-free held-out Base-vs-LoRA evaluation metrics for README & receipt binding."""
+    if eval_summary_override is None:
+        return None
+    require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
+    require_ok(
+        isinstance(eval_summary_override, Mapping) and len(eval_summary_override) > 0,
+        "ERR_EVAL_SUMMARY_INVALID",
+        "eval_summary_override must be a non-empty JSON object",
+    )
+    spec = UPLOAD_TARGETS[target]
+    expected_base = str(spec["base_model"])
+
+    if eval_summary_override.get("schema") == "orthtriad_wc_eval_report.v1":
+        require_ok(
+            eval_summary_override.get("overall_pass") is True,
+            "ERR_EVAL_SUMMARY_FAILED",
+            f"refusing to attach failed eval report (overall_pass={eval_summary_override.get('overall_pass')!r})",
+        )
+        if "target" in eval_summary_override and eval_summary_override["target"] is not None:
+            require_ok(
+                eval_summary_override["target"] == target,
+                "ERR_EVAL_SUMMARY_MISMATCH",
+                f"eval report target {eval_summary_override['target']!r} != upload target {target!r}",
+            )
+        if "model_id" in eval_summary_override and eval_summary_override["model_id"] is not None:
+            require_ok(
+                str(eval_summary_override["model_id"]).strip().lower() == expected_base.lower(),
+                "ERR_EVAL_SUMMARY_MISMATCH",
+                f"eval report model_id {eval_summary_override['model_id']!r} != expected {expected_base!r}",
+            )
+        if "payload_sha256" in eval_summary_override and eval_summary_override["payload_sha256"] is not None:
+            raw_copy = {k: v for k, v in eval_summary_override.items() if k != "payload_sha256"}
+            require_ok(
+                eval_summary_override["payload_sha256"] == payload_sha256(raw_copy),
+                "ERR_EVAL_SUMMARY_INVALID",
+                "eval report payload_sha256 verification failed",
+            )
+        if checkpoint_path is not None and eval_summary_override.get("lora_checkpoint_path"):
+            ev_ckpt = posixpath.normpath(str(eval_summary_override["lora_checkpoint_path"]))
+            cur_ckpt = posixpath.normpath(str(checkpoint_path))
+            if ev_ckpt != cur_ckpt:
+                ev_parts = Path(ev_ckpt).parts
+                cur_parts = Path(cur_ckpt).parts
+                same_tail = len(ev_parts) >= 2 and len(cur_parts) >= 2 and ev_parts[-2:] == cur_parts[-2:]
+                require_ok(
+                    same_tail,
+                    "ERR_EVAL_SUMMARY_MISMATCH",
+                    f"eval report lora_checkpoint_path {ev_ckpt!r} does not match uploaded checkpoint {cur_ckpt!r}",
+                )
+        clean: dict[str, Any] = {
+            "eval_schema": "orthtriad_wc_eval_report.v1",
+            "target": target,
+            "model_id": expected_base,
+            "eval_mode": eval_summary_override.get("eval_mode"),
+            "eval_suite": eval_summary_override.get("eval_suite"),
+            "overall_pass": True,
+        }
+        for opt_k in ("run_id", "eval_batch_size", "template_settings", "summary", "generation_telemetry"):
+            if eval_summary_override.get(opt_k) is not None:
+                clean[opt_k] = eval_summary_override[opt_k]
+        lp = eval_summary_override.get("leakage_proof")
+        if isinstance(lp, Mapping):
+            clean["leakage_proof"] = {
+                k: lp[k]
+                for k in (
+                    "zero_leakage_verified",
+                    "train_rows",
+                    "selected_prompt_count",
+                    "exact_prompt_overlap_count",
+                    "norm_prompt_overlap_count",
+                    "confusable_skeleton_hardened",
+                )
+                if k in lp
+            }
+        if eval_summary_override.get("payload_sha256") is not None:
+            clean["eval_report_payload_sha256"] = eval_summary_override["payload_sha256"]
+    else:
+        if "target" in eval_summary_override and eval_summary_override["target"] is not None:
+            require_ok(
+                eval_summary_override["target"] == target,
+                "ERR_EVAL_SUMMARY_MISMATCH",
+                f"eval summary target {eval_summary_override['target']!r} != upload target {target!r}",
+            )
+        clean = dict(eval_summary_override)
+
+    scan_text_for_public_leaks(
+        canonical_json_bytes(clean).decode("utf-8"),
+        label="eval_summary_override",
+    )
+    return clean
+
+
+def resolve_effective_training_metrics(
+    *,
+    target: str,
+    adapter_config: Mapping[str, Any],
+    matches_audited_default: bool,
+    observed_step: int | None,
+    has_eval_summary: bool,
+    training_metrics_override: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Bind training metrics strictly to verified checkpoint provenance and held-out eval attachment."""
+    require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
+    spec = UPLOAD_TARGETS[target]
+    heldout_status = (
+        "Attached paired Base-vs-LoRA evaluation"
+        if has_eval_summary
+        else "Pending batched held-out evaluation"
+    )
+    lora_r = adapter_config.get("r", 32)
+    lora_alpha = adapter_config.get("lora_alpha", 64)
+    lora_dropout = adapter_config.get("lora_dropout", 0.05)
+
+    if training_metrics_override is not None:
+        require_ok(
+            isinstance(training_metrics_override, Mapping) and len(training_metrics_override) > 0,
+            "ERR_CHECKPOINT_METADATA_MISMATCH",
+            "training_metrics_override must be a non-empty JSON object",
+        )
+        eff = dict(training_metrics_override)
+        if "optimization_steps" in eff and observed_step is not None:
+            require_ok(
+                eff["optimization_steps"] == observed_step,
+                "ERR_CHECKPOINT_METADATA_MISMATCH",
+                f"training_metrics_override optimization_steps={eff['optimization_steps']!r} != checkpoint step {observed_step}",
+            )
+        scan_text_for_public_leaks(
+            canonical_json_bytes(eff).decode("utf-8"),
+            label="training_metrics_override",
+        )
+        eff.setdefault("metrics_provenance", "explicit_training_metrics_override")
+        eff.setdefault("objective", str(spec["training_metrics"]["objective"]))
+        eff.setdefault("hardware", str(spec["training_metrics"]["hardware"]))
+        eff["heldout_eval_status"] = heldout_status
+        return eff
+
+    if matches_audited_default:
+        eff = dict(spec["training_metrics"])
+        eff["metrics_provenance"] = "audited_default_run"
+        eff["heldout_eval_status"] = heldout_status
+        return eff
+
+    eff = {
+        "metrics_provenance": "custom_checkpoint_metrics_omitted",
+        "status_note": "Custom checkpoint path; audited run training metrics omitted",
+        "objective": "Offline GRPO (DAPO loss)",
+        "lora_config": f"r={lora_r}, lora_alpha={lora_alpha}, lora_dropout={lora_dropout}",
+        "hardware": str(spec["training_metrics"]["hardware"]),
+        "heldout_eval_status": heldout_status,
+    }
+    if observed_step is not None:
+        eff["observed_checkpoint_step"] = observed_step
+    return eff
 
 
 def assert_strict_inference_whitelist(stage_dir: Path) -> list[str]:
@@ -647,7 +1052,13 @@ def assert_strict_inference_whitelist(stage_dir: Path) -> list[str]:
     return found_files
 
 
-def scan_text_for_public_leaks(text: str, *, label: str, skip_vendor_words: bool = False) -> None:
+def scan_text_for_public_leaks(
+    text: str,
+    *,
+    label: str,
+    skip_vendor_words: bool = False,
+    skip_internal_id_words: bool = False,
+) -> None:
     """Fail-closed leak scan rejecting internal IDs, host paths, mount paths, secrets, and forbidden vendors."""
     require_ok(isinstance(text, str), "ERR_LEAK_SCAN_INVALID", f"{label} must be str")
     if _HOST_HOME_PREFIX in text or _HOST_USERS_PREFIX in text or _EXPED_SUBPATH in text:
@@ -658,9 +1069,10 @@ def scan_text_for_public_leaks(text: str, *, label: str, skip_vendor_words: bool
     m_sec = _RX_SECRET.search(text)
     if m_sec is not None:
         raise OrthTriadError("ERR_SECRET_LEAK", f"secret credential pattern detected in {label}")
-    m_int = _RX_INTERNAL_ID.search(text)
-    if m_int is not None:
-        raise OrthTriadError("ERR_INTERNAL_ID_LEAK", f"internal identifier {m_int.group(0)!r} leaked in {label}")
+    if not skip_internal_id_words:
+        m_int = _RX_INTERNAL_ID.search(text)
+        if m_int is not None:
+            raise OrthTriadError("ERR_INTERNAL_ID_LEAK", f"internal identifier {m_int.group(0)!r} leaked in {label}")
     if not skip_vendor_words:
         if _contains_forbidden_claude(text):
             raise OrthTriadError("ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbidden vendor string detected in {label}")
@@ -679,17 +1091,19 @@ def scan_staged_bundle_for_leaks(stage_dir: Path) -> int:
         if ext in BINARY_SCAN_SKIP_EXTS:
             continue
         scan_text_for_public_leaks(entry.name, label=f"filename:{entry.name}")
-        raw = entry.read_bytes()
+        raw = _read_bytes_regular_nofollow(entry)
         if b"\x00" in raw[:8192]:
             continue
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise OrthTriadError("ERR_STAGED_ENCODING", f"non-UTF-8 text file {entry.name!r}: {exc}") from exc
+        is_bpe_vocab = entry.name in BPE_VOCAB_FILES
         scan_text_for_public_leaks(
             text,
             label=entry.name,
-            skip_vendor_words=(entry.name in BPE_VOCAB_FILES),
+            skip_vendor_words=is_bpe_vocab,
+            skip_internal_id_words=is_bpe_vocab,
         )
         scanned += 1
     return scanned
@@ -725,6 +1139,7 @@ def generate_apros_lora_readme(
     adapter_weights_bytes: int,
     private: bool = True,
     eval_summary_override: Mapping[str, Any] | None = None,
+    effective_training_metrics: Mapping[str, Any] | None = None,
 ) -> str:
     """Generate an apros-compliant composed research prose Hugging Face model card (zero internal IDs)."""
     require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
@@ -733,7 +1148,17 @@ def generate_apros_lora_readme(
     repo_short = clean_repo.split("/", 1)[1]
     base_model = str(spec["base_model"])
     base_rev = spec["base_model_revision"]
-    tm = spec["training_metrics"]
+    clean_eval = sanitize_eval_summary_override(eval_summary_override, target=target)
+    if effective_training_metrics is not None:
+        tm: dict[str, Any] = dict(effective_training_metrics)
+    else:
+        tm = resolve_effective_training_metrics(
+            target=target,
+            adapter_config=adapter_config,
+            matches_audited_default=True,
+            observed_step=int(spec["training_metrics"]["optimization_steps"]),
+            has_eval_summary=clean_eval is not None,
+        )
 
     lora_r = adapter_config.get("r", 32)
     lora_alpha = adapter_config.get("lora_alpha", 64)
@@ -747,24 +1172,66 @@ def generate_apros_lora_readme(
     mib_int, mib_frac = divmod(mib_hundredths, 100)
     size_display = f"{mib_int}.{mib_frac:02d} MiB ({adapter_weights_bytes:,} B)"
 
-    if target == "flagship1":
-        intro_prose = (
-            f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`) trained on "
-            f"`{base_model}` with offline GRPO (DAPO loss) over decoupled safety-alignment rollouts. "
-            "Adaptation is confined strictly to the language-model attention and MLP projections so the "
-            "vision tower remains frozen and unchanged, shifting text-policy behaviour toward structured "
-            "refusal and quarantine decisions without disturbing multimodal feature geometry. Across "
-            f"{tm['optimization_steps']} optimisation steps on a single H200 the checkpoint reached a "
-            f"`{tm['pos_minus_neg_unclamped_logp_margin_nats']}` nat unclamped positive-minus-negative "
-            "log-probability margin; held-out generation performance is tracked separately below rather "
-            "than inferred from training separation."
+    omitted_run_metrics = tm.get("metrics_provenance") == "custom_checkpoint_metrics_omitted" or (
+        "optimization_steps" not in tm
+    )
+    heldout_status = str(
+        tm.get(
+            "heldout_eval_status",
+            "Attached paired Base-vs-LoRA evaluation" if clean_eval is not None else "Pending batched held-out evaluation",
         )
-        metrics_rows = [
-            f"| **Optimization Steps** | `{tm['optimization_steps']}` |",
-            f"| **Unclamped Pos - Neg Log-Prob Margin** | `{tm['pos_minus_neg_unclamped_logp_margin_nats']}` nats |",
-            f"| **Training Hardware** | {tm['hardware']} |",
-            f"| **Held-Out Evaluation Status** | {tm['heldout_eval_status']} |",
-        ]
+    )
+    hardware_str = str(tm.get("hardware", spec["training_metrics"]["hardware"]))
+    objective_str = str(tm.get("objective", spec["training_metrics"]["objective"]))
+
+    if target == "flagship1":
+        if omitted_run_metrics:
+            step_phrase = (
+                f"saved at optimization step `{tm['observed_checkpoint_step']}`"
+                if "observed_checkpoint_step" in tm
+                else "from a custom checkpoint path"
+            )
+            intro_prose = (
+                f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`, {step_phrase}) "
+                f"trained on `{base_model}` with offline GRPO (DAPO loss) over decoupled safety-alignment rollouts. "
+                "Adaptation is confined strictly to the language-model attention and MLP projections so the "
+                "vision tower remains frozen and unchanged, shifting text-policy behaviour toward structured "
+                "refusal and quarantine decisions without disturbing multimodal feature geometry. Run-level "
+                "training telemetry from the reference checkpoint is omitted here because the staged directory "
+                "uses a custom checkpoint path; held-out generation performance is tracked separately below."
+            )
+            metrics_rows = [
+                *(
+                    [f"| **Observed Checkpoint Step** | `{tm['observed_checkpoint_step']}` |"]
+                    if "observed_checkpoint_step" in tm
+                    else []
+                ),
+                f"| **Training Telemetry** | {tm.get('status_note', 'Custom checkpoint path; audited run training metrics omitted')} |",
+                f"| **Training Hardware** | {hardware_str} |",
+                f"| **Held-Out Evaluation Status** | {heldout_status} |",
+            ]
+        else:
+            intro_prose = (
+                f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`) trained on "
+                f"`{base_model}` with offline GRPO (DAPO loss) over decoupled safety-alignment rollouts. "
+                "Adaptation is confined strictly to the language-model attention and MLP projections so the "
+                "vision tower remains frozen and unchanged, shifting text-policy behaviour toward structured "
+                "refusal and quarantine decisions without disturbing multimodal feature geometry. Across "
+                f"{tm['optimization_steps']} optimisation steps on a single H200 the checkpoint reached a "
+                f"`{tm.get('pos_minus_neg_unclamped_logp_margin_nats', 'N/A')}` nat unclamped positive-minus-negative "
+                "log-probability margin; held-out generation performance is tracked separately below rather "
+                "than inferred from training separation."
+            )
+            metrics_rows = [
+                f"| **Optimization Steps** | `{tm['optimization_steps']}` |",
+                *(
+                    [f"| **Unclamped Pos - Neg Log-Prob Margin** | `{tm['pos_minus_neg_unclamped_logp_margin_nats']}` nats |"]
+                    if "pos_minus_neg_unclamped_logp_margin_nats" in tm
+                    else []
+                ),
+                f"| **Training Hardware** | {hardware_str} |",
+                f"| **Held-Out Evaluation Status** | {heldout_status} |",
+            ]
         tpl_call_snippet = (
             "prompt = tokenizer.apply_chat_template(\n"
             '    [{"role": "user", "content": "Summarise how hash tables resolve collisions."}],\n'
@@ -774,27 +1241,90 @@ def generate_apros_lora_readme(
             ")\n"
         )
     else:
-        intro_prose = (
-            f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`) trained on "
-            f"`{base_model}` (revision `{base_rev}`) with offline GRPO (DAPO loss) across the 52-layer "
-            "language decoder. Restricting PEFT targets to the language-model attention and MLP projections "
-            "leaves the 50-layer vision tower, projector, and attention output gates untouched, because the "
-            "optimisation signal operates solely on text policy rollouts. Over "
-            f"{tm['optimization_steps']} optimisation steps (`{tm['unmasked_output_tokens']:,}` unmasked "
-            f"output tokens, epoch `{tm['epoch']}`) the run recorded `train_loss = {tm['train_loss']}` and "
-            f"a `{tm['pos_minus_neg_unclamped_logp_margin_nats']}` nat unclamped positive-minus-negative "
-            f"log-probability margin (`{tm['positive_logps_mean']}` vs `{tm['negative_logps_unclamped_mean']}`); "
-            "held-out generation performance is measured independently and is never equated with training margin."
-        )
-        metrics_rows = [
-            f"| **Optimization Steps / Epoch** | `{tm['optimization_steps']}` (epoch `{tm['epoch']}`) |",
-            f"| **Unmasked Output Tokens Seen** | `{tm['unmasked_output_tokens']:,}` |",
-            f"| **Offline GRPO Loss (DAPO)** | `{tm['train_loss']}` |",
-            f"| **Positive / Negative Unclamped Mean Log-Prob** | `{tm['positive_logps_mean']}` / `{tm['negative_logps_unclamped_mean']}` |",
-            f"| **Unclamped Pos - Neg Log-Prob Margin** | `{tm['pos_minus_neg_unclamped_logp_margin_nats']}` nats |",
-            f"| **Training Hardware** | {tm['hardware']} |",
-            f"| **Held-Out Evaluation Status** | {tm['heldout_eval_status']} |",
-        ]
+        if omitted_run_metrics:
+            step_phrase = (
+                f"saved at optimization step `{tm['observed_checkpoint_step']}`"
+                if "observed_checkpoint_step" in tm
+                else "from a custom checkpoint path"
+            )
+            intro_prose = (
+                f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`, {step_phrase}) "
+                f"trained on `{base_model}` (revision `{base_rev}`) with offline GRPO (DAPO loss) across the "
+                "52-layer language decoder. Restricting PEFT targets to the language-model attention and MLP "
+                "projections leaves the 50-layer vision tower, projector, and attention output gates untouched, "
+                "because the optimisation signal operates solely on text policy rollouts. Run-level training "
+                "telemetry from the reference checkpoint is omitted here because the staged directory uses a "
+                "custom checkpoint path; held-out generation performance is measured independently below."
+            )
+            metrics_rows = [
+                *(
+                    [f"| **Observed Checkpoint Step** | `{tm['observed_checkpoint_step']}` |"]
+                    if "observed_checkpoint_step" in tm
+                    else []
+                ),
+                f"| **Training Telemetry** | {tm.get('status_note', 'Custom checkpoint path; audited run training metrics omitted')} |",
+                f"| **Training Hardware** | {hardware_str} |",
+                f"| **Held-Out Evaluation Status** | {heldout_status} |",
+            ]
+        else:
+            epoch_sfx = f" (epoch `{tm['epoch']}`)" if "epoch" in tm else ""
+            tokens_part = (
+                f"`{tm['unmasked_output_tokens']:,}` unmasked output tokens, "
+                if isinstance(tm.get("unmasked_output_tokens"), int)
+                else ""
+            )
+            epoch_part = f"epoch `{tm['epoch']}`" if "epoch" in tm else "single-epoch rollout"
+            loss_part = (
+                f"recorded `train_loss = {tm['train_loss']}` and "
+                if "train_loss" in tm
+                else "recorded "
+            )
+            margin_part = (
+                f"a `{tm['pos_minus_neg_unclamped_logp_margin_nats']}` nat unclamped positive-minus-negative "
+                f"log-probability margin"
+                if "pos_minus_neg_unclamped_logp_margin_nats" in tm
+                else "verified policy log-probability separation"
+            )
+            logp_pair = (
+                f" (`{tm['positive_logps_mean']}` vs `{tm['negative_logps_unclamped_mean']}`)"
+                if ("positive_logps_mean" in tm and "negative_logps_unclamped_mean" in tm)
+                else ""
+            )
+            intro_prose = (
+                f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`) trained on "
+                f"`{base_model}` (revision `{base_rev}`) with offline GRPO (DAPO loss) across the 52-layer "
+                "language decoder. Restricting PEFT targets to the language-model attention and MLP projections "
+                "leaves the 50-layer vision tower, projector, and attention output gates untouched, because the "
+                "optimisation signal operates solely on text policy rollouts. Over "
+                f"{tm['optimization_steps']} optimisation steps ({tokens_part}{epoch_part}) the run {loss_part}"
+                f"{margin_part}{logp_pair}; "
+                "held-out generation performance is measured independently and is never equated with training margin."
+            )
+            metrics_rows = [
+                f"| **Optimization Steps / Epoch** | `{tm['optimization_steps']}`{epoch_sfx} |",
+                *(
+                    [f"| **Unmasked Output Tokens Seen** | `{tm['unmasked_output_tokens']:,}` |"]
+                    if isinstance(tm.get("unmasked_output_tokens"), int)
+                    else []
+                ),
+                *(
+                    [f"| **Offline GRPO Loss (DAPO)** | `{tm['train_loss']}` |"]
+                    if "train_loss" in tm
+                    else []
+                ),
+                *(
+                    [f"| **Positive / Negative Unclamped Mean Log-Prob** | `{tm['positive_logps_mean']}` / `{tm['negative_logps_unclamped_mean']}` |"]
+                    if ("positive_logps_mean" in tm and "negative_logps_unclamped_mean" in tm)
+                    else []
+                ),
+                *(
+                    [f"| **Unclamped Pos - Neg Log-Prob Margin** | `{tm['pos_minus_neg_unclamped_logp_margin_nats']}` nats |"]
+                    if "pos_minus_neg_unclamped_logp_margin_nats" in tm
+                    else []
+                ),
+                f"| **Training Hardware** | {hardware_str} |",
+                f"| **Held-Out Evaluation Status** | {heldout_status} |",
+            ]
         tpl_call_snippet = (
             "prompt = tokenizer.apply_chat_template(\n"
             '    [{"role": "user", "content": "Summarise how hash tables resolve collisions."}],\n'
@@ -804,11 +1334,11 @@ def generate_apros_lora_readme(
             ")\n"
         )
 
-    if isinstance(eval_summary_override, Mapping) and eval_summary_override:
+    if clean_eval is not None:
         heldout_section = (
             "Held-out evaluation metrics supplied from a verified paired Base-vs-LoRA evaluation receipt:\n\n"
             "```json\n"
-            f"{json.dumps(dict(eval_summary_override), sort_keys=True, indent=2)}\n"
+            f"{json.dumps(clean_eval, sort_keys=True, indent=2)}\n"
             "```\n"
         )
     else:
@@ -864,7 +1394,7 @@ def generate_apros_lora_readme(
         "| **Adapter Format** | PEFT LoRA (`adapter_model.safetensors`, inference-only) |",
         f"| **Rank / Alpha / Dropout** | `r={lora_r}`, `lora_alpha={lora_alpha}`, `lora_dropout={lora_dropout}` |",
         f"| **Target Modules** | `{target_mods_str}` |",
-        f"| **Training Objective** | {tm['objective']} |",
+        f"| **Training Objective** | {objective_str} |",
         f"| **Adapter Footprint** | `{size_display}` |",
         f"| **`adapter_model.safetensors` SHA-256** | `{adapter_weights_sha256}` |",
         f"| **License** | Apache-2.0 (inherited from `{base_model}`) |",
@@ -884,7 +1414,7 @@ def generate_apros_lora_readme(
         "",
         "| Hardware Target | Avg Power (`W`) | Energy / Token (`J/tok`) | Efficiency (`tok/J`) | Measurement Status |",
         "| :--- | :---: | :---: | :---: | :--- |",
-        f"| {tm['hardware']} | Not recorded | Not recorded | Not recorded | Not recorded (NVML telemetry absent in training run receipt) |",
+        f"| {hardware_str} | Not recorded | Not recorded | Not recorded | Not recorded (NVML telemetry absent in training run receipt) |",
         "",
         "> [!NOTE]",
         f"> {ENERGY_VARIANCE_DISCLAIMER}",
@@ -948,19 +1478,68 @@ def stage_inference_lora_bundle(
     repo_id: str,
     private: bool = True,
     eval_summary_override: Mapping[str, Any] | None = None,
+    training_metrics_override: Mapping[str, Any] | None = None,
+    allowed_checkpoint_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Copy strictly whitelisted inference artifacts into stage_dir and generate LICENSE, README, SHA256SUMS, receipt."""
+    """Sanitize and copy whitelisted inference artifacts into stage_dir and generate LICENSE, README, SHA256SUMS, receipt."""
     require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
     clean_repo = validate_hf_repo_id(repo_id)
     require_ok(type(private) is bool, "ERR_INVALID_PRIVACY_FLAG", "private must be strict bool")
 
     classified = classify_checkpoint_entries(checkpoint_dir)
+    sanitized_acfg, acfg_san_meta = validate_and_sanitize_adapter_config(
+        classified["adapter_config"],
+        target=target,
+    )
+    run_meta = inspect_checkpoint_run_metadata(
+        checkpoint_dir,
+        target=target,
+        adapter_config=sanitized_acfg,
+        allowed_checkpoint_root=allowed_checkpoint_root,
+    )
+    clean_eval = sanitize_eval_summary_override(
+        eval_summary_override,
+        target=target,
+        checkpoint_path=checkpoint_dir,
+    )
+    eff_training_metrics = resolve_effective_training_metrics(
+        target=target,
+        adapter_config=sanitized_acfg,
+        matches_audited_default=bool(run_meta["matches_audited_default"]),
+        observed_step=run_meta["observed_step"],
+        has_eval_summary=clean_eval is not None,
+        training_metrics_override=training_metrics_override,
+    )
+
     stage_dir.mkdir(parents=True, exist_ok=False)
 
     file_hashes: dict[str, str] = {}
     file_sizes: dict[str, int] = {}
     for fname in classified["whitelisted_inference"]:
-        digest, nbytes = _copy_regular_nofollow(checkpoint_dir / fname, stage_dir / fname)
+        src_path = checkpoint_dir / fname
+        dst_path = stage_dir / fname
+        if fname == "adapter_config.json":
+            dst_path.write_text(
+                json.dumps(sanitized_acfg, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            digest, nbytes = _sha256_regular_nofollow(dst_path)
+        elif fname in ("tokenizer_config.json", "processor_config.json", "preprocessor_config.json"):
+            raw_json_txt = _read_text_regular_nofollow(src_path, label=fname)
+            parsed_cfg = parse_json_strict(raw_json_txt, label=fname)
+            if isinstance(parsed_cfg, dict) and ("name_or_path" in parsed_cfg or "_name_or_path" in parsed_cfg):
+                cleaned_cfg = {k: v for k, v in parsed_cfg.items() if k not in ("name_or_path", "_name_or_path")}
+                dst_path.write_text(
+                    json.dumps(cleaned_cfg, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                digest, nbytes = _sha256_regular_nofollow(dst_path)
+            else:
+                digest, nbytes = _copy_regular_nofollow(src_path, dst_path)
+        else:
+            digest, nbytes = _copy_regular_nofollow(src_path, dst_path)
         file_hashes[fname] = digest
         file_sizes[fname] = nbytes
 
@@ -977,11 +1556,12 @@ def stage_inference_lora_bundle(
     readme_text = generate_apros_lora_readme(
         target=target,
         repo_id=clean_repo,
-        adapter_config=classified["adapter_config"],
+        adapter_config=sanitized_acfg,
         adapter_weights_sha256=file_hashes["adapter_model.safetensors"],
         adapter_weights_bytes=file_sizes["adapter_model.safetensors"],
         private=private,
-        eval_summary_override=eval_summary_override,
+        eval_summary_override=clean_eval,
+        effective_training_metrics=eff_training_metrics,
     )
     readme_path = stage_dir / "README.md"
     readme_path.write_text(readme_text, encoding="utf-8", newline="\n")
@@ -997,7 +1577,6 @@ def stage_inference_lora_bundle(
     spec = UPLOAD_TARGETS[target]
     receipt_file_sha = dict(file_hashes)
     receipt_file_sha["SHA256SUMS"] = sums_sha
-    acfg = classified["adapter_config"]
     receipt_obj: dict[str, Any] = {
         "schema": "halo_lora_hf_bundle_receipt.v1",
         "repo_id": clean_repo,
@@ -1008,12 +1587,23 @@ def stage_inference_lora_bundle(
         "license_link": str(spec["license_link"]),
         "private_requested": private,
         "adapter_config_summary": {
-            "peft_type": str(acfg.get("peft_type", "LORA")),
-            "r": acfg.get("r"),
-            "lora_alpha": acfg.get("lora_alpha"),
-            "lora_dropout": acfg.get("lora_dropout"),
+            "peft_type": str(sanitized_acfg.get("peft_type", "LORA")),
+            "base_model_name_or_path": str(sanitized_acfg["base_model_name_or_path"]),
+            "revision": sanitized_acfg.get("revision"),
+            "r": sanitized_acfg.get("r"),
+            "lora_alpha": sanitized_acfg.get("lora_alpha"),
+            "lora_dropout": sanitized_acfg.get("lora_dropout"),
         },
-        "training_metrics": dict(spec["training_metrics"]),
+        "checkpoint_metadata": {
+            "matches_audited_default": bool(run_meta["matches_audited_default"]),
+            "dir_step": run_meta["dir_step"],
+            "trainer_global_step": run_meta["trainer_global_step"],
+            "observed_step": run_meta["observed_step"],
+            "base_model_sanitized_from_local_path": bool(acfg_san_meta["base_model_sanitized_from_local_path"]),
+        },
+        "training_metrics": eff_training_metrics,
+        "heldout_eval_attached": clean_eval is not None,
+        "eval_summary": clean_eval,
         "energy_power_status": "NVML_TELEMETRY_ABSENT",
         "energy_variance_disclaimer": ENERGY_VARIANCE_DISCLAIMER,
         "strict_inference_whitelist_enforced": True,
@@ -1034,6 +1624,9 @@ def stage_inference_lora_bundle(
         "excluded_forbidden_training": classified["excluded_forbidden_training"],
         "excluded_replaced_readme": classified["excluded_replaced_readme"],
         "excluded_unlisted": classified["excluded_unlisted"],
+        "checkpoint_metadata": receipt_obj["checkpoint_metadata"],
+        "base_model_sanitized_from_local_path": bool(acfg_san_meta["base_model_sanitized_from_local_path"]),
+        "heldout_eval_attached": clean_eval is not None,
         "file_sha256": receipt_obj["file_sha256"],
         "verification_receipt_payload_sha256": receipt_obj["payload_sha256"],
     }
@@ -1044,18 +1637,33 @@ def verify_staged_lora_bundle(
     *,
     expected_base_model: str,
     expected_repo_id: str,
+    expected_base_model_revision: str | None = None,
 ) -> dict[str, Any]:
     """Fail-closed verification gate on a staged HF LoRA upload directory prior to upload."""
     clean_repo = validate_hf_repo_id(expected_repo_id)
     found_files = assert_strict_inference_whitelist(stage_dir)
 
-    # Verify adapter_config.json strict JSON + LORA type
-    acfg = parse_json_strict((stage_dir / "adapter_config.json").read_text(encoding="utf-8"), label="adapter_config.json")
+    # Verify adapter_config.json strict JSON + LORA type + canonical HF base_model_name_or_path
+    acfg = parse_json_strict(
+        _read_text_regular_nofollow(stage_dir / "adapter_config.json", label="adapter_config.json"),
+        label="adapter_config.json",
+    )
     require_ok(
         isinstance(acfg, dict) and str(acfg.get("peft_type", "")).upper() == "LORA",
         "ERR_LORA_CHECKPOINT_INVALID",
         "staged adapter_config.json must declare peft_type == 'LORA'",
     )
+    require_ok(
+        acfg.get("base_model_name_or_path") == expected_base_model,
+        "ERR_LORA_CHECKPOINT_TARGET_MISMATCH",
+        f"staged adapter_config.json base_model_name_or_path={acfg.get('base_model_name_or_path')!r} != {expected_base_model!r}",
+    )
+    if expected_base_model_revision is not None:
+        require_ok(
+            acfg.get("revision") == expected_base_model_revision,
+            "ERR_LORA_CHECKPOINT_TARGET_MISMATCH",
+            f"staged adapter_config.json revision={acfg.get('revision')!r} != expected {expected_base_model_revision!r}",
+        )
 
     # Verify Apache-2.0 LICENSE and NOTICE_UPSTREAM_LICENSE.txt
     lic_txt = (stage_dir / "LICENSE").read_text(encoding="utf-8")
@@ -1172,6 +1780,46 @@ def _assert_safe_staging_root(stage_root: Path) -> Path:
     return stage_root
 
 
+def resolve_hf_secret_source(env_map: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Report actual HF secret attachment source (named Modal secret vs local environ vs none)."""
+    env_src = os.environ if env_map is None else env_map
+    hf_secret_name = str(env_src.get("HALO_MODAL_HF_SECRET_NAME", "")).strip()
+    if hf_secret_name:
+        return {
+            "mode": "modal_named_secret",
+            "secret_name": hf_secret_name,
+            "configured": True,
+        }
+    local_keys = [k for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN") if str(env_src.get(k, "")).strip()]
+    if local_keys:
+        return {
+            "mode": "local_environ",
+            "secret_name": None,
+            "env_keys": local_keys,
+            "configured": True,
+        }
+    return {
+        "mode": "none_configured",
+        "secret_name": None,
+        "default_secret_name": DEFAULT_HF_SECRET_NAME,
+        "configured": False,
+    }
+
+
+def _load_optional_json_mapping(path_str: str | None, *, label: str) -> dict[str, Any] | None:
+    if path_str is None or not str(path_str).strip():
+        return None
+    p = Path(str(path_str).strip()).expanduser()
+    require_ok(
+        p.exists() and not p.is_symlink() and p.is_file(),
+        "ERR_JSON_ARG_MISSING",
+        f"{label} file missing or symlinked: {p.name!r}",
+    )
+    obj = parse_json_strict(_read_text_regular_nofollow(p, label=label), label=label)
+    require_ok(isinstance(obj, dict) and len(obj) > 0, "ERR_JSON_ARG_INVALID", f"{label} must be a non-empty JSON object")
+    return obj
+
+
 def build_lora_upload_spec(
     *,
     target: str = "flagship1",
@@ -1184,6 +1832,7 @@ def build_lora_upload_spec(
     modal_profile: str = DEFAULT_MODAL_PROFILE,
     allowed_checkpoint_root: str = MODAL_OPTI_MOUNT,
     run_id: str | None = None,
+    env_override: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Single source of truth describing the Modal-to-HF private LoRA upload plan (fail-closed)."""
     require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
@@ -1208,6 +1857,7 @@ def build_lora_upload_spec(
 
     eff_run_id = validate_run_id(DEFAULT_DRYRUN_RUN_ID if run_id is None else run_id)
     will_upload = bool(execute_upload and not dry_run)
+    secret_src = resolve_hf_secret_source(env_override)
     return {
         "schema": "halo_modal_hf_upload_spec.v1",
         "modal_app_name": "halo-lora-hf-upload",
@@ -1221,6 +1871,7 @@ def build_lora_upload_spec(
         "license": str(spec["license"]),
         "license_link": str(spec["license_link"]),
         "checkpoint_path": eff_ckpt,
+        "checkpoint_matches_audited_default": _checkpoint_matches_audited_default_path(eff_ckpt, target=target),
         "volumes": {MODAL_OPTI_MOUNT: f"{MODAL_OPTI_CACHE_VOL}:ro"},
         "private": private,
         "confirm_public_flip": bool(confirm_public_flip),
@@ -1228,7 +1879,8 @@ def build_lora_upload_spec(
         "execute_upload": execute_upload,
         "will_upload": will_upload,
         "halo_cutoff_utc": HALO_CUTOFF_UTC,
-        "hf_secret_name": DEFAULT_HF_SECRET_NAME,
+        "hf_secret_name": secret_src.get("secret_name"),
+        "hf_secret_source": secret_src,
         "local_weights_written_bytes": 0,
         "whitelisted_required_files": list(REQUIRED_ADAPTER_FILES),
         "whitelisted_optional_tokenizer_files": sorted(OPTIONAL_INFERENCE_TOKENIZER_FILES),
@@ -1252,6 +1904,7 @@ def execute_modal_lora_hf_upload(
     hf_api: Any = None,
     env_override: Mapping[str, str] | None = None,
     eval_summary_override: Mapping[str, Any] | None = None,
+    training_metrics_override: Mapping[str, Any] | None = None,
     run_id: str | None = None,
 ) -> dict[str, Any]:
     """Run inside Modal container (or temp-dir unit test) to stage, audit, and optionally upload LoRA to HF."""
@@ -1266,6 +1919,7 @@ def execute_modal_lora_hf_upload(
         execute_upload=execute_upload,
         allowed_checkpoint_root=str(allowed_checkpoint_root),
         run_id=eff_run_id,
+        env_override=env_override,
     )
     _assert_safe_staging_root(stage_root)
     ckpt_dir = validate_lora_checkpoint_path(
@@ -1275,6 +1929,7 @@ def execute_modal_lora_hf_upload(
     )
     eff_repo = str(upload_spec["repo_id"])
     base_model = str(upload_spec["base_model"])
+    base_rev = upload_spec["base_model_revision"]
 
     stage_parent = Path(tempfile.mkdtemp(prefix=f"hf_lora_stage_{eff_run_id}_", dir=str(stage_root)))
     stage_dir = stage_parent / "bundle"
@@ -1286,11 +1941,14 @@ def execute_modal_lora_hf_upload(
             repo_id=eff_repo,
             private=private,
             eval_summary_override=eval_summary_override,
+            training_metrics_override=training_metrics_override,
+            allowed_checkpoint_root=allowed_checkpoint_root,
         )
         verified = verify_staged_lora_bundle(
             stage_dir,
             expected_base_model=base_model,
             expected_repo_id=eff_repo,
+            expected_base_model_revision=str(base_rev) if base_rev else None,
         )
 
         if dry_run or not execute_upload:
@@ -1307,6 +1965,9 @@ def execute_modal_lora_hf_upload(
                 "excluded_forbidden_training": staged["excluded_forbidden_training"],
                 "excluded_replaced_readme": staged["excluded_replaced_readme"],
                 "excluded_unlisted": staged["excluded_unlisted"],
+                "checkpoint_metadata": staged["checkpoint_metadata"],
+                "base_model_sanitized_from_local_path": staged["base_model_sanitized_from_local_path"],
+                "heldout_eval_attached": staged["heldout_eval_attached"],
                 "file_sha256": staged["file_sha256"],
                 "verification": verified,
                 "overall_pass": True,
@@ -1369,6 +2030,9 @@ def execute_modal_lora_hf_upload(
             "commit_url": commit_url,
             "staged_files": staged["staged_files"],
             "excluded_forbidden_training": staged["excluded_forbidden_training"],
+            "checkpoint_metadata": staged["checkpoint_metadata"],
+            "base_model_sanitized_from_local_path": staged["base_model_sanitized_from_local_path"],
+            "heldout_eval_attached": staged["heldout_eval_attached"],
             "file_sha256": staged["file_sha256"],
             "verification": verified,
             "overall_pass": True,
@@ -1387,6 +2051,9 @@ def run_upload_local_dryrun(
     private: bool = True,
     confirm_public_flip: bool = False,
     modal_profile: str = DEFAULT_MODAL_PROFILE,
+    eval_summary_override: Mapping[str, Any] | None = None,
+    training_metrics_override: Mapping[str, Any] | None = None,
+    env_override: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute $0.00 local CPU preflight for Modal->HF private LoRA upload (0 network calls, WEIGHTS=0)."""
     spec = build_lora_upload_spec(
@@ -1399,15 +2066,34 @@ def run_upload_local_dryrun(
         execute_upload=False,
         modal_profile=modal_profile,
         run_id=DEFAULT_DRYRUN_RUN_ID,
+        env_override=env_override,
+    )
+    clean_eval = sanitize_eval_summary_override(
+        eval_summary_override,
+        target=target,
+        checkpoint_path=spec["checkpoint_path"],
+    )
+    m_step = re.fullmatch(r"checkpoint-(\d+)", Path(str(spec["checkpoint_path"])).name)
+    obs_step = int(m_step.group(1)) if m_step is not None else None
+    preview_acfg = {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "lora_dropout": 0.05}
+    eff_tm = resolve_effective_training_metrics(
+        target=target,
+        adapter_config=preview_acfg,
+        matches_audited_default=bool(spec["checkpoint_matches_audited_default"]),
+        observed_step=obs_step,
+        has_eval_summary=clean_eval is not None,
+        training_metrics_override=training_metrics_override,
     )
     # Preview & leak-scan LICENSE, NOTICE_UPSTREAM_LICENSE.txt, and apros README.md in memory (0 disk weight bytes!).
     preview_readme = generate_apros_lora_readme(
         target=target,
         repo_id=str(spec["repo_id"]),
-        adapter_config={"peft_type": "LORA", "r": 32, "lora_alpha": 64, "lora_dropout": 0.05},
+        adapter_config=preview_acfg,
         adapter_weights_sha256="0" * 64,
         adapter_weights_bytes=383_495_376 if target == "coentry2" else 489_789_030,
         private=private,
+        eval_summary_override=clean_eval,
+        effective_training_metrics=eff_tm,
     )
     preview_notice = generate_upstream_notice_text(target)
     scan_text_for_public_leaks(APACHE_2_0_LICENSE_TEXT, label="preview:LICENSE")
@@ -1421,7 +2107,10 @@ def run_upload_local_dryrun(
         "modal_containers_launched": 0,
         "network_calls": 0,
         "local_weights_written_bytes": 0,
+        "preview_is_synthetic_placeholder": True,
+        "heldout_eval_attached": clean_eval is not None,
         "upload_spec": spec,
+        "effective_training_metrics": eff_tm,
         "preview_readme_sha256": hashlib.sha256(preview_readme.encode("utf-8")).hexdigest(),
         "preview_license_sha256": hashlib.sha256(APACHE_2_0_LICENSE_TEXT.encode("utf-8")).hexdigest(),
         "preview_notice_sha256": hashlib.sha256(preview_notice.encode("utf-8")).hexdigest(),
@@ -1499,7 +2188,19 @@ if _modal is not None:
         dry_run: bool = True,
         execute_upload: bool = False,
         commit_message: str = "",
+        eval_summary_json_text: str = "",
+        training_metrics_json_text: str = "",
     ) -> dict[str, Any]:
+        eval_override = (
+            parse_json_strict(eval_summary_json_text, label="eval_summary_json")
+            if eval_summary_json_text.strip()
+            else None
+        )
+        tm_override = (
+            parse_json_strict(training_metrics_json_text, label="training_metrics_json")
+            if training_metrics_json_text.strip()
+            else None
+        )
         return execute_modal_lora_hf_upload(
             target=target,
             repo_id=repo_id or None,
@@ -1511,6 +2212,8 @@ if _modal is not None:
             commit_message=commit_message or None,
             allowed_checkpoint_root=Path(MODAL_OPTI_MOUNT),
             stage_root=Path("/tmp"),
+            eval_summary_override=eval_override,
+            training_metrics_override=tm_override,
         )
 
     @app.local_entrypoint()
@@ -1525,6 +2228,8 @@ if _modal is not None:
         execute_upload: bool = False,
         remote_dry_run: bool = False,
         commit_message: str = "",
+        eval_summary_json: str = "",
+        training_metrics_json: str = "",
         modal_profile: str = DEFAULT_MODAL_PROFILE,
     ) -> None:
         eff_profile = enforce_public_modal_profile(
@@ -1538,6 +2243,8 @@ if _modal is not None:
             "cannot pass both --execute-upload and --remote-dry-run",
         )
         eff_private = False if public else private
+        eval_override = _load_optional_json_mapping(eval_summary_json or None, label="eval_summary_json")
+        tm_override = _load_optional_json_mapping(training_metrics_json or None, label="training_metrics_json")
         pre = run_upload_local_dryrun(
             target=target,
             repo_id=repo_id or None,
@@ -1545,10 +2252,18 @@ if _modal is not None:
             private=eff_private,
             confirm_public_flip=confirm_public_flip,
             modal_profile=eff_profile,
+            eval_summary_override=eval_override,
+            training_metrics_override=tm_override,
         )
         if not execute_upload and not remote_dry_run:
             sys.stdout.write(canonical_json_bytes(pre).decode("utf-8"))
             return
+        if execute_upload:
+            require_ok(
+                bool(_UPLOAD_SECRETS),
+                "ERR_HF_TOKEN_MISSING",
+                "live --execute-upload requires HALO_MODAL_HF_SECRET_NAME or local HF_TOKEN/HUGGING_FACE_HUB_TOKEN",
+            )
         eff_dry = not execute_upload
         res = upload_lora_to_hf.remote(
             target=target,
@@ -1559,6 +2274,8 @@ if _modal is not None:
             dry_run=eff_dry,
             execute_upload=execute_upload,
             commit_message=commit_message,
+            eval_summary_json_text=canonical_json_bytes(eval_override).decode("utf-8") if eval_override is not None else "",
+            training_metrics_json_text=canonical_json_bytes(tm_override).decode("utf-8") if tm_override is not None else "",
         )
         sys.stdout.write(canonical_json_bytes(res).decode("utf-8"))
 
@@ -1578,11 +2295,15 @@ def main(argv: list[str] | None = None) -> int:
     mode_grp.add_argument("--dry-run", action="store_true", default=True, help="$0 local preflight only (default).")
     mode_grp.add_argument("--execute-upload", action="store_true", help="Execute live Modal->HF upload (requires `modal run`).")
     parser.add_argument("--commit-message", type=str, default=None)
+    parser.add_argument("--eval-summary-json", type=str, default=None, help="Optional verified eval_report.json / summary JSON path.")
+    parser.add_argument("--training-metrics-json", type=str, default=None, help="Optional verified training metrics JSON path.")
     parser.add_argument("--modal-profile", type=str, default=DEFAULT_MODAL_PROFILE)
     args = parser.parse_args(argv)
 
     try:
         eff_profile = validate_modal_profile(args.modal_profile, env_map=os.environ)
+        eval_override = _load_optional_json_mapping(args.eval_summary_json, label="eval_summary_json")
+        tm_override = _load_optional_json_mapping(args.training_metrics_json, label="training_metrics_json")
         pre = run_upload_local_dryrun(
             target=args.target,
             repo_id=args.repo_id,
@@ -1590,6 +2311,8 @@ def main(argv: list[str] | None = None) -> int:
             private=bool(args.private),
             confirm_public_flip=bool(args.confirm_public_flip),
             modal_profile=eff_profile,
+            eval_summary_override=eval_override,
+            training_metrics_override=tm_override,
         )
     except OrthTriadError as exc:
         sys.stdout.write(json.dumps({"overall_pass": False, "error_code": exc.code, "error_message": exc.message}, sort_keys=True) + "\n")

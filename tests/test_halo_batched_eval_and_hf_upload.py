@@ -13,9 +13,11 @@ from __future__ import annotations
 from contextlib import contextmanager
 from fractions import Fraction
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
@@ -1776,6 +1778,55 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
             self.assertTrue(def_rec["checkpoint_metadata"]["matches_audited_default"])
             self.assertEqual(def_rec["training_metrics"]["metrics_provenance"], "audited_default_run")
             shutil.rmtree(def_bundle)
+
+    def test_upload_image_env_online_hf_while_preserving_offline_train_eval(self) -> None:
+        """Verify _UPLOAD_IMAGE_ENV sets HF_HUB_OFFLINE=0 while training/eval build_image_env stays HF_HUB_OFFLINE=1."""
+        upload_env = mhu._UPLOAD_IMAGE_ENV
+        train_env_pp = mho.build_image_env(include_pythonpath=True)
+        train_env_nopp = mho.build_image_env(include_pythonpath=False)
+
+        self.assertEqual(upload_env["HF_HUB_OFFLINE"], "0")
+        self.assertEqual(train_env_pp["HF_HUB_OFFLINE"], "1")
+        self.assertEqual(train_env_pp["TRANSFORMERS_OFFLINE"], "1")
+        self.assertEqual(train_env_nopp["HF_HUB_OFFLINE"], "1")
+        self.assertEqual(train_env_nopp["TRANSFORMERS_OFFLINE"], "1")
+        self.assertEqual(mho._IMAGE_ENV["HF_HUB_OFFLINE"], "1")
+        self.assertEqual(mho._IMAGE_ENV["TRANSFORMERS_OFFLINE"], "1")
+        self.assertEqual(mhe._EVAL_IMAGE_ENV["HF_HUB_OFFLINE"], "1")
+        self.assertEqual(mhe._EVAL_IMAGE_ENV["TRANSFORMERS_OFFLINE"], "1")
+        self.assertIsNot(upload_env, mho._IMAGE_ENV)
+        self.assertIsNot(upload_env, mhe._EVAL_IMAGE_ENV)
+
+        # Safe non-offline image env flags and local POSIX /tmp staging invariants remain intact.
+        self.assertNotIn("HF_HUB_DISABLE_TELEMETRY", upload_env)
+        for key in ("PYTHONDONTWRITEBYTECODE", "HALO_OPT_ORTHTRIAD_QSI", "TOKENIZERS_PARALLELISM", "HALO_DATASET_NUM_PROC", "TMPDIR", "TEMP", "TMP", "PYTHONPATH"):
+            self.assertEqual(upload_env[key], train_env_pp[key])
+        self.assertEqual(upload_env["TMPDIR"], "/tmp")
+        mho.assert_no_mount_paths_in_image_env(upload_env, mho.IMAGE_MOUNT_FORBIDDEN_PREFIXES)
+        mho.assert_local_posix_temp_env(upload_env, mho.IMAGE_MOUNT_FORBIDDEN_PREFIXES, probe_af_unix=False)
+
+        upload_src = (SCRIPTS_DIR / "modal_halo_hf_upload.py").read_text(encoding="utf-8")
+        self.assertIn(".env(_UPLOAD_IMAGE_ENV)", upload_src)
+
+        if importlib.util.find_spec("huggingface_hub") is not None:
+            probe_code = "import huggingface_hub.constants as c; print(int(c.HF_HUB_OFFLINE), int(c.is_offline_mode()), int(c.HF_HUB_DISABLE_TELEMETRY))"
+            up_proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", probe_code],
+                env=dict(upload_env),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(up_proc.stdout.strip(), "0 0 0")
+
+            tr_proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", probe_code],
+                env=dict(mho._IMAGE_ENV),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(tr_proc.stdout.strip(), "1 1 0")
 
 
 if __name__ == "__main__":

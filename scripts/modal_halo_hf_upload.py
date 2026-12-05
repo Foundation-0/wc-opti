@@ -2472,6 +2472,7 @@ def run_upload_local_dryrun(
 
 
 _UPLOAD_IMAGE_ENV: dict[str, str] = build_image_env(include_pythonpath=True)
+_UPLOAD_IMAGE_ENV["HF_HUB_OFFLINE"] = "0"
 assert_no_mount_paths_in_image_env(_UPLOAD_IMAGE_ENV, IMAGE_MOUNT_FORBIDDEN_PREFIXES)
 assert_local_posix_temp_env(_UPLOAD_IMAGE_ENV, IMAGE_MOUNT_FORBIDDEN_PREFIXES, probe_af_unix=False)
 

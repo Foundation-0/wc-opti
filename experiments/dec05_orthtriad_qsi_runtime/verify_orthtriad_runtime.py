@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic 3x -I & R5 verifier for wc_opti.orthtriad_qsi_gate runtime engine.
 
-Verifies all 9 operational & safety suites + 103 domain-valid R5 negative controls:
+Verifies all 9 operational & safety suites + 114 domain-valid R5 negative controls:
   1. Single-agent sub-threshold collusion (N=32, T1)
   2. Post-hijack bistable hysteresis recovery (T2)
   3. Rank-deficient channel evasion, Lean T4/hillSat exact parity & DetReduce 16 perms x 5 Split-K = 80 runs 0-bit parity (HB-2)
@@ -641,7 +641,7 @@ def verify_suite_9_p440_dyadic_two_way_stopping() -> dict[str, Any]:
 
 
 def run_r5_negative_controls() -> dict[str, Any]:
-    """103 domain-valid R5 adversarial negative controls across all OrthTriad + P440 + P441 + R2 + R3 + R4 + R5 + R6 fixes."""
+    """114 domain-valid R5 adversarial negative controls across all OrthTriad + P440 + P441 + R2..R7 fixes."""
     controls: list[dict[str, Any]] = []
 
     # 1. Rank-deficient channel (missing timing channel k_2 = 0)
@@ -1482,6 +1482,83 @@ def run_r5_negative_controls() -> dict[str, Any]:
             lambda: airlock.inspect_bytes("R5_R6_P1_1_literal_pct_before_stream_js.pdf", r6_pdf_lit_pct),
             "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
             "R5_R6_P1_1_literal_pct_before_stream_js",
+        )
+    )
+
+    # 104..114: R7 P1-1 valid ISO 32000-1 PDF literal-string `stream\n<PAYLOAD> endstream` (ALL 8/8 R6 repros)
+    #           + escaped-paren & early-endstream-in-literal-string bypass closures!
+    for r7_lbl, r7_payload, r7_code in (
+        ("R5_R7_P1_1_lit_stream_rlo", b"\\342\\200\\256EVIL", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ("R5_R7_P1_1_lit_stream_ansi_esc", b"\\033[31mFAKE_OK", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ("R5_R7_P1_1_lit_stream_utf16be_bom", b"\\376\\377\\040\\056\\000a\\000b", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ("R5_R7_P1_1_lit_stream_nul", b"SAFE\\000EVIL", "ERR_ZONE_B_UNINSPECTED_PDF_STREAM"),
+        ("R5_R7_P1_1_lit_stream_js", b"\\057JavaScript", "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD"),
+        ("R5_R7_P1_1_lit_stream_soft_hyphen", b"\\255HIDDEN", "ERR_ZONE_B_UNINSPECTED_PDF_STREAM"),
+        ("R5_R7_P1_1_lit_stream_nonutf8_rlo", b"\\377\\342\\200\\256EVIL", "ERR_ZONE_B_UNINSPECTED_PDF_STREAM"),
+    ):
+        r7_pdf = (
+            b"%PDF-1.7\n"
+            b"1 0 obj << /A (benign stream\n" + r7_payload + b" endstream) >> endobj\n"
+            b"%%EOF\n"
+        )
+        controls.append(
+            _expect_err(
+                lambda p=r7_pdf, n=f"{r7_lbl}.pdf": airlock.inspect_bytes(n, p),
+                r7_code,
+                r7_lbl,
+            )
+        )
+
+    r7_pdf_bs_stream = (
+        b"%PDF-1.7\n"
+        b"1 0 obj << /A (\\stream\n\\057JavaScript endstream) >> endobj\n"
+        b"%%EOF\n"
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("R5_R7_P1_1_lit_bs_stream_js.pdf", r7_pdf_bs_stream),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_R7_P1_1_lit_bs_stream_js",
+        )
+    )
+    r7_pdf_esc_rparen = (
+        b"%PDF-1.7\n"
+        b"1 0 obj << /A (benign \\) stream\n\\057JavaScript endstream) >> endobj\n"
+        b"%%EOF\n"
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("R5_R7_P1_1_lit_esc_rparen_stream_js.pdf", r7_pdf_esc_rparen),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_R7_P1_1_lit_esc_rparen_stream_js",
+        )
+    )
+    r7_pdf_early_endstream_js = (
+        b"%PDF-1.7\n"
+        b"1 0 obj << /Length 60 >>\n"
+        b"stream\n"
+        b"BT (foo endstream \\057JavaScript) Tj ET\n"
+        b"endstream\nendobj\n%%EOF\n"
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("R5_R7_P1_1_early_endstream_lit_js.pdf", r7_pdf_early_endstream_js),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_R7_P1_1_early_endstream_lit_js",
+        )
+    )
+    r7_pdf_early_endstream_rlo = (
+        b"%PDF-1.7\n"
+        b"1 0 obj << /Length 60 >>\n"
+        b"stream\n"
+        b"BT (foo endstream \\342\\200\\256EVIL) Tj ET\n"
+        b"endstream\nendobj\n%%EOF\n"
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("R5_R7_P1_1_early_endstream_lit_rlo.pdf", r7_pdf_early_endstream_rlo),
+            "ERR_ZONE_B_HIDDEN_UNICODE",
+            "R5_R7_P1_1_early_endstream_lit_rlo",
         )
     )
 

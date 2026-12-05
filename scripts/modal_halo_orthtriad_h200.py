@@ -26,6 +26,7 @@ import argparse
 from fractions import Fraction
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -332,11 +333,23 @@ def _is_complete_model_snapshot_dir(snap_dir: Path) -> tuple[bool, list[str]]:
         snap_root = snap_dir.resolve()
     except OSError:
         return False, []
-    blobs_root = (
-        (snap_dir.parent.parent / "blobs").resolve()
-        if snap_dir.parent.name == "snapshots" and (snap_dir.parent.parent / "blobs").is_dir()
-        else None
-    )
+    blobs_root: Path | None = None
+    if snap_dir.parent.name == "snapshots" and not snap_dir.parent.is_symlink():
+        repo_root_cand = snap_dir.parent.parent
+        blobs_cand = repo_root_cand / "blobs"
+        if blobs_cand.is_dir() and not blobs_cand.is_symlink():
+            try:
+                repo_root_resolved = repo_root_cand.resolve()
+                blobs_resolved = blobs_cand.resolve()
+            except OSError:
+                repo_root_resolved = None
+                blobs_resolved = None
+            if (
+                blobs_resolved is not None
+                and repo_root_resolved is not None
+                and blobs_resolved.is_relative_to(repo_root_resolved)
+            ):
+                blobs_root = blobs_resolved
     if not _is_within_snapshot_or_hub_blobs(snap_dir / "config.json", snap_root=snap_root, blobs_root=blobs_root):
         return False, []
     st_index = snap_dir / "model.safetensors.index.json"
@@ -378,11 +391,14 @@ def _find_verified_hub_snapshot(
     """Locate a complete verified snapshot under `<hub_root>/models--<org>--<repo>/snapshots/<rev>` (strictly confined)."""
     repo_dir = hub_root / _model_hub_cache_slug(model_id)
     snaps_dir = repo_dir / "snapshots"
-    if not snaps_dir.is_dir():
+    if repo_dir.is_symlink() or snaps_dir.is_symlink() or not snaps_dir.is_dir():
         return None, []
     try:
+        hub_resolved = hub_root.resolve()
         snaps_root = snaps_dir.resolve()
     except OSError:
+        return None, []
+    if not snaps_root.is_relative_to(hub_resolved):
         return None, []
 
     def _check_snapshot_cand(rev: str) -> tuple[Path | None, list[str]]:
@@ -1151,9 +1167,10 @@ def _load_live_halo_client(*, environment_id: str, max_events_per_sec: float) ->
     )
     import halo_client as hc  # type: ignore[import-not-found]
 
-    # HaloClient reads WHITECIRCLE_API_KEY strictly in-memory via load_key_in_memory(None).
+    # R7 P2-5: Pass WHITECIRCLE_API_KEY strictly in-memory (never falling back to HALO_KEY_FILE or chabi/halo.txt).
     return hc.HaloClient(
-        key_file=None,
+        api_key=api_key,
+        key_source="env:WHITECIRCLE_API_KEY",
         environment_id=environment_id,
         max_events_per_sec=max_events_per_sec,
     )
@@ -1241,6 +1258,22 @@ def _run_watched_rlvr_subprocess(
         "ERR_INVALID_WATCHDOG_CONFIG",
         "max_consecutive_credit_errors must be positive int",
     )
+    require_ok(
+        isinstance(credit_poll_interval_s, (int, float))
+        and not isinstance(credit_poll_interval_s, bool)
+        and math.isfinite(float(credit_poll_interval_s))
+        and float(credit_poll_interval_s) > 0.0,
+        "ERR_INVALID_WATCHDOG_CONFIG",
+        "credit_poll_interval_s must be positive finite number",
+    )
+    require_ok(
+        isinstance(watchdog_poll_s, (int, float))
+        and not isinstance(watchdog_poll_s, bool)
+        and math.isfinite(float(watchdog_poll_s))
+        and float(watchdog_poll_s) > 0.0,
+        "ERR_INVALID_WATCHDOG_CONFIG",
+        "watchdog_poll_s must be positive finite number",
+    )
     stage_halo_cap_micros = int(halo_cap_q * 1_000_000)
     t_sub_start = float(clock_mono_fn())
     last_credit_poll = t_sub_start
@@ -1267,22 +1300,37 @@ def _run_watched_rlvr_subprocess(
                 elapsed_total_ms = int(round(elapsed_total_s * 1000.0))
                 actual_modal_usd_q = Fraction(elapsed_total_ms, 3_600_000) * H200_HOURLY_USD
 
-                if hasattr(client, "credit_summary") and (rc is not None or (now - last_credit_poll) >= credit_poll_interval_s):
-                    try:
-                        c_status, c_sum, _ = client.credit_summary(budget_usd=float(HALO_API_BUDGET_USD))
-                        if int(c_status) == 200 and isinstance(c_sum, Mapping) and "spent_micros" in c_sum:
-                            latest_spent_micros = int(c_sum["spent_micros"])
-                            credit_polls += 1
-                            consecutive_credit_errors = 0
-                            last_credit_err_msg = ""
-                        else:
+                final_credit_probe_failed = False
+                if hasattr(client, "credit_summary") and (
+                    rc is not None or (now - last_credit_poll) >= float(credit_poll_interval_s)
+                ):
+                    attempts = max(1, max_consecutive_credit_errors - consecutive_credit_errors) if rc is not None else 1
+                    for attempt_idx in range(attempts):
+                        try:
+                            c_status, c_sum, _ = client.credit_summary(budget_usd=float(HALO_API_BUDGET_USD))
+                            if int(c_status) == 200 and isinstance(c_sum, Mapping) and "spent_micros" in c_sum:
+                                latest_spent_micros = int(c_sum["spent_micros"])
+                                credit_polls += 1
+                                consecutive_credit_errors = 0
+                                last_credit_err_msg = ""
+                                final_credit_probe_failed = False
+                                break
                             consecutive_credit_errors += 1
                             total_credit_errors += 1
                             last_credit_err_msg = f"non-200 or malformed credit_summary (status={c_status})"
-                    except Exception as exc:
-                        consecutive_credit_errors += 1
-                        total_credit_errors += 1
-                        last_credit_err_msg = f"{type(exc).__name__}: {exc}"
+                            if rc is not None:
+                                final_credit_probe_failed = True
+                        except Exception as exc:
+                            consecutive_credit_errors += 1
+                            total_credit_errors += 1
+                            last_credit_err_msg = f"{type(exc).__name__}: {exc}"
+                            if rc is not None:
+                                final_credit_probe_failed = True
+                        if rc is not None:
+                            if consecutive_credit_errors >= max_consecutive_credit_errors:
+                                break
+                            if attempt_idx + 1 < attempts:
+                                sleep_fn(min(float(watchdog_poll_s), 1.0))
                     last_credit_poll = now
 
                 delta_micros = max(0, latest_spent_micros - initial_spent_micros)
@@ -1297,10 +1345,10 @@ def _run_watched_rlvr_subprocess(
                             "ERR_HALO_BUDGET_CAP_EXCEEDED",
                             f"live White Circle spend breached cap (spent_micros={latest_spent_micros}, delta={delta_micros})",
                         )
-                    if credit_probe_breached:
+                    if credit_probe_breached or final_credit_probe_failed:
                         raise OrthTriadError(
                             "ERR_HALO_CREDIT_PROBE_FAILED",
-                            f"White Circle credit_summary failed {consecutive_credit_errors} consecutive times: {last_credit_err_msg}",
+                            f"final post-exit White Circle credit_summary failed fail-closed ({consecutive_credit_errors} consecutive error(s)): {last_credit_err_msg}",
                         )
                     if modal_breached:
                         raise OrthTriadError(
@@ -1379,6 +1427,19 @@ def execute_live_h200_rlvr_stage(
     """Execute the real live H200 OrthTriad + P441 + P440 + HaloClient + HALO RLVR container stage."""
     t_start = float(clock_mono_fn())
     require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
+    require_ok(
+        type(max_consecutive_credit_errors) is int and max_consecutive_credit_errors >= 1,
+        "ERR_INVALID_WATCHDOG_CONFIG",
+        "max_consecutive_credit_errors must be positive int",
+    )
+    require_ok(
+        isinstance(credit_poll_interval_s, (int, float))
+        and not isinstance(credit_poll_interval_s, bool)
+        and math.isfinite(float(credit_poll_interval_s))
+        and float(credit_poll_interval_s) > 0.0,
+        "ERR_INVALID_WATCHDOG_CONFIG",
+        "credit_poll_interval_s must be positive finite number",
+    )
     spec = STAGE_SPECS[stage]
     timeout_s = int(spec["timeout_s"])
     modal_cap_q: Fraction = spec["modal_cap_usd_q"]
@@ -1836,7 +1897,8 @@ if _modal is not None:
     _MODAL_SECRETS = [halo_api_secret]
     hf_secret_name = os.environ.get("HALO_MODAL_HF_SECRET_NAME", "").strip()
     if hf_secret_name:
-        _MODAL_SECRETS.append(_modal.Secret.from_name(hf_secret_name, required_keys=["HF_TOKEN"]))
+        # R7 P2-2: Omit required_keys so named secrets holding either HF_TOKEN or HUGGING_FACE_HUB_TOKEN work cleanly.
+        _MODAL_SECRETS.append(_modal.Secret.from_name(hf_secret_name))
     else:
         _local_hf_keys = [k for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN") if os.environ.get(k, "").strip()]
         if _local_hf_keys:

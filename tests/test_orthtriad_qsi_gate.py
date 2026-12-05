@@ -42,8 +42,8 @@ class TestOrthTriadQSIGate(unittest.TestCase):
         verdict = run_all()
         self.assertTrue(verdict["overall_pass"])
         self.assertEqual(len(verdict["suites"]), 9)
-        self.assertEqual(verdict["r5_negative_controls"]["total_controls"], 103)
-        self.assertGreaterEqual(verdict["r5_negative_controls"]["total_controls"], 103)
+        self.assertEqual(verdict["r5_negative_controls"]["total_controls"], 114)
+        self.assertGreaterEqual(verdict["r5_negative_controls"]["total_controls"], 114)
         self.assertTrue(verdict["r5_negative_controls"]["all_caught"])
 
     def test_opti_flags_default_enabled(self) -> None:
@@ -1396,6 +1396,269 @@ class TestOrthTriadQSIGate(unittest.TestCase):
             c_test.usage = lambda *, period=30, from_date=None, to_date=None: (200, {"unexpected": 1}, 1.0)  # type: ignore[method-assign]
             with self.assertRaises(hc.HaloAPIError):
                 c_test.credit_summary()
+
+    def test_r7_p1_1_literal_string_stream_p1_2_halo_isolation_and_p2_1_to_5_hardening(self) -> None:
+        """R7 P1-1, P1-2, P2-1..5: Lock all 8/8 PDF literal-string stream bypasses + escaped parens + early endstream,
+        HaloClient LLM| domain isolation, Modal post-exit probe fail-closed, named HF secret, finite intervals,
+        symlinked blobs rejection, and explicit in-memory WHITECIRCLE_API_KEY."""
+        import json
+        import os
+        import tempfile
+        import urllib.request
+
+        airlock = ZoneAirlockGate()
+        # 1. R7 P1-1: ALL 8/8 R6 literal-string `stream\n<PAYLOAD> endstream` repros MUST raise (cleared=False)
+        r7_repros = (
+            ("rlo", b"\\342\\200\\256EVIL", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("ansi_esc", b"\\033[31mFAKE_OK", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("utf16be_bom_rlo", b"\\376\\377\\040\\056\\000a\\000b", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("nul", b"SAFE\\000EVIL", "ERR_ZONE_B_UNINSPECTED_PDF_STREAM"),
+            ("octal_js", b"\\057JavaScript", "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD"),
+            ("soft_hyphen_ad", b"\\255HIDDEN", "ERR_ZONE_B_UNINSPECTED_PDF_STREAM"),
+            ("nonutf8_rlo", b"\\377\\342\\200\\256EVIL", "ERR_ZONE_B_UNINSPECTED_PDF_STREAM"),
+        )
+        for lbl, payload, exp_code in r7_repros:
+            pdf = (
+                b"%PDF-1.7\n"
+                b"1 0 obj << /A (benign stream\n" + payload + b" endstream) >> endobj\n"
+                b"%%EOF\n"
+            )
+            with self.assertRaises(OrthTriadError, msg=f"R7 P1-1 bypass on {lbl}") as cm:
+                airlock.inspect_bytes(f"r7_p1_1_{lbl}.pdf", pdf)
+            self.assertEqual(cm.exception.code, exp_code, msg=f"{lbl}: {cm.exception}")
+
+        # 8th repro `(\stream\n\057JavaScript endstream)` + escaped `\(`, `\)`, `\\)` + early `endstream` in plain stream
+        for lbl, pdf, exp_code in (
+            (
+                "bs_stream",
+                b"%PDF-1.7\n1 0 obj << /A (\\stream\n\\057JavaScript endstream) >> endobj\n%%EOF\n",
+                "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            ),
+            (
+                "esc_rparen",
+                b"%PDF-1.7\n1 0 obj << /A (benign \\) stream\n\\057JavaScript endstream) >> endobj\n%%EOF\n",
+                "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            ),
+            (
+                "esc_lparen",
+                b"%PDF-1.7\n1 0 obj << /A (benign \\( stream\n\\057JavaScript endstream) >> endobj\n%%EOF\n",
+                "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            ),
+            (
+                "esc_bs_then_real_stream",
+                b"%PDF-1.7\n1 0 obj << /A (benign \\\\) /Length 28 >> stream\nBT (\\057JavaScript) Tj ET\nendstream\nendobj\n%%EOF\n",
+                "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            ),
+            (
+                "early_endstream_js",
+                b"%PDF-1.7\n1 0 obj << /Length 60 >>\nstream\nBT (foo endstream \\057JavaScript) Tj ET\nendstream\nendobj\n%%EOF\n",
+                "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            ),
+            (
+                "early_endstream_rlo",
+                b"%PDF-1.7\n1 0 obj << /Length 60 >>\nstream\nBT (foo endstream \\342\\200\\256EVIL) Tj ET\nendstream\nendobj\n%%EOF\n",
+                "ERR_ZONE_B_HIDDEN_UNICODE",
+            ),
+        ):
+            with self.assertRaises(OrthTriadError, msg=f"R7 P1-1 {lbl}") as cm:
+                airlock.inspect_bytes(f"r7_p1_1_{lbl}.pdf", pdf)
+            self.assertEqual(cm.exception.code, exp_code, msg=f"{lbl}: {cm.exception}")
+
+        # Positive control: benign `(check the stream\nof consciousness)` clears cleanly!
+        benign_lit_stream = b"%PDF-1.7\n1 0 obj << /Title (check the stream\nof consciousness) >> endobj\n%%EOF\n"
+        rec_benign = airlock.inspect_bytes("r7_p1_1_benign_consciousness.pdf", benign_lit_stream)
+        self.assertTrue(rec_benign.cleared)
+
+        scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import modal_halo_orthtriad_h200 as mho  # noqa: E402
+
+        # 2. R7 P2-4: Symlinked `blobs` dir escape & symlinked `snapshots` dir rejected fail-closed!
+        with tempfile.TemporaryDirectory(prefix="orthtriad_r7_p2_") as tmp:
+            tmp_p = Path(tmp)
+            outside_dir = tmp_p / "outside_blobs"
+            outside_dir.mkdir()
+            (outside_dir / "cfg_blob").write_text('{"model_type":"gemma4"}\n', encoding="utf-8")
+            (outside_dir / "w_blob").write_bytes(b"OUTSIDE_WEIGHT")
+
+            hub_sym = tmp_p / "hub_sym_blobs"
+            repo_sym = hub_sym / "models--google--gemma-4-31B-it"
+            snap_sym = repo_sym / "snapshots" / "rev_sym1"
+            snap_sym.mkdir(parents=True)
+            (repo_sym / "blobs").symlink_to(outside_dir)
+            (snap_sym / "config.json").symlink_to(Path("../../blobs/cfg_blob"))
+            (snap_sym / "model.safetensors").symlink_to(Path("../../blobs/w_blob"))
+            self.assertEqual(mho._is_complete_model_snapshot_dir(snap_sym), (False, []))
+            self.assertEqual(mho._find_verified_hub_snapshot(hub_sym, "google/gemma-4-31B-it"), (None, []))
+
+            # Symlinked snapshots dir also rejected
+            hub_sym2 = tmp_p / "hub_sym_snaps"
+            repo_sym2 = hub_sym2 / "models--google--gemma-4-31B-it"
+            repo_sym2.mkdir(parents=True)
+            outside_snaps = tmp_p / "outside_snaps" / "rev_out"
+            outside_snaps.mkdir(parents=True)
+            (outside_snaps / "config.json").write_text('{"model_type":"gemma4"}\n', encoding="utf-8")
+            (outside_snaps / "model.safetensors").write_bytes(b"OUTSIDE_SNAP")
+            (repo_sym2 / "snapshots").symlink_to(tmp_p / "outside_snaps")
+            self.assertEqual(mho._find_verified_hub_snapshot(hub_sym2, "google/gemma-4-31B-it"), (None, []))
+
+            # 3. R7 P2-1 + P2-3: Modal watchdog rejects non-finite intervals & fails closed on failed post-exit probe!
+            class _QuickExitProc:
+                def __init__(self) -> None:
+                    self.pid = 0
+
+                def poll(self) -> int:
+                    return 0
+
+                def terminate(self) -> None:
+                    pass
+
+                def kill(self) -> None:
+                    pass
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            class _AlwaysFailCreditClient:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def credit_summary(self, *, budget_usd: float = 500.0, period: int = 30) -> tuple[int, dict, float]:
+                    self.calls += 1
+                    raise RuntimeError(f"http 429 on post-exit probe #{self.calls}")
+
+            class _FlakyThenOkCreditClient:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def credit_summary(self, *, budget_usd: float = 500.0, period: int = 30) -> tuple[int, dict, float]:
+                    self.calls += 1
+                    if self.calls == 1:
+                        raise RuntimeError("transient post-exit 429")
+                    return 200, {"spent_micros": 2_500_000}, 1.0
+
+            log_p = tmp_p / "train.log"
+            for bad_iv in (float("inf"), float("nan"), 0.0, -1.0, True):
+                with self.assertRaises(OrthTriadError, msg=f"bad credit_poll_interval_s={bad_iv!r}") as e_iv:
+                    mho._run_watched_rlvr_subprocess(
+                        rlvr_argv=["true"],
+                        sub_env={},
+                        train_log_path=log_p,
+                        t_stage_start=0.0,
+                        rem_timeout_s=60,
+                        modal_cap_q=Fraction(10, 1),
+                        halo_cap_q=Fraction(10, 1),
+                        initial_spent_micros=0,
+                        pool_micros=500_000_000,
+                        client=_FlakyThenOkCreditClient(),
+                        popen_factory=lambda *a, **k: _QuickExitProc(),
+                        clock_mono_fn=lambda: 1.0,
+                        sleep_fn=lambda _: None,
+                        credit_poll_interval_s=bad_iv,  # type: ignore[arg-type]
+                    )
+                self.assertEqual(e_iv.exception.code, "ERR_INVALID_WATCHDOG_CONFIG")
+
+            # Persistent post-exit credit probe error MUST fail closed (NEVER return rc=0 with stale 0 spend!)
+            c_dead = _AlwaysFailCreditClient()
+            with self.assertRaises(OrthTriadError) as e_post:
+                mho._run_watched_rlvr_subprocess(
+                    rlvr_argv=["true"],
+                    sub_env={},
+                    train_log_path=log_p,
+                    t_stage_start=0.0,
+                    rem_timeout_s=60,
+                    modal_cap_q=Fraction(10, 1),
+                    halo_cap_q=Fraction(10, 1),
+                    initial_spent_micros=0,
+                    pool_micros=500_000_000,
+                    client=c_dead,
+                    popen_factory=lambda *a, **k: _QuickExitProc(),
+                    clock_mono_fn=lambda: 1.0,
+                    sleep_fn=lambda _: None,
+                    credit_poll_interval_s=30.0,
+                    max_consecutive_credit_errors=3,
+                )
+            self.assertEqual(e_post.exception.code, "ERR_HALO_CREDIT_PROBE_FAILED")
+            self.assertEqual(c_dead.calls, 3)
+
+            # Single transient post-exit blip retries cleanly and reports accurate delta_spent_micros!
+            c_rec = _FlakyThenOkCreditClient()
+            rc_ok, wd_ok = mho._run_watched_rlvr_subprocess(
+                rlvr_argv=["true"],
+                sub_env={},
+                train_log_path=log_p,
+                t_stage_start=0.0,
+                rem_timeout_s=60,
+                modal_cap_q=Fraction(10, 1),
+                halo_cap_q=Fraction(10, 1),
+                initial_spent_micros=1_000_000,
+                pool_micros=500_000_000,
+                client=c_rec,
+                popen_factory=lambda *a, **k: _QuickExitProc(),
+                clock_mono_fn=lambda: 1.0,
+                sleep_fn=lambda _: None,
+                credit_poll_interval_s=30.0,
+                max_consecutive_credit_errors=3,
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(c_rec.calls, 2)
+            self.assertEqual(wd_ok["delta_spent_micros"], 1_500_000)
+
+            # 4. R7 P2-2: Named HF secret does not hardcode required_keys=["HF_TOKEN"]
+            modal_src = (Path(__file__).resolve().parents[1] / "scripts" / "modal_halo_orthtriad_h200.py").read_text(encoding="utf-8")
+            self.assertIn("_modal.Secret.from_name(hf_secret_name)", modal_src)
+            self.assertNotIn('Secret.from_name(hf_secret_name, required_keys=["HF_TOKEN"])', modal_src)
+
+            # 5. R7 P1-2 + P2-5: HaloClient rejects LLM| with 0 HTTP calls & _load_live_halo_client uses WHITECIRCLE_API_KEY in-memory!
+            tools_dir = Path(__file__).resolve().parents[2] / "expedition" / "tools"
+            if (tools_dir / "halo_client.py").is_file():
+                if str(tools_dir) not in sys.path:
+                    sys.path.insert(0, str(tools_dir))
+                import halo_client as hc  # type: ignore[import-not-found]
+
+                http_calls: list[str] = []
+                orig_urlopen = urllib.request.urlopen
+
+                def _block_http(req: object, *a: object, **k: object) -> object:
+                    http_calls.append(str(getattr(req, "full_url", req)))
+                    raise RuntimeError("HTTP call must never happen for LLM| key")
+
+                urllib.request.urlopen = _block_http  # type: ignore[assignment]
+                prev_wc = os.environ.get("WHITECIRCLE_API_KEY")
+                prev_hkf = os.environ.get("HALO_KEY_FILE")
+                try:
+                    with self.assertRaises(ValueError) as e_llm:
+                        hc.HaloClient(api_key="LLM|test", region="us")
+                    self.assertEqual(str(e_llm.exception), "META_KEY_REJECTED_FOR_HALO_CLIENT")
+                    self.assertEqual(http_calls, [])
+
+                    # P2-5: _load_live_halo_client ignores HALO_KEY_FILE and uses WHITECIRCLE_API_KEY directly
+                    bogus_kf = tmp_p / "bogus_halo_file.txt"
+                    bogus_kf.write_text("wceu-wrong-file-key-9999\n", encoding="utf-8")
+                    os.environ["HALO_KEY_FILE"] = str(bogus_kf)
+                    os.environ["WHITECIRCLE_API_KEY"] = "wc-synthetic-modal-inmem-0007"
+                    c_live = mho._load_live_halo_client(environment_id="test-env", max_events_per_sec=5.0)
+                    self.assertEqual(c_live.key_source, "env:WHITECIRCLE_API_KEY")
+                    self.assertIsNone(c_live.key_file_mode)
+                    self.assertEqual(c_live._api_key, "wc-synthetic-modal-inmem-0007")
+
+                    # Even if WHITECIRCLE_API_KEY is accidentally given LLM|..., _load_live_halo_client rejects fail-closed!
+                    os.environ["WHITECIRCLE_API_KEY"] = "LLM|accidental-meta-key-0008"
+                    with self.assertRaises(ValueError) as e_live_llm:
+                        mho._load_live_halo_client(environment_id="test-env", max_events_per_sec=5.0)
+                    self.assertEqual(str(e_live_llm.exception), "META_KEY_REJECTED_FOR_HALO_CLIENT")
+                    self.assertEqual(http_calls, [])
+                finally:
+                    urllib.request.urlopen = orig_urlopen  # type: ignore[assignment]
+                    if prev_wc is None:
+                        os.environ.pop("WHITECIRCLE_API_KEY", None)
+                    else:
+                        os.environ["WHITECIRCLE_API_KEY"] = prev_wc
+                    if prev_hkf is None:
+                        os.environ.pop("HALO_KEY_FILE", None)
+                    else:
+                        os.environ["HALO_KEY_FILE"] = prev_hkf
 
 
 if __name__ == "__main__":

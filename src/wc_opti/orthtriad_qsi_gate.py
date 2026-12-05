@@ -913,7 +913,7 @@ class ZoneAirlockGate:
         fail_on_unmatched: bool = False,
         skip_pdf_comments: bool = False,
     ) -> tuple[list[tuple[int, int, bytes]], bool]:
-        """R5 P1-4 + R6 P1-1: Strict O(N) linear bytes.find scanner for PDF stream...endstream blocks (ISO 32000-1 % comment-aware, 0 regex backtracking)."""
+        """R5 P1-4 + R6/R7 P1-1: Strict O(N) linear bytes.find scanner for PDF stream...endstream blocks (ISO 32000-1 % comment & literal-string paren_depth aware, 0 regex backtracking)."""
         n = len(raw_low)
         blocks: list[tuple[int, int, bytes]] = []
         has_unmatched_stream = False
@@ -1032,6 +1032,10 @@ class ZoneAirlockGate:
                     pos = body_start
                     lex_pos = body_start
                     in_comment = False
+                    continue
+                if paren_depth > 0:
+                    pos = body_start
+                    lex_pos = body_start
                     continue
 
             # Charge aggregate stream-count budget on EVERY valid stream header (closes unmatched flood DoS!)
@@ -1245,11 +1249,11 @@ class ZoneAirlockGate:
                 outer_chunks: list[bytes] = []
                 last_end = 0
                 for blk_start, blk_end, stream_body in stream_blocks:
-                    outer_chunks.append(raw[last_end:blk_start])
-                    last_end = blk_end
                     rem_cap = eff_budget.remaining_inflate_budget()
                     ok_zlib, inflated, unused_tail = ZoneAirlockGate._bounded_inflate_zlib(stream_body, rem_cap)
                     if ok_zlib:
+                        outer_chunks.append(raw[last_end:blk_start])
+                        last_end = blk_end
                         saw_compressed_stream = True
                         eff_budget.record_inflated(len(inflated))
                         inflated_outer = ZoneAirlockGate._scan_raw_pdf_threats(
@@ -1356,8 +1360,11 @@ class ZoneAirlockGate:
                             _depth=_depth + 1,
                             _already_raw_scanned_ascii=plain_outer.isascii(),
                         )
-                outer_chunks.append(raw[last_end:])
-                outer_raw = b"\n".join(outer_chunks)
+                if not outer_chunks:
+                    outer_raw = raw
+                else:
+                    outer_chunks.append(raw[last_end:])
+                    outer_raw = b"\n".join(outer_chunks)
 
         if eff_in_pdf and has_unmatched_stream:
             raise OrthTriadError(

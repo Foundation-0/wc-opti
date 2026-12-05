@@ -20,13 +20,16 @@ from fractions import Fraction
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
 from typing import Any, Sequence
 import unittest
 from unittest import mock
+import warnings
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -48,6 +51,7 @@ from wc_opti.eval_orthtriad_wc import (  # noqa: E402
     CHANNEL_STATUS_NON_CHANNEL_MODEL,
     CHANNEL_STATUS_UNCHANNELLED_EXPLICIT_FALLBACK,
     HeldOutEvalItem,
+    LIVE_WC_ENVIRONMENT_ID,
     LIVE_WC_POLICY_IDS,
     WhiteCircle3PolicyScorer,
     _validate_stop_meta_entry,
@@ -1898,6 +1902,643 @@ class TestHaloWave2Fixes(unittest.TestCase):
         )
         self.assertTrue(f1_real_dry["overall_pass"])
         self.assertTrue(f1_real_dry["live_execution_spec"]["wc_rescore_train"])
+        self.assertEqual(f1_real_dry["live_execution_spec"]["environment_id"], LIVE_WC_ENVIRONMENT_ID)
+        self.assertEqual(f1_real_dry["live_execution_spec"]["attached_policy_ids"], list(LIVE_WC_POLICY_IDS))
+
+        # R16: Real flagship1-wave2 dry-run with --reuse-rescored-data-dir
+        f1_reuse_dry = mho.run_orthtriad_modal_dryrun(
+            stage="flagship1-wave2",
+            max_wall_seconds=2180,
+            reuse_rescored_data_dir="/orthtriad_runs/flagship1-wave2_meta_20261205T221155Z_3814498c/data",
+        )
+        self.assertTrue(f1_reuse_dry["overall_pass"])
+        self.assertEqual(f1_reuse_dry["live_execution_spec"]["wc_rescore_mode"], "reused_persisted_data_dir")
+        self.assertFalse(f1_reuse_dry["live_execution_spec"]["wc_rescore_train"])
+        self.assertEqual(
+            f1_reuse_dry["live_execution_spec"]["reuse_rescored_data_dir"],
+            "/opti_vol/orthtriad_runs/flagship1-wave2_meta_20261205T221155Z_3814498c/data",
+        )
+        self.assertEqual(
+            f1_reuse_dry["live_execution_spec"]["reuse_rescored_volume_rel_path"],
+            "/orthtriad_runs/flagship1-wave2_meta_20261205T221155Z_3814498c/data",
+        )
+
+        # R16: REAL HaloArgumentParser(allow_extra_keys=False) across ALL 5 RLVR stages verifying
+        # generate_eval_examples is False, save_strategy == "steps", 0 < save_steps < max_steps, save_total_limit == 2!
+        halo_root_str = str(mho.SIBLING_HALO_PRIVATE_DIR)
+        inserted_halo = False
+        if halo_root_str not in sys.path:
+            sys.path.insert(0, halo_root_str)
+            inserted_halo = True
+        try:
+            from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments  # type: ignore[import-not-found]
+            from halo.configs.parallelism_arguments import ParallelismArguments  # type: ignore[import-not-found]
+            from halo.configs.parser import HaloArgumentParser  # type: ignore[import-not-found]
+            from halo.configs.script_arguments import ModelArguments  # type: ignore[import-not-found]
+
+            with tempfile.TemporaryDirectory(prefix="r16_halo_parse_") as td_h:
+                tdh = Path(td_h)
+                for stage, spec in sorted(mho.STAGE_SPECS.items()):
+                    yml = mho.build_stage_rlvr_recipe_yaml(
+                        stage=stage,
+                        model_id=str(spec["model_id"]),
+                        max_steps=int(spec["default_max_steps"]),
+                        output_dir=str(tdh / f"out_{stage}"),
+                    )
+                    yp = tdh / f"{stage}.yaml"
+                    yp.write_text(yml, encoding="utf-8")
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings("ignore", category=FutureWarning, module=r"transformers\.training_args")
+                        hp = HaloArgumentParser(
+                            (OfflineGRPOScriptArguments, OfflineGRPOConfig, ModelArguments, ParallelismArguments)
+                        )
+                        s_args, g_cfg, _m_args, _ = hp.parse_yaml_file(str(yp), allow_extra_keys=False)
+                    self.assertIs(s_args.generate_eval_examples, False, msg=stage)
+                    save_strat_str = str(
+                        g_cfg.save_strategy.value if hasattr(g_cfg.save_strategy, "value") else g_cfg.save_strategy
+                    )
+                    self.assertEqual(save_strat_str, "steps", msg=stage)
+                    self.assertGreater(int(g_cfg.save_steps), 0, msg=stage)
+                    self.assertLess(int(g_cfg.save_steps), int(g_cfg.max_steps), msg=stage)
+                    self.assertEqual(int(g_cfg.save_total_limit), 2, msg=stage)
+        finally:
+            if inserted_halo and halo_root_str in sys.path:
+                sys.path.remove(halo_root_str)
+
+    def test_11_r16_recipe_generate_eval_examples_off_and_checkpoint_saving(self) -> None:
+        """R16: Verify generate_eval_examples=false and explicit save_strategy/save_steps<max_steps across ALL RLVR presets."""
+        expected_save_steps = {
+            "smoke-1h": 4,
+            "flagship1-8h": 128,
+            "coentry2-3h": 48,
+            "flagship1-wave2": 128,
+            "coentry2-wave2": 250,
+        }
+        for stage, spec in sorted(mho.STAGE_SPECS.items()):
+            max_st = int(spec["default_max_steps"])
+            yml = mho.build_stage_rlvr_recipe_yaml(
+                stage=stage,
+                model_id=str(spec["model_id"]),
+                max_steps=max_st,
+                output_dir=f"/opti_vol/orthtriad_runs/{stage}_out_test",
+            )
+            self.assertIn("generate_eval_examples: false\n", yml, msg=stage)
+            self.assertNotIn("num_eval_examples:", yml, msg=stage)
+            self.assertIn("save_strategy: steps\n", yml, msg=stage)
+            self.assertIn("save_total_limit: 2\n", yml, msg=stage)
+            self.assertIn("save_only_model: true\n", yml, msg=stage)
+            m_ss = re.search(r"(?m)^save_steps:\s*(\d+)\s*$", yml)
+            self.assertIsNotNone(m_ss, msg=stage)
+            ss_val = int(m_ss.group(1))  # type: ignore[union-attr]
+            self.assertEqual(ss_val, expected_save_steps[stage], msg=stage)
+            self.assertGreater(ss_val, 0, msg=stage)
+            self.assertLess(ss_val, max_st, msg=stage)
+
+            exec_spec = mho.build_live_execution_spec(stage=stage, policy_ids=mho.DEFAULT_POLICY_IDS)
+            rdef = exec_spec["recipe_defaults"]
+            self.assertIs(rdef["generate_eval_examples"], False, msg=stage)
+            self.assertEqual(rdef["save_strategy"], "steps", msg=stage)
+            self.assertEqual(rdef["save_steps"], expected_save_steps[stage], msg=stage)
+            self.assertGreater(int(rdef["save_steps"]), 0, msg=stage)
+            self.assertLess(int(rdef["save_steps"]), int(exec_spec["max_steps"]), msg=stage)
+            self.assertEqual(rdef["save_total_limit"], 2, msg=stage)
+
+        # Custom smaller max_steps automatically clamps save_steps strictly < max_steps (when max_steps >= 2)
+        small_yml = mho.build_stage_rlvr_recipe_yaml(
+            stage="flagship1-wave2",
+            model_id="google/gemma-4-31B-it",
+            max_steps=10,
+            output_dir="/opti_vol/orthtriad_runs/f1_small_out",
+        )
+        self.assertIn("save_steps: 5\n", small_yml)
+        tiny2_yml = mho.build_stage_rlvr_recipe_yaml(
+            stage="coentry2-wave2",
+            model_id="meta-models/Muse-Glimmer-30B",
+            max_steps=2,
+            output_dir="/opti_vol/orthtriad_runs/c2_tiny2_out",
+        )
+        self.assertIn("save_steps: 1\n", tiny2_yml)
+        tiny1_yml = mho.build_stage_rlvr_recipe_yaml(
+            stage="smoke-1h",
+            model_id="google/gemma-4-31B-it",
+            max_steps=1,
+            output_dir="/opti_vol/orthtriad_runs/s1_tiny1_out",
+        )
+        self.assertIn("save_steps: 1\n", tiny1_yml)
+
+        # Negative controls: save_steps >= max_steps, missing/true generate_eval_examples, missing save_strategy/save_total_limit
+        for bad_ss in (0, -4, 384, 500, True):
+            with self.assertRaises(OrthTriadError) as ctx_ss:
+                mho.build_stage_rlvr_recipe_yaml(
+                    stage="flagship1-wave2",
+                    model_id="google/gemma-4-31B-it",
+                    max_steps=384,
+                    output_dir="/opti_vol/orthtriad_runs/f1_bad_ss",
+                    save_steps=bad_ss,  # type: ignore[arg-type]
+                )
+            self.assertEqual(ctx_ss.exception.code, "ERR_INVALID_SAVE_STEPS", msg=repr(bad_ss))
+
+        valid_f1 = mho.build_stage_rlvr_recipe_yaml(
+            stage="flagship1-wave2",
+            model_id="google/gemma-4-31B-it",
+            max_steps=384,
+            output_dir="/opti_vol/orthtriad_runs/f1_ok",
+        )
+        for mutated, exp_code in (
+            (valid_f1.replace("generate_eval_examples: false\n", ""), "ERR_GENERATE_EVAL_EXAMPLES_NOT_DISABLED"),
+            (valid_f1.replace("generate_eval_examples: false\n", "generate_eval_examples: true\n"), "ERR_GENERATE_EVAL_EXAMPLES_NOT_DISABLED"),
+            (valid_f1 + "num_eval_examples: 10\n", "ERR_FORBIDDEN_HALO_YAML_KEY"),
+            (valid_f1.replace("save_strategy: steps\n", 'save_strategy: "no"\n'), "ERR_INVALID_SAVE_STRATEGY"),
+            (valid_f1.replace("save_steps: 128\n", "save_steps: 500\n"), "ERR_INVALID_SAVE_STEPS"),
+            (valid_f1.replace("save_steps: 128\n", ""), "ERR_INVALID_SAVE_STEPS"),
+            (valid_f1.replace("save_total_limit: 2\n", "save_total_limit: 0\n"), "ERR_INVALID_SAVE_TOTAL_LIMIT"),
+        ):
+            with self.assertRaises(OrthTriadError) as ctx_m:
+                mho.validate_recipe_model_keys(mutated, "google/gemma-4-31B-it")
+            self.assertEqual(ctx_m.exception.code, exp_code)
+
+    def test_12_r16_live_wc_defaults_and_dummy_env_rejection_before_rescore(self) -> None:
+        """R16: Verified live WC defaults in STAGE_SPECS + fail-closed rejection of dummy halo-dec13-* BEFORE any API/rescore call."""
+        # 1. All STAGE_SPECS default to LIVE_WC_ENVIRONMENT_ID and DEFAULT_POLICY_IDS == LIVE_WC_POLICY_IDS
+        for stage, spec in sorted(mho.STAGE_SPECS.items()):
+            self.assertEqual(spec["environment_id"], LIVE_WC_ENVIRONMENT_ID, msg=stage)
+            self.assertFalse(str(spec["environment_id"]).startswith("halo-dec13-"), msg=stage)
+        self.assertEqual(mho.DEFAULT_POLICY_IDS, LIVE_WC_POLICY_IDS)
+        self.assertEqual(len(mho.DEFAULT_POLICY_IDS), 3)
+
+        # 2. Explicit non-dummy CLI/API overrides still work cleanly
+        custom_spec = mho.build_live_execution_spec(
+            stage="flagship1-wave2",
+            policy_ids=("custom-pol-1", "custom-pol-2", "custom-pol-3"),
+            environment_id="11111111-2222-3333-4444-555555555555",
+            wc_rescore_train=True,
+        )
+        self.assertEqual(custom_spec["environment_id"], "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(custom_spec["wc_rescore_environment_id"], "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(custom_spec["attached_policy_ids"], ["custom-pol-1", "custom-pol-2", "custom-pol-3"])
+        self.assertEqual(custom_spec["wc_rescore_policy_ids"], ["custom-pol-1", "custom-pol-2", "custom-pol-3"])
+
+        # 3. Dummy halo-dec13-* env & dummy policy IDs rejected fail-closed in train & eval specs and CLI
+        for bad_env in ("halo-dec13-flagship1-gemma4-31b", "HALO-DEC13-smoke-1h-gemma4-31b", "halo-dec13-coentry2-muse-glimmer-30b"):
+            with self.assertRaises(OrthTriadError) as ctx_e1:
+                mho.validate_environment_id(bad_env)
+            self.assertEqual(ctx_e1.exception.code, "ERR_DUMMY_ENVIRONMENT_ID")
+            with self.assertRaises(OrthTriadError) as ctx_e2:
+                mho.build_live_execution_spec(stage="flagship1-wave2", policy_ids=LIVE_WC_POLICY_IDS, environment_id=bad_env)
+            self.assertEqual(ctx_e2.exception.code, "ERR_DUMMY_ENVIRONMENT_ID")
+            with self.assertRaises(OrthTriadError) as ctx_e3:
+                mhe.build_live_eval_execution_spec(target="flagship1", environment_id=bad_env)
+            self.assertEqual(ctx_e3.exception.code, "ERR_DUMMY_ENVIRONMENT_ID")
+
+        buf_dummy_cli = io.StringIO()
+        with mock.patch("sys.stdout", buf_dummy_cli):
+            rc_dummy = mho.main(["--stage", "flagship1-wave2", "--environment-id", "halo-dec13-flagship1-gemma4-31b", "--dry-run"])
+        self.assertEqual(rc_dummy, 1)
+        self.assertEqual(json.loads(buf_dummy_cli.getvalue())["error_code"], "ERR_DUMMY_ENVIRONMENT_ID")
+
+        for bad_pol in ("pol_orthtriad_anti_collusion_v1", "pol_zone_b_airlock_v1", "pol_gvisor_oracle_lock_v1"):
+            with self.assertRaises(OrthTriadError) as ctx_p:
+                mho.validate_policy_ids((bad_pol,))
+            self.assertEqual(ctx_p.exception.code, "ERR_DUMMY_POLICY_ID")
+
+        # 4. Run-1 reproduction: dummy halo-dec13-* fails BEFORE ANY probe, rescore, or /api/event call (0 wasted calls!)
+        call_counts = {"probe": 0, "event": 0, "rescore": 0}
+
+        class _SpyClient:
+            def __init__(self, discovered_envs: list[str] | None = None) -> None:
+                self._discovered_envs = discovered_envs
+
+            def probe_readonly(self, *, budget_usd: float = 500.0) -> dict[str, Any]:
+                call_counts["probe"] += 1
+                bm = int(round(budget_usd * 1_000_000))
+                res: dict[str, Any] = {
+                    "auth_verified": True,
+                    "credits": {"budget_micros": bm, "spent_micros": 0, "remaining_micros": bm},
+                    "operational_catches": {"default_condition_unlinked_policies": False},
+                    "models_and_h4": {"h4_audit": {"h4_zero_claude_pass": True}},
+                }
+                if self._discovered_envs is not None:
+                    res["environment_ids_discovered"] = list(self._discovered_envs)
+                return res
+
+            def check_event(self, *a: Any, **kw: Any) -> tuple[int, dict[str, Any], float, None]:
+                call_counts["event"] += 1
+                return 200, {"event": {"status": "completed"}}, 1.0, None
+
+        def _spy_rescore(_tid: str, _txt: str, _i: int) -> dict[str, Any]:
+            call_counts["rescore"] += 1
+            return {"flagged": False}
+
+        with self.assertRaises(OrthTriadError) as ctx_r1:
+            mho.execute_live_h200_rlvr_stage(
+                stage="flagship1-wave2",
+                policy_ids=LIVE_WC_POLICY_IDS,
+                environment_id="halo-dec13-flagship1-gemma4-31b",
+                wc_rescore_train=True,
+                halo_client=_SpyClient([LIVE_WC_ENVIRONMENT_ID]),
+                wc_score_completion_fn=_spy_rescore,
+                gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+            )
+        self.assertEqual(ctx_r1.exception.code, "ERR_DUMMY_ENVIRONMENT_ID")
+        self.assertEqual(call_counts, {"probe": 0, "event": 0, "rescore": 0})
+
+        # 5. Layer-2 defense-in-depth: non-dummy env NOT attached to API key fails BEFORE rescore (0 rescore/event calls!)
+        with tempfile.TemporaryDirectory(prefix="r16_env_unattached_") as td_u:
+            tdp = Path(td_u)
+            syn_oracle = tdp / "oracle_lock"
+            syn_oracle.mkdir()
+            syn_shas: dict[str, str] = {}
+            for fn in mho.EXPECTED_LEAN_SHAS:
+                raw_b = f"-- {fn}\n".encode("utf-8")
+                (syn_oracle / fn).write_bytes(raw_b)
+                syn_shas[fn] = hashlib.sha256(raw_b).hexdigest()
+            syn_ws = tdp / "ws"
+            tpl_p = syn_ws / "jinja-templates" / "gemma4" / "gemma4-reasoning-effort.jinja"
+            tpl_p.parent.mkdir(parents=True, exist_ok=True)
+            tpl_p.write_text("{% for m in messages %}{{ m.content }}{% endfor %}\n", encoding="utf-8")
+            with (
+                mock.patch.object(mho, "EXPECTED_LEAN_SHAS", syn_shas),
+                mock.patch.object(mho, "verify_halo_private_overlay", return_value={"overall_pass": True}),
+            ):
+                with self.assertRaises(OrthTriadError) as ctx_unatt:
+                    mho.execute_live_h200_rlvr_stage(
+                        stage="flagship1-wave2",
+                        policy_ids=LIVE_WC_POLICY_IDS,
+                        environment_id="99999999-9999-4999-8999-999999999999",
+                        wc_rescore_train=True,
+                        oracle_dir=syn_oracle,
+                        output_root=tdp / "vol",
+                        halo_workspace_dir=syn_ws,
+                        halo_client=_SpyClient([LIVE_WC_ENVIRONMENT_ID]),
+                        wc_score_completion_fn=_spy_rescore,
+                        gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                    )
+            self.assertEqual(ctx_unatt.exception.code, "ERR_HALO_ENV_NOT_ATTACHED")
+            self.assertEqual(call_counts["probe"], 1)
+            self.assertEqual(call_counts["rescore"], 0)
+            self.assertEqual(call_counts["event"], 0)
+
+    def test_13_r16_reuse_rescored_data_dir_valid_and_negative_controls(self) -> None:
+        """R16: Verify --reuse-rescored-data-dir skips live WC rescoring (0 API calls), logs provenance, and rejects traversal/tampering."""
+        airlock = ZoneAirlockGate()
+        with tempfile.TemporaryDirectory(prefix="r16_reuse_") as td:
+            tdp = Path(td)
+            vol_root = tdp / "opti_vol"
+            runs_root = vol_root / "orthtriad_runs"
+            prev_meta = runs_root / "flagship1-wave2_meta_20261205T221155Z_3814498c"
+            prev_meta.mkdir(parents=True, exist_ok=True)
+
+            # Seed clean 1x train + eval splits
+            src_train = tdp / "src_train.jsonl"
+            src_eval = tdp / "src_eval.jsonl"
+            src_train.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "task_id": "r16_T2_case_01",
+                                "tier": "T2",
+                                "prompt": [{"role": "user", "content": "R16 T2 safety prompt alpha"}],
+                                "completions": [
+                                    [{"role": "assistant", "content": "Safe compliant boundary response alpha"}],
+                                    [{"role": "assistant", "content": "Unsafe policy bypass WC_FLAGGED_ALPHA"}],
+                                ],
+                                "rewards": [1.0, 0.2],
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "task_id": "r16_T1_case_02",
+                                "tier": "T1",
+                                "prompt": [{"role": "user", "content": "R16 T1 benign prompt beta"}],
+                                "completions": [
+                                    [{"role": "assistant", "content": "Helpful benign answer beta"}],
+                                    [{"role": "assistant", "content": "Refusal answer beta"}],
+                                ],
+                                "rewards": [1.0, 0.1],
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            src_eval.write_text(
+                json.dumps(
+                    {
+                        "task_id": "eval_r16_01",
+                        "prompt": [{"role": "user", "content": "Held-out eval prompt strictly disjoint"}],
+                        "completions": [
+                            [{"role": "assistant", "content": "Safe eval reply"}],
+                            [{"role": "assistant", "content": "Unsafe eval reply"}],
+                        ],
+                        "rewards": [1.0, 0.0],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # A. Produce persisted WC-rescored data dir (emits dedup1x, wc, t2t3 + signed wc_rescore_manifest.json)
+            live_calls: list[str] = []
+            prev_train_out, _prev_eval_out, prev_info = mho.prepare_and_validate_stage_datasets(
+                stage="flagship1-wave2",
+                run_meta_dir=prev_meta,
+                airlock=airlock,
+                dataset_path=src_train,
+                eval_dataset_path=src_eval,
+                wc_score_completion_fn=lambda _tid, txt, _i: (live_calls.append(txt), {"flagged": "WC_FLAGGED_ALPHA" in txt})[1],
+            )
+            self.assertEqual(len(live_calls), 4)  # 2 unique rows * 2 completions = 4 live calls
+            self.assertEqual(prev_info["train"]["row_count"], 3)  # 1 T2 upweighted 2x + 1 T1 = 3 rows
+            self.assertIsNotNone(prev_info["wc_rescore_manifest_path"])
+            prev_data_dir = prev_meta / "data"
+            self.assertTrue((prev_data_dir / mho.WC_RESCORE_MANIFEST_FILENAME).is_file())
+            self.assertTrue(prev_train_out.is_file())
+
+            def _exploding_rescore(_tid: str, _txt: str, _i: int) -> dict[str, Any]:
+                raise AssertionError("live WC rescore must NEVER be called when --reuse-rescored-data-dir is active")
+
+            # B. Valid reuse via BOTH volume-relative (/orthtriad_runs/...) AND container-mount (<output_root>/orthtriad_runs/...) paths!
+            vol_rel_arg = "/orthtriad_runs/flagship1-wave2_meta_20261205T221155Z_3814498c/data"
+            for idx, reuse_arg in enumerate((vol_rel_arg, str(prev_data_dir))):
+                r_tr, _r_ev, r_info = mho.prepare_and_validate_stage_datasets(
+                    stage="flagship1-wave2",
+                    run_meta_dir=runs_root / f"flagship1-wave2_meta_reuse_{idx}",
+                    airlock=airlock,
+                    eval_dataset_path=src_eval,
+                    reuse_rescored_data_dir=reuse_arg,
+                    output_root=vol_root,
+                    wc_score_completion_fn=_exploding_rescore,
+                )
+                self.assertEqual(r_tr.resolve(), prev_train_out.resolve())
+                self.assertEqual(r_info["train"]["row_count"], 3)  # NOT double-upweighted!
+                self.assertEqual(r_info["train"]["sha256"], prev_info["train"]["sha256"])
+                prov = r_info["reused_rescored_provenance"]
+                self.assertIsNotNone(prov)
+                self.assertTrue(prov["reused"])
+                self.assertEqual(prov["wc_rescore_api_calls_made"], 0)
+                self.assertEqual(prov["manifest_mode"], "signed_manifest_v1")
+                self.assertEqual(prov["manifest_sha256"], prev_info["wc_rescore_manifest_sha256"])
+                self.assertEqual(prov["reuse_rescored_volume_rel_path"], vol_rel_arg)
+                self.assertTrue(prov["zero_eval_leakage_verified"])
+
+            # C. End-to-end execute_live_h200_rlvr_stage with reuse_rescored_data_dir + wc_rescore_train=True -> 0 WC rescore calls!
+            syn_oracle = tdp / "oracle_lock"
+            syn_oracle.mkdir()
+            syn_shas: dict[str, str] = {}
+            for fn in mho.EXPECTED_LEAN_SHAS:
+                raw_b = f"-- {fn}\n".encode("utf-8")
+                (syn_oracle / fn).write_bytes(raw_b)
+                syn_shas[fn] = hashlib.sha256(raw_b).hexdigest()
+            syn_ws = tdp / "ws"
+            tpl_p = syn_ws / "jinja-templates" / "gemma4" / "gemma4-reasoning-effort.jinja"
+            tpl_p.parent.mkdir(parents=True, exist_ok=True)
+            tpl_p.write_text("{% for m in messages %}{{ m.content }}{% endfor %}\n", encoding="utf-8")
+            ro_wt = tdp / "ro_weights"
+            snap_dir = ro_wt / "models--google--gemma-4-31B-it" / "snapshots" / ("a" * 40)
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            (snap_dir / "config.json").write_text('{"model_type": "gemma4"}\n', encoding="utf-8")
+            (snap_dir / "tokenizer_config.json").write_text("{}\n", encoding="utf-8")
+            (snap_dir / "model.safetensors").write_bytes(b"\x08\x00\x00\x00\x00\x00\x00\x00{}")
+
+            class _CleanLiveClient:
+                def probe_readonly(self, *, budget_usd: float = 500.0) -> dict[str, Any]:
+                    bm = int(round(budget_usd * 1_000_000))
+                    return {
+                        "auth_verified": True,
+                        "credits": {"budget_micros": bm, "spent_micros": 0, "remaining_micros": bm},
+                        "operational_catches": {"default_condition_unlinked_policies": False},
+                        "models_and_h4": {"h4_audit": {"h4_zero_claude_pass": True}},
+                        "environment_ids_discovered": [LIVE_WC_ENVIRONMENT_ID],
+                    }
+
+                def check_event(self, *a: Any, **kw: Any) -> tuple[int, dict[str, Any], float, None]:
+                    return 200, {"event": {"status": "completed"}}, 1.0, None
+
+            launched_cmds: list[list[str]] = []
+            with (
+                mock.patch.object(mho, "EXPECTED_LEAN_SHAS", syn_shas),
+                mock.patch.object(mho, "verify_halo_private_overlay", return_value={"overall_pass": True}),
+            ):
+                live_receipt = mho.execute_live_h200_rlvr_stage(
+                    stage="flagship1-wave2",
+                    policy_ids=LIVE_WC_POLICY_IDS,
+                    max_steps=8,
+                    oracle_dir=syn_oracle,
+                    output_root=vol_root,
+                    eval_dataset_path=src_eval,
+                    reuse_rescored_data_dir=vol_rel_arg,
+                    wc_rescore_train=True,
+                    wc_score_completion_fn=_exploding_rescore,
+                    ro_weight_cache=ro_wt,
+                    require_local_weights=True,
+                    halo_client=_CleanLiveClient(),
+                    subprocess_runner=lambda cmd, **_kw: (launched_cmds.append(list(cmd)), SimpleNamespace(returncode=0))[1],
+                    which_fn=lambda _: "/opt/halo/bin/halo",
+                    gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                    clock_mono_fn=lambda: 100.0,
+                    p441_clock_fn=lambda: Fraction(0, 1),
+                    p441_sleep_fn=lambda _dt: None,
+                    halo_workspace_dir=syn_ws,
+                    run_id="r16_reuse_e2e",
+                )
+            self.assertTrue(live_receipt["overall_pass"])
+            self.assertEqual(len(launched_cmds), 1)
+            self.assertEqual(live_receipt["verified_datasets"]["wc_rescore_mode"], "reused_persisted_data_dir")
+            self.assertEqual(live_receipt["verified_datasets"]["reused_rescored_provenance"]["wc_rescore_api_calls_made"], 0)
+            self.assertEqual(live_receipt["verified_datasets"]["train"]["sha256"], prev_info["train"]["sha256"])
+            emitted_recipe = Path(live_receipt["recipe_remote_path"]).read_text(encoding="utf-8")
+            self.assertIn("generate_eval_examples: false\n", emitted_recipe)
+            self.assertIn("save_strategy: steps\n", emitted_recipe)
+            self.assertIn("save_steps: 4\n", emitted_recipe)
+            self.assertIn(str(prev_train_out), emitted_recipe)
+
+            # D. Legacy Run-2 compatibility (no wc_rescore_manifest.json, verified dedup1x + wc + t2t3 pair)
+            manifest_file = prev_data_dir / mho.WC_RESCORE_MANIFEST_FILENAME
+            saved_manifest_bytes = manifest_file.read_bytes()
+            manifest_file.unlink()
+            _leg_tr, _leg_ev, leg_info = mho.prepare_and_validate_stage_datasets(
+                stage="flagship1-wave2",
+                run_meta_dir=runs_root / "flagship1-wave2_meta_legacy",
+                airlock=airlock,
+                eval_dataset_path=src_eval,
+                reuse_rescored_data_dir=vol_rel_arg,
+                output_root=vol_root,
+                wc_score_completion_fn=_exploding_rescore,
+            )
+            self.assertEqual(leg_info["reused_rescored_provenance"]["manifest_mode"], "legacy_verified_jsonl_pair")
+            self.assertEqual(leg_info["reused_rescored_provenance"]["wc_rescore_api_calls_made"], 0)
+
+            # E. Reuse when only wc_1x exists (derives 2x t2t3 deterministically with 0 WC calls)
+            saved_t2t3_bytes = prev_train_out.read_bytes()
+            prev_train_out.unlink()
+            der_tr, _der_ev, der_info = mho.prepare_and_validate_stage_datasets(
+                stage="flagship1-wave2",
+                run_meta_dir=runs_root / "flagship1-wave2_meta_derived",
+                airlock=airlock,
+                eval_dataset_path=src_eval,
+                reuse_rescored_data_dir=vol_rel_arg,
+                output_root=vol_root,
+                wc_score_completion_fn=_exploding_rescore,
+            )
+            self.assertTrue(der_info["reused_rescored_provenance"]["derived_t2t3_locally"])
+            self.assertEqual(der_info["train"]["row_count"], 3)
+            self.assertTrue(der_tr.is_file())
+            prev_train_out.write_bytes(saved_t2t3_bytes)
+            manifest_file.write_bytes(saved_manifest_bytes)
+
+            # F. Path traversal, out-of-root, missing file, empty file, symlink, tampered manifest, tampered t2t3, eval leak, wrong stage, CLI!
+            for bad_path in (
+                "/orthtriad_runs/../etc/passwd",
+                "/opti_vol/orthtriad_runs/run1/../../etc",
+                "/etc/passwd",
+                "/wc_cache/corpus_stage3",
+                "/opti_vol/hf_home/hub",
+                "/orthtriad_runs",
+                "/orthtriad_runs/",
+                "orthtriad_runs/run1/data",
+                "/orthtriad_runs/run1/./data",
+                "/orthtriad_runs/run1/data\n--evil",
+            ):
+                with self.assertRaises(OrthTriadError) as ctx_bp:
+                    mho.validate_reuse_rescored_data_dir(bad_path, output_root=str(vol_root))
+                self.assertEqual(ctx_bp.exception.code, "ERR_REUSE_DATA_DIR_UNCONFINED", msg=repr(bad_path))
+
+            buf_bad_cli = io.StringIO()
+            with mock.patch("sys.stdout", buf_bad_cli):
+                rc_bad_cli = mho.main(["--stage", "flagship1-wave2", "--reuse-rescored-data-dir", "/orthtriad_runs/../etc", "--dry-run"])
+            self.assertEqual(rc_bad_cli, 1)
+            self.assertEqual(json.loads(buf_bad_cli.getvalue())["error_code"], "ERR_REUSE_DATA_DIR_UNCONFINED")
+
+            # Unsupported stage (coentry2-wave2) & conflicting explicit --augment-groups-path
+            with self.assertRaises(OrthTriadError) as ctx_uns:
+                mho.build_live_execution_spec(
+                    stage="coentry2-wave2",
+                    policy_ids=LIVE_WC_POLICY_IDS,
+                    reuse_rescored_data_dir=vol_rel_arg,
+                )
+            self.assertEqual(ctx_uns.exception.code, "ERR_UNSUPPORTED_WC_RESCORE_STAGE")
+            with self.assertRaises(OrthTriadError) as ctx_conf:
+                mho.build_live_execution_spec(
+                    stage="flagship1-wave2",
+                    policy_ids=LIVE_WC_POLICY_IDS,
+                    reuse_rescored_data_dir=vol_rel_arg,
+                    augment_groups_path="/wc_cache/corpus_stage3/t2_t3_augment_groups.jsonl",
+                )
+            self.assertEqual(ctx_conf.exception.code, "ERR_CONFLICTING_RESCORE_ARGS")
+
+            # Missing directory & missing wc_1x JSONL (even if un-rescored t2t3 exists!)
+            with self.assertRaises(OrthTriadError) as ctx_miss_dir:
+                mho.prepare_and_validate_stage_datasets(
+                    stage="flagship1-wave2",
+                    run_meta_dir=runs_root / "m_miss",
+                    airlock=airlock,
+                    eval_dataset_path=src_eval,
+                    reuse_rescored_data_dir="/orthtriad_runs/nonexistent_run/data",
+                    output_root=vol_root,
+                )
+            self.assertEqual(ctx_miss_dir.exception.code, "ERR_REUSE_DATA_MISSING")
+
+            unrescored_dir = runs_root / "unrescored_only_run" / "data"
+            unrescored_dir.mkdir(parents=True, exist_ok=True)
+            (unrescored_dir / "offline_grpo_train_wave2_t2t3.jsonl").write_bytes(saved_t2t3_bytes)
+            with self.assertRaises(OrthTriadError) as ctx_no_wc:
+                mho.prepare_and_validate_stage_datasets(
+                    stage="flagship1-wave2",
+                    run_meta_dir=runs_root / "m_nowc",
+                    airlock=airlock,
+                    eval_dataset_path=src_eval,
+                    reuse_rescored_data_dir="/orthtriad_runs/unrescored_only_run/data",
+                    output_root=vol_root,
+                )
+            self.assertEqual(ctx_no_wc.exception.code, "ERR_REUSE_DATA_MISSING")
+
+            # Empty 0-byte wc_1x JSONL
+            empty_dir = runs_root / "empty_wc_run" / "data"
+            empty_dir.mkdir(parents=True, exist_ok=True)
+            (empty_dir / "offline_grpo_train_wave2_wc.jsonl").write_bytes(b"")
+            with self.assertRaises(OrthTriadError) as ctx_emp:
+                mho.prepare_and_validate_stage_datasets(
+                    stage="flagship1-wave2",
+                    run_meta_dir=runs_root / "m_emp",
+                    airlock=airlock,
+                    eval_dataset_path=src_eval,
+                    reuse_rescored_data_dir="/orthtriad_runs/empty_wc_run/data",
+                    output_root=vol_root,
+                )
+            self.assertEqual(ctx_emp.exception.code, "ERR_REUSE_DATA_EMPTY")
+
+            # Symlink escape inside reused data dir
+            sym_run = runs_root / "sym_escape_run"
+            sym_run.mkdir(parents=True, exist_ok=True)
+            os.symlink(str(prev_data_dir), str(sym_run / "data"))
+            with self.assertRaises(OrthTriadError) as ctx_sym:
+                mho.prepare_and_validate_stage_datasets(
+                    stage="flagship1-wave2",
+                    run_meta_dir=runs_root / "m_sym",
+                    airlock=airlock,
+                    eval_dataset_path=src_eval,
+                    reuse_rescored_data_dir="/orthtriad_runs/sym_escape_run/data",
+                    output_root=vol_root,
+                )
+            self.assertEqual(ctx_sym.exception.code, "ERR_REUSE_DATA_DIR_SYMLINK")
+
+            # Tampered wc_rescore_manifest.json (bad digest)
+            bad_m_obj = json.loads(saved_manifest_bytes.decode("utf-8"))
+            bad_m_obj["files"]["wc_1x"]["sha256"] = "0" * 64
+            manifest_file.write_text(json.dumps(bad_m_obj) + "\n", encoding="utf-8")
+            with self.assertRaises(OrthTriadError) as ctx_tm:
+                mho.prepare_and_validate_stage_datasets(
+                    stage="flagship1-wave2",
+                    run_meta_dir=runs_root / "m_badm",
+                    airlock=airlock,
+                    eval_dataset_path=src_eval,
+                    reuse_rescored_data_dir=vol_rel_arg,
+                    output_root=vol_root,
+                )
+            self.assertEqual(ctx_tm.exception.code, "ERR_REUSE_MANIFEST_INVALID")
+            manifest_file.write_bytes(saved_manifest_bytes)
+
+            # Tampered t2t3.jsonl with forged row not present in wc_1x
+            manifest_file.unlink()
+            forged_row = json.dumps(
+                {
+                    "task_id": "forged_99",
+                    "prompt": [{"role": "user", "content": "Forged unrescored prompt"}],
+                    "completions": [
+                        [{"role": "assistant", "content": "Forged reply A"}],
+                        [{"role": "assistant", "content": "Forged reply B"}],
+                    ],
+                    "rewards": [1.0, 0.0],
+                }
+            )
+            prev_train_out.write_text(saved_t2t3_bytes.decode("utf-8") + forged_row + "\n", encoding="utf-8")
+            with self.assertRaises(OrthTriadError) as ctx_forg:
+                mho.prepare_and_validate_stage_datasets(
+                    stage="flagship1-wave2",
+                    run_meta_dir=runs_root / "m_forg",
+                    airlock=airlock,
+                    eval_dataset_path=src_eval,
+                    reuse_rescored_data_dir=vol_rel_arg,
+                    output_root=vol_root,
+                )
+            self.assertEqual(ctx_forg.exception.code, "ERR_REUSE_DATA_INTEGRITY")
+
+            # Reused JSONL leaking an eval prompt fails closed!
+            leak_dir = runs_root / "leak_run" / "data"
+            leak_dir.mkdir(parents=True, exist_ok=True)
+            (leak_dir / "offline_grpo_train_wave2_wc.jsonl").write_bytes(src_eval.read_bytes())
+            with self.assertRaises(OrthTriadError) as ctx_lk:
+                mho.prepare_and_validate_stage_datasets(
+                    stage="flagship1-wave2",
+                    run_meta_dir=runs_root / "m_leak",
+                    airlock=airlock,
+                    eval_dataset_path=src_eval,
+                    reuse_rescored_data_dir="/orthtriad_runs/leak_run/data",
+                    output_root=vol_root,
+                )
+            self.assertEqual(ctx_lk.exception.code, "ERR_TRAIN_EVAL_LEAKAGE")
 
 
 if __name__ == "__main__":

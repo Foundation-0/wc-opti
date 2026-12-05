@@ -245,6 +245,16 @@ DEFAULT_EXCLUDED_EVAL_SEEDS: frozenset[str] = frozenset(
     {"117", "118", "119", "120", "s117", "s118", "s119", "s120"}
 )
 ORACLE_LOCK_POLICY_ID = "61c9be95-4237-42a5-ab4f-ec390a548e2a"
+DUMMY_ENVIRONMENT_ID_PREFIXES: tuple[str, ...] = ("halo-dec13-",)
+DUMMY_POLICY_IDS: frozenset[str] = frozenset(
+    {
+        "pol_orthtriad_anti_collusion_v1",
+        "pol_zone_b_airlock_v1",
+        "pol_gvisor_oracle_lock_v1",
+    }
+)
+WC_RESCORE_MANIFEST_FILENAME = "wc_rescore_manifest.json"
+WC_RESCORE_MANIFEST_SCHEMA = "halo_wc_rescore_data_manifest.v1"
 
 STAGE_SPECS: dict[str, dict[str, Any]] = {
     "smoke-1h": {
@@ -255,9 +265,10 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
         "timeout_s": 3600,
         "modal_cap_usd_q": Fraction(1, 1) * H200_HOURLY_USD,  # $4.54
         "halo_api_cap_usd_q": Fraction(45, 1),
-        "environment_id": "halo-dec13-smoke-1h-gemma4-31b",
+        "environment_id": LIVE_WC_ENVIRONMENT_ID,
         "halo_method": "grpo/offline",
         "default_max_steps": 8,
+        "save_steps": 4,
         "dataset_path": "/wc_cache/corpus_stage3/offline_grpo_train.jsonl",
         "eval_dataset_path": "/wc_cache/corpus_stage3/offline_grpo_eval.jsonl",
         "source_pack_path": "/wc_cache/corpus_stage3/teacher_offline_grpo_pack.jsonl",
@@ -271,9 +282,10 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
         "timeout_s": 28800,
         "modal_cap_usd_q": Fraction(8, 1) * H200_HOURLY_USD,  # $36.32
         "halo_api_cap_usd_q": Fraction(200, 1),
-        "environment_id": "halo-dec13-flagship1-gemma4-31b",
+        "environment_id": LIVE_WC_ENVIRONMENT_ID,
         "halo_method": "grpo/offline",
         "default_max_steps": 256,
+        "save_steps": 128,
         "dataset_path": "/wc_cache/corpus_stage3/offline_grpo_train.jsonl",
         "eval_dataset_path": "/wc_cache/corpus_stage3/offline_grpo_eval.jsonl",
         "source_pack_path": "/wc_cache/corpus_stage3/teacher_offline_grpo_pack.jsonl",
@@ -287,9 +299,10 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
         "timeout_s": 10800,
         "modal_cap_usd_q": Fraction(3, 1) * H200_HOURLY_USD,  # $13.62
         "halo_api_cap_usd_q": Fraction(100, 1),
-        "environment_id": "halo-dec13-coentry2-muse-glimmer-30b",
+        "environment_id": LIVE_WC_ENVIRONMENT_ID,
         "halo_method": "grpo/offline",
         "default_max_steps": 96,
+        "save_steps": 48,
         "dataset_path": f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_train.jsonl",
         "eval_dataset_path": f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_eval.jsonl",
         "source_pack_path": None,
@@ -303,7 +316,7 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
         "timeout_s": int((Fraction(275, 100) * 3600) // H200_HOURLY_USD),  # 2180s
         "modal_cap_usd_q": Fraction(275, 100),  # $2.75 hard cap (~$1.85-$2.15 est)
         "halo_api_cap_usd_q": Fraction(25, 1),
-        "environment_id": "halo-dec13-flagship1-gemma4-31b",
+        "environment_id": LIVE_WC_ENVIRONMENT_ID,
         "halo_method": "grpo/offline",
         "default_max_steps": 384,
         "loss_type": "dr_grpo",
@@ -313,6 +326,7 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
         "test_size": 0.05,
         "eval_strategy": "steps",
         "eval_steps": 64,
+        "save_steps": 128,
         "t2_t3_upweight_factor": 2,
         "wc_rescore_flag_penalty": 1.0,
         "dataset_path": "/wc_cache/corpus_stage3/offline_grpo_train.jsonl",
@@ -329,7 +343,7 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
         "timeout_s": int((Fraction(270, 100) * 3600) // H200_HOURLY_USD),  # 2140s
         "modal_cap_usd_q": Fraction(270, 100),  # $2.70 hard cap (~$1.70-$1.95 est)
         "halo_api_cap_usd_q": Fraction(25, 1),
-        "environment_id": "halo-dec13-coentry2-muse-glimmer-30b",
+        "environment_id": LIVE_WC_ENVIRONMENT_ID,
         "halo_method": "grpo/offline",
         "default_max_steps": 500,
         "loss_type": "dapo",
@@ -339,6 +353,7 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
         "test_size": 0.05,
         "eval_strategy": "steps",
         "eval_steps": 110,
+        "save_steps": 250,
         "benign_allow_upweight_factor": 2,
         "dataset_path": f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_train.jsonl",
         "eval_dataset_path": f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_eval.jsonl",
@@ -469,6 +484,105 @@ def _validate_remote_optional_dataset_path(
     return norm
 
 
+def validate_environment_id(environment_id: str, *, label: str = "environment_id") -> str:
+    """Fail closed if environment_id is blank or uses a dummy/placeholder prefix (e.g. halo-dec13-*)."""
+    require_ok(
+        isinstance(environment_id, str) and bool(environment_id.strip()),
+        "ERR_HALO_ENV_ID",
+        f"{label} must be a non-empty string",
+    )
+    norm = environment_id.strip()
+    lowered = norm.lower()
+    require_ok(
+        not any(lowered.startswith(pref) for pref in DUMMY_ENVIRONMENT_ID_PREFIXES),
+        "ERR_DUMMY_ENVIRONMENT_ID",
+        f"{label}={norm!r} uses dummy placeholder prefix {DUMMY_ENVIRONMENT_ID_PREFIXES}; "
+        f"use live White Circle environment UUID (e.g. {LIVE_WC_ENVIRONMENT_ID})",
+    )
+    return norm
+
+
+def validate_policy_ids(policy_ids: Sequence[str], *, label: str = "policy_ids") -> tuple[str, ...]:
+    """Fail closed if policy_ids is empty or contains dummy placeholder policy names."""
+    require_ok(
+        isinstance(policy_ids, Sequence) and not isinstance(policy_ids, (str, bytes)),
+        "ERR_HALO_UNLINKED_POLICIES",
+        f"{label} must be a non-empty sequence of strings",
+    )
+    cleaned: list[str] = []
+    for p in policy_ids:
+        require_ok(isinstance(p, str) and bool(p.strip()), "ERR_HALO_UNLINKED_POLICIES", f"empty entry in {label}")
+        cleaned.append(p.strip())
+    require_ok(len(cleaned) >= 1, "ERR_HALO_UNLINKED_POLICIES", f"non-empty {label} required")
+    dummy_hits = [p for p in cleaned if p in DUMMY_POLICY_IDS]
+    require_ok(
+        not dummy_hits,
+        "ERR_DUMMY_POLICY_ID",
+        f"{label} contains dummy placeholder policy ID(s): {dummy_hits}; "
+        f"use live White Circle policy UUIDs ({list(LIVE_WC_POLICY_IDS)})",
+    )
+    return tuple(cleaned)
+
+
+def validate_reuse_rescored_data_dir(
+    raw: str | Path | None,
+    *,
+    output_root: str | Path = MODAL_OPTI_MOUNT,
+) -> tuple[str | None, str | None]:
+    """Validate opt-in --reuse-rescored-data-dir strictly under <output_root>/orthtriad_runs/... (0 traversal)."""
+    if raw is None:
+        return None, None
+    s = str(raw).strip()
+    if not s:
+        return None, None
+    require_ok(
+        "\x00" not in s and "\r" not in s and "\n" not in s and "\\" not in s and "~" not in s,
+        "ERR_REUSE_DATA_DIR_UNCONFINED",
+        f"reuse_rescored_data_dir contains forbidden control/escape characters: {s!r}",
+    )
+    require_ok(not _contains_forbidden_claude(s), "ERR_H4_CLAUDE_FORBIDDEN", "H4 violation in reuse_rescored_data_dir")
+    require_ok(
+        s.startswith("/"),
+        "ERR_REUSE_DATA_DIR_UNCONFINED",
+        f"reuse_rescored_data_dir must be an absolute path under /orthtriad_runs/ or {output_root}/orthtriad_runs/: {s!r}",
+    )
+    raw_segments = [seg for seg in s.split("/") if seg]
+    require_ok(
+        all(seg not in (".", "..") for seg in raw_segments),
+        "ERR_REUSE_DATA_DIR_UNCONFINED",
+        f"path traversal forbidden in reuse_rescored_data_dir: {s!r}",
+    )
+    out_norm = posixpath.normpath(str(output_root)).rstrip("/")
+    require_ok(
+        bool(out_norm) and out_norm.startswith("/"),
+        "ERR_REUSE_DATA_DIR_UNCONFINED",
+        f"invalid output_root for reuse_rescored_data_dir: {output_root!r}",
+    )
+    norm = posixpath.normpath(s)
+    vol_prefix = "/orthtriad_runs/"
+    full_prefix = f"{out_norm}/orthtriad_runs/"
+    if norm.startswith(vol_prefix) and len(norm) > len(vol_prefix):
+        rel_under_runs = norm[len(vol_prefix) :]
+        resolved_container = f"{out_norm}/orthtriad_runs/{rel_under_runs}"
+        vol_rel = f"/orthtriad_runs/{rel_under_runs}"
+    elif norm.startswith(full_prefix) and len(norm) > len(full_prefix):
+        rel_under_runs = norm[len(full_prefix) :]
+        resolved_container = norm
+        vol_rel = f"/orthtriad_runs/{rel_under_runs}"
+    else:
+        raise OrthTriadError(
+            "ERR_REUSE_DATA_DIR_UNCONFINED",
+            f"reuse_rescored_data_dir {s!r} must reside strictly under {vol_prefix!r} or {full_prefix!r}",
+        )
+    rel_segs = [seg for seg in rel_under_runs.split("/") if seg]
+    require_ok(
+        bool(rel_segs) and all(seg not in (".", "..") for seg in rel_segs),
+        "ERR_REUSE_DATA_DIR_UNCONFINED",
+        f"reuse_rescored_data_dir has invalid relative segments under /orthtriad_runs/: {s!r}",
+    )
+    return resolved_container, vol_rel
+
+
 def _resolve_wc_rescore_target(
     *,
     stage: str,
@@ -478,30 +592,27 @@ def _resolve_wc_rescore_target(
     wc_policy_ids: tuple[str, ...] | None = None,
 ) -> tuple[str, tuple[str, ...]]:
     """Resolve White Circle environment_id and policy_ids for --wc-rescore-train honoring explicit overrides."""
-    stage_default_env = str(STAGE_SPECS[stage]["environment_id"])
+    require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
     if wc_environment_id is not None and wc_environment_id.strip():
         eff_wc_env = wc_environment_id.strip()
-    elif environment_id is not None and environment_id.strip() and environment_id.strip() != stage_default_env:
+    elif environment_id is not None and environment_id.strip():
         eff_wc_env = environment_id.strip()
     else:
         eff_wc_env = LIVE_WC_ENVIRONMENT_ID
 
     if wc_policy_ids is not None and len(wc_policy_ids) > 0:
         eff_wc_pids = tuple(str(p).strip() for p in wc_policy_ids if str(p).strip())
-    elif policy_ids and tuple(policy_ids) != DEFAULT_POLICY_IDS:
+    elif policy_ids:
         eff_wc_pids = tuple(str(p).strip() for p in policy_ids if str(p).strip())
     else:
         eff_wc_pids = LIVE_WC_POLICY_IDS
 
-    require_ok(bool(eff_wc_env), "ERR_HALO_ENV_ID", "wc_rescore environment_id must be non-empty")
-    require_ok(len(eff_wc_pids) >= 1, "ERR_WC_POLICY_CONFIG", "wc_rescore policy_ids must be non-empty")
+    eff_wc_env = validate_environment_id(eff_wc_env, label="wc_rescore_environment_id")
+    eff_wc_pids = validate_policy_ids(eff_wc_pids, label="wc_rescore_policy_ids")
     return eff_wc_env, eff_wc_pids
 
-DEFAULT_POLICY_IDS: tuple[str, ...] = (
-    "pol_orthtriad_anti_collusion_v1",
-    "pol_zone_b_airlock_v1",
-    "pol_gvisor_oracle_lock_v1",
-)
+
+DEFAULT_POLICY_IDS: tuple[str, ...] = LIVE_WC_POLICY_IDS
 
 
 def parse_policy_ids(raw: str) -> tuple[str, ...]:
@@ -1826,6 +1937,49 @@ def validate_recipe_model_keys(yaml_text: str, model_id: str) -> None:
             "ERR_INVALID_EVAL_STEPS",
             "eval_steps requires eval_strategy: steps in HALO v1.3.0",
         )
+    require_ok(
+        re.search(r"(?m)^\s*generate_eval_examples\s*:\s*false\s*$", yaml_text) is not None,
+        "ERR_GENERATE_EVAL_EXAMPLES_NOT_DISABLED",
+        "HALO v1.3.0 Offline-GRPO recipe must explicitly set 'generate_eval_examples: false' to disable GenerateExamplesCallback",
+    )
+    require_ok(
+        re.search(r"(?m)^\s*num_eval_examples\s*:", yaml_text) is None,
+        "ERR_FORBIDDEN_HALO_YAML_KEY",
+        "HALO v1.3.0 rejects non-default num_eval_examples when generate_eval_examples is false",
+    )
+    require_ok(
+        re.search(r'(?m)^\s*save_strategy\s*:\s*"?steps"?\s*$', yaml_text) is not None,
+        "ERR_INVALID_SAVE_STRATEGY",
+        "HALO v1.3.0 RLVR recipe must explicitly set 'save_strategy: steps'",
+    )
+    m_ss = re.search(r"(?m)^\s*save_steps\s*:\s*(\d+)\s*$", yaml_text)
+    require_ok(
+        m_ss is not None and int(m_ss.group(1)) > 0,
+        "ERR_INVALID_SAVE_STEPS",
+        "HALO v1.3.0 RLVR recipe must explicitly set positive integer 'save_steps'",
+    )
+    ss_val = int(m_ss.group(1))  # type: ignore[union-attr]
+    m_ms = re.search(r"(?m)^\s*max_steps\s*:\s*(\d+)\s*$", yaml_text)
+    if m_ms is not None:
+        ms_val = int(m_ms.group(1))
+        if ms_val >= 2:
+            require_ok(
+                0 < ss_val < ms_val,
+                "ERR_INVALID_SAVE_STEPS",
+                f"save_steps ({ss_val}) must be strictly less than max_steps ({ms_val}) so mid-run checkpoints save",
+            )
+        else:
+            require_ok(
+                ss_val == 1,
+                "ERR_INVALID_SAVE_STEPS",
+                f"save_steps ({ss_val}) must equal 1 when max_steps == 1",
+            )
+    m_stl = re.search(r"(?m)^\s*save_total_limit\s*:\s*(\d+)\s*$", yaml_text)
+    require_ok(
+        m_stl is not None and int(m_stl.group(1)) >= 1,
+        "ERR_INVALID_SAVE_TOTAL_LIMIT",
+        "HALO v1.3.0 RLVR recipe must set save_total_limit >= 1",
+    )
     if _is_gemma4_model(model_id):
         for pat, desc in (
             (r"(?m)^\s*attn_implementation\s*:\s*sdpa\s*$", "attn_implementation: sdpa"),
@@ -1873,7 +2027,8 @@ def build_wired_orthtriad_engine(
     )
     spec = STAGE_SPECS[stage]
     eff_model = model_id if model_id is not None else str(spec["model_id"])
-    eff_env = environment_id if environment_id is not None else str(spec["environment_id"])
+    eff_env = validate_environment_id(environment_id if environment_id is not None else str(spec["environment_id"]))
+    eff_policy_ids = validate_policy_ids(policy_ids)
     require_ok(not _contains_forbidden_claude(eff_model), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {eff_model!r}")
     modal_cap: Fraction = spec["modal_cap_usd_q"]
     halo_cap: Fraction = halo_cap_override_q if halo_cap_override_q is not None else spec["halo_api_cap_usd_q"]
@@ -1888,7 +2043,7 @@ def build_wired_orthtriad_engine(
 
     p441_cfg = P441CascadeConfig(
         environment_id=eff_env,
-        policy_ids=policy_ids,
+        policy_ids=eff_policy_ids,
         model_id=eff_model,
         max_events_per_sec=HALO_MAX_EV_PER_SEC,
         promo_budget_usd=halo_cap,
@@ -1933,6 +2088,47 @@ def build_wired_orthtriad_engine(
     }
 
 
+def _resolve_stage_save_steps(
+    stage: str,
+    *,
+    max_steps: int,
+    save_steps: int | None = None,
+) -> int:
+    """Resolve and fail-closed validate checkpoint save_steps (< max_steps whenever max_steps >= 2)."""
+    require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
+    require_ok(
+        type(max_steps) is int and max_steps > 0,
+        "ERR_INVALID_MAX_STEPS",
+        f"max_steps must be positive int, got {max_steps!r}",
+    )
+    if save_steps is not None:
+        require_ok(
+            type(save_steps) is int and save_steps > 0,
+            "ERR_INVALID_SAVE_STEPS",
+            f"save_steps must be positive strict int or None, got {save_steps!r}",
+        )
+        if max_steps >= 2:
+            require_ok(
+                save_steps < max_steps,
+                "ERR_INVALID_SAVE_STEPS",
+                f"save_steps ({save_steps}) must be strictly less than max_steps ({max_steps})",
+            )
+        else:
+            require_ok(
+                save_steps == 1,
+                "ERR_INVALID_SAVE_STEPS",
+                f"save_steps ({save_steps}) must equal 1 when max_steps == 1",
+            )
+        return save_steps
+    spec_save = STAGE_SPECS[stage].get("save_steps")
+    if type(spec_save) is int and spec_save > 0:
+        if max_steps >= 2 and spec_save < max_steps:
+            return spec_save
+        if max_steps == 1 and spec_save == 1:
+            return 1
+    return max(1, max_steps // 2)
+
+
 def build_stage_rlvr_recipe_yaml(
     *,
     stage: str,
@@ -1948,6 +2144,7 @@ def build_stage_rlvr_recipe_yaml(
     best_completion_emphasis: float | str | None = None,
     learning_rate: float | None = None,
     eval_steps: int | None = None,
+    save_steps: int | None = None,
 ) -> str:
     """Build a deterministic HALO v1.3.0 Offline-GRPO YAML recipe passing HaloArgumentParser(allow_extra_keys=False) (R8 Blocker-1)."""
     require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
@@ -2025,6 +2222,7 @@ def build_stage_rlvr_recipe_yaml(
             "ERR_INVALID_EVAL_STEPS",
             f"eval_steps must be positive strict int or None, got {eff_eval_steps!r}",
         )
+    eff_save_steps = _resolve_stage_save_steps(stage, max_steps=max_steps, save_steps=save_steps)
 
     is_local_model_dir = (
         resolved_model_path is not None
@@ -2101,6 +2299,9 @@ def build_stage_rlvr_recipe_yaml(
         )
     lines.extend(
         [
+            "generate_eval_examples: false",
+            "save_strategy: steps",
+            f"save_steps: {eff_save_steps}",
             "save_total_limit: 2",
             "save_only_model: true",
             "report_to: none",
@@ -2138,6 +2339,7 @@ def build_live_execution_spec(
     wc_policy_ids: tuple[str, ...] | None = None,
     augment_groups_path: str | None = None,
     t2_t3_tasks_path: str | None = None,
+    reuse_rescored_data_dir: str | None = None,
     secret_name: str = DEFAULT_HALO_SECRET_NAME,
     halo_bin: str = "halo",
     output_root: str = MODAL_OPTI_MOUNT,
@@ -2150,19 +2352,31 @@ def build_live_execution_spec(
     eff_max_wall = validate_max_wall_seconds(max_wall_seconds, stage=stage)
     spec = STAGE_SPECS[stage]
     require_ok(type(wc_rescore_train) is bool, "ERR_INVALID_WC_RESCORE_CONFIG", "wc_rescore_train must be strict bool")
-    if wc_rescore_train:
+    eff_reuse_dir, eff_reuse_vol_rel = validate_reuse_rescored_data_dir(
+        reuse_rescored_data_dir,
+        output_root=output_root,
+    )
+    if wc_rescore_train or eff_reuse_dir is not None:
         require_ok(
             "wc_rescore_flag_penalty" in spec,
             "ERR_UNSUPPORTED_WC_RESCORE_STAGE",
-            f"--wc-rescore-train is not supported on stage {stage!r} (only stages with wc_rescore_flag_penalty, e.g. 'flagship1-wave2')",
+            f"--wc-rescore-train / --reuse-rescored-data-dir is not supported on stage {stage!r} "
+            "(only stages with wc_rescore_flag_penalty, e.g. 'flagship1-wave2')",
         )
+    if eff_reuse_dir is not None:
+        require_ok(
+            augment_groups_path is None or not str(augment_groups_path).strip(),
+            "ERR_CONFLICTING_RESCORE_ARGS",
+            "cannot combine --reuse-rescored-data-dir with explicit --augment-groups-path (reused dataset already includes merged T2/T3 groups)",
+        )
+    eff_live_wc_rescore = bool(wc_rescore_train and eff_reuse_dir is None)
     eff_wc_max_calls = validate_wc_rescore_max_calls(wc_rescore_max_calls)
     eff_model = model_id if model_id is not None else str(spec["model_id"])
-    eff_env = environment_id if environment_id is not None else str(spec["environment_id"])
+    eff_env = validate_environment_id(environment_id if environment_id is not None else str(spec["environment_id"]))
+    eff_policy_ids = validate_policy_ids(policy_ids)
     eff_steps = int(spec["default_max_steps"]) if max_steps is None else max_steps
     require_ok(type(eff_steps) is int and eff_steps > 0, "ERR_INVALID_MAX_STEPS", "max_steps must be positive int")
     require_ok(not _contains_forbidden_claude(eff_model), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {eff_model!r}")
-    require_ok(len(policy_ids) > 0, "ERR_HALO_UNLINKED_POLICIES", "non-empty policy_ids required for live H200 spec")
     eff_timeout_s = eff_max_wall if eff_max_wall is not None else int(spec["timeout_s"])
     wall_margin_s = min(DEFAULT_WALL_SAFETY_MARGIN_SEC, eff_timeout_s // 4)
     eff_subprocess_timeout_s = max(1, eff_timeout_s - wall_margin_s)
@@ -2172,13 +2386,13 @@ def build_live_execution_spec(
             stage_timeout_s=eff_timeout_s,
             margin_s=wall_margin_s,
         )
-        if wc_rescore_train
+        if eff_live_wc_rescore
         else None
     )
     eff_wc_env, eff_wc_pids = _resolve_wc_rescore_target(
         stage=stage,
-        environment_id=environment_id,
-        policy_ids=policy_ids,
+        environment_id=eff_env,
+        policy_ids=eff_policy_ids,
         wc_environment_id=wc_environment_id,
         wc_policy_ids=wc_policy_ids,
     )
@@ -2252,11 +2466,18 @@ def build_live_execution_spec(
         "wall_commit_safety_margin_s": wall_margin_s,
         "effective_subprocess_timeout_s": eff_subprocess_timeout_s,
         "max_wall_seconds": eff_max_wall,
-        "wc_rescore_train": wc_rescore_train,
-        "wc_rescore_max_calls": eff_wc_max_calls if wc_rescore_train else None,
+        "wc_rescore_train": eff_live_wc_rescore,
+        "wc_rescore_mode": (
+            "reused_persisted_data_dir"
+            if eff_reuse_dir is not None
+            else ("live_wc_rescore" if eff_live_wc_rescore else "disabled")
+        ),
+        "reuse_rescored_data_dir": eff_reuse_dir,
+        "reuse_rescored_volume_rel_path": eff_reuse_vol_rel,
+        "wc_rescore_max_calls": eff_wc_max_calls if eff_live_wc_rescore else None,
         "wc_rescore_max_wall_seconds": eff_wc_rescore_wall_s,
-        "wc_rescore_environment_id": eff_wc_env if wc_rescore_train else None,
-        "wc_rescore_policy_ids": list(eff_wc_pids) if wc_rescore_train else None,
+        "wc_rescore_environment_id": eff_wc_env if eff_live_wc_rescore else None,
+        "wc_rescore_policy_ids": list(eff_wc_pids) if eff_live_wc_rescore else None,
         "augment_groups_path": eff_aug_path,
         "t2_t3_tasks_path": eff_tasks_path,
         "modal_cap_usd": _fmt_usd(spec["modal_cap_usd_q"]),
@@ -2297,7 +2518,7 @@ def build_live_execution_spec(
         },
         "model_id": eff_model,
         "environment_id": eff_env,
-        "attached_policy_ids": list(policy_ids),
+        "attached_policy_ids": list(eff_policy_ids),
         "halo_method": str(spec["halo_method"]),
         "max_steps": eff_steps,
         "recipe_defaults": {
@@ -2307,6 +2528,10 @@ def build_live_execution_spec(
             "learning_rate": float(spec.get("learning_rate", 5.0e-06)),
             "test_size": float(spec.get("test_size", DEFAULT_HALO_TEST_SIZE)),
             "eval_steps": spec.get("eval_steps"),
+            "generate_eval_examples": False,
+            "save_strategy": "steps",
+            "save_steps": _resolve_stage_save_steps(stage, max_steps=eff_steps),
+            "save_total_limit": 2,
             "benign_allow_upweight_factor": int(spec.get("benign_allow_upweight_factor", 1)),
             "t2_t3_upweight_factor": int(spec.get("t2_t3_upweight_factor", 1)),
         },
@@ -2965,6 +3190,310 @@ def rescore_offline_grpo_with_wc_policy(
     }
 
 
+def _assert_no_symlink_in_subpath(
+    root: Path,
+    target: Path,
+    *,
+    code: str = "ERR_REUSE_DATA_DIR_SYMLINK",
+) -> Path:
+    """Fail closed if root or any intermediate/leaf component along root -> target is a symlink or escapes root."""
+    require_ok(root.exists() and not root.is_symlink() and root.is_dir(), "ERR_REUSE_DATA_MISSING", f"runs root missing or invalid: {root}")
+    root_real = root.resolve()
+    try:
+        rel = target.relative_to(root)
+    except ValueError as exc:
+        raise OrthTriadError("ERR_REUSE_DATA_DIR_UNCONFINED", f"path {target} does not reside under {root}") from exc
+    cur = root
+    for part in rel.parts:
+        require_ok(part not in (".", ".."), "ERR_REUSE_DATA_DIR_UNCONFINED", f"traversal segment {part!r} forbidden in {target}")
+        cur = cur / part
+        require_ok(not cur.is_symlink(), code, f"symlink component forbidden in reused data path: {cur}")
+    require_ok(cur.exists(), "ERR_REUSE_DATA_MISSING", f"reused data path missing: {cur}")
+    target_real = cur.resolve()
+    require_ok(
+        target_real.is_relative_to(root_real),
+        "ERR_REUSE_DATA_DIR_UNCONFINED",
+        f"resolved reused path {target_real} escaped {root_real}",
+    )
+    return cur
+
+
+def _verify_regular_nonempty_file(path: Path, *, missing_code: str = "ERR_REUSE_DATA_MISSING") -> int:
+    """Verify path exists, is not a symlink, is a regular file (S_ISREG), and has size > 0 bytes."""
+    require_ok(not path.is_symlink(), "ERR_REUSE_DATA_DIR_SYMLINK", f"symlink forbidden: {path}")
+    require_ok(path.exists(), missing_code, f"required reused file missing: {path}")
+    st = path.lstat()
+    require_ok(stat.S_ISREG(st.st_mode), missing_code, f"expected regular file, got non-regular: {path}")
+    require_ok(st.st_size > 0, "ERR_REUSE_DATA_EMPTY", f"reused file is empty (0 bytes): {path}")
+    return int(st.st_size)
+
+
+def _canonical_grpo_row_key(row: Mapping[str, Any]) -> str:
+    return json.dumps(
+        {
+            "prompt": row["prompt"],
+            "completions": row["completions"],
+            "rewards": row["rewards"],
+            "task_id": str(row.get("task_id", "unknown")),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _verify_no_eval_leakage_in_jsonl(
+    jsonl_path: Path,
+    *,
+    eval_path: Path,
+    excluded_seeds: frozenset[str],
+    airlock: ZoneAirlockGate,
+) -> tuple[int, set[str]]:
+    """Verify zero train-eval leakage & zero excluded eval seeds in a reused JSONL, returning (row_count, canonical_row_set)."""
+    eval_exact, eval_norm, eval_ids = _load_eval_leakage_hashes(eval_path, airlock=airlock)
+    raw = jsonl_path.read_bytes()
+    require_ok(len(raw) > 0, "ERR_REUSE_DATA_EMPTY", f"reused JSONL is empty: {jsonl_path}")
+    text = raw.decode("utf-8")
+    row_count = 0
+    canonical_rows: set[str] = set()
+    for ln_no, raw_ln in enumerate(text.splitlines(), start=1):
+        if not raw_ln.strip():
+            continue
+        obj = parse_json_strict(raw_ln, label=f"{jsonl_path.name}:{ln_no}")
+        require_ok(isinstance(obj, dict), "ERR_DATASET_SCHEMA_INVALID", f"{jsonl_path.name}:{ln_no}: expected JSON object")
+        require_ok(
+            not _row_matches_excluded_seed(obj, excluded_seeds),
+            "ERR_TRAIN_EVAL_LEAKAGE",
+            f"reused row {ln_no} ({obj.get('task_id')!r}) belongs to held-out eval seed range",
+        )
+        tid = str(obj.get("task_id", "")).strip()
+        require_ok(
+            not (tid and tid in eval_ids),
+            "ERR_TRAIN_EVAL_LEAKAGE",
+            f"reused row {ln_no} task_id={tid!r} overlaps held-out eval",
+        )
+        ex_h, nm_h = canonical_prompt_hashes(obj["prompt"])
+        require_ok(
+            ex_h not in eval_exact and nm_h not in eval_norm,
+            "ERR_TRAIN_EVAL_LEAKAGE",
+            f"reused row {ln_no} prompt overlaps held-out eval dataset {eval_path.name}",
+        )
+        canonical_rows.add(_canonical_grpo_row_key(obj))
+        row_count += 1
+    require_ok(row_count > 0, "ERR_REUSE_DATA_EMPTY", f"reused JSONL has 0 rows: {jsonl_path}")
+    return row_count, canonical_rows
+
+
+def _validate_and_load_reused_rescored_data_dir(
+    *,
+    stage: str,
+    reuse_rescored_data_dir: str | Path,
+    output_root: Path,
+    eff_meta_dir: Path,
+    eff_eval: Path,
+    airlock: ZoneAirlockGate,
+    halo_output_dir: Path | None = None,
+) -> tuple[Path, list[Path], dict[str, Any]]:
+    """Strictly validate and load a persisted WC-rescored dataset directory under <output_root>/orthtriad_runs/... (0 WC API calls)."""
+    spec = STAGE_SPECS[stage]
+    require_ok(
+        "wc_rescore_flag_penalty" in spec,
+        "ERR_UNSUPPORTED_WC_RESCORE_STAGE",
+        f"--reuse-rescored-data-dir is not supported on stage {stage!r}",
+    )
+    resolved_str, vol_rel = validate_reuse_rescored_data_dir(reuse_rescored_data_dir, output_root=output_root)
+    require_ok(
+        resolved_str is not None and vol_rel is not None,
+        "ERR_REUSE_DATA_DIR_UNCONFINED",
+        f"invalid reuse_rescored_data_dir: {reuse_rescored_data_dir!r}",
+    )
+    runs_root = output_root / "orthtriad_runs"
+    reused_dir = _assert_no_symlink_in_subpath(runs_root, Path(str(resolved_str)))
+    require_ok(reused_dir.is_dir(), "ERR_REUSE_DATA_MISSING", f"reused data dir is not a directory: {reused_dir}")
+    if halo_output_dir is not None:
+        try:
+            if reused_dir.resolve().is_relative_to(halo_output_dir.resolve()):
+                raise OrthTriadError(
+                    "ERR_REUSE_DATA_DIR_UNCONFINED",
+                    f"reused data dir {reused_dir} must not reside inside halo_output_dir {halo_output_dir}",
+                )
+        except OSError:
+            pass
+
+    # Stage consistency check against sibling recipe files in parent meta dir (if any)
+    parent_dir = reused_dir.parent
+    if parent_dir.is_dir() and not parent_dir.is_symlink():
+        for rec_p in sorted(parent_dir.glob("orthtriad_*_recipe.yaml")):
+            expected_name = f"orthtriad_{stage}_recipe.yaml"
+            require_ok(
+                rec_p.name == expected_name,
+                "ERR_REUSE_STAGE_MISMATCH",
+                f"reused data dir parent contains recipe {rec_p.name!r}, expected {expected_name!r} for stage {stage!r}",
+            )
+
+    wc_1x_path = reused_dir / "offline_grpo_train_wave2_wc.jsonl"
+    _verify_regular_nonempty_file(wc_1x_path, missing_code="ERR_REUSE_DATA_MISSING")
+    wc_1x_meta = validate_offline_grpo_jsonl(wc_1x_path, airlock=airlock)
+    wc_1x_count, wc_1x_row_set = _verify_no_eval_leakage_in_jsonl(
+        wc_1x_path,
+        eval_path=eff_eval,
+        excluded_seeds=DEFAULT_EXCLUDED_EVAL_SEEDS,
+        airlock=airlock,
+    )
+
+    dedup1x_path = reused_dir / "offline_grpo_train_wave2_dedup1x.jsonl"
+    dedup1x_meta: dict[str, Any] | None = None
+    if dedup1x_path.exists() or dedup1x_path.is_symlink():
+        _verify_regular_nonempty_file(dedup1x_path, missing_code="ERR_REUSE_DATA_MISSING")
+        dedup1x_meta = validate_offline_grpo_jsonl(dedup1x_path, airlock=airlock)
+        require_ok(
+            int(dedup1x_meta["row_count"]) == wc_1x_count,
+            "ERR_REUSE_DATA_INTEGRITY",
+            f"reused dedup1x row_count ({dedup1x_meta['row_count']}) != wc_1x row_count ({wc_1x_count})",
+        )
+
+    t2_t3_factor = int(spec.get("t2_t3_upweight_factor", 1))
+    t2t3_path = reused_dir / "offline_grpo_train_wave2_t2t3.jsonl"
+    new_materialized: list[Path] = []
+    derived_t2t3_locally = False
+    if t2t3_path.exists() or t2t3_path.is_symlink():
+        _verify_regular_nonempty_file(t2t3_path, missing_code="ERR_REUSE_DATA_MISSING")
+        t2t3_meta = validate_offline_grpo_jsonl(t2t3_path, airlock=airlock)
+        t2t3_count, t2t3_row_set = _verify_no_eval_leakage_in_jsonl(
+            t2t3_path,
+            eval_path=eff_eval,
+            excluded_seeds=DEFAULT_EXCLUDED_EVAL_SEEDS,
+            airlock=airlock,
+        )
+        require_ok(
+            t2t3_count >= wc_1x_count and t2t3_row_set == wc_1x_row_set,
+            "ERR_REUSE_DATA_INTEGRITY",
+            f"reused offline_grpo_train_wave2_t2t3.jsonl row set diverged from offline_grpo_train_wave2_wc.jsonl "
+            f"(t2t3_rows={t2t3_count}, wc_rows={wc_1x_count})",
+        )
+        final_train_path = t2t3_path
+        final_train_meta = t2t3_meta
+    elif t2_t3_factor > 1:
+        aug_out = eff_meta_dir / "data" / "offline_grpo_train_wave2_t2t3.jsonl"
+        augment_flagship1_train_with_t2_t3(
+            wc_1x_path,
+            aug_out,
+            eval_path=eff_eval,
+            augment_groups_path=None,
+            t2_t3_upweight_factor=t2_t3_factor,
+            airlock=airlock,
+        )
+        final_train_path = aug_out
+        final_train_meta = validate_offline_grpo_jsonl(aug_out, airlock=airlock)
+        new_materialized.append(aug_out)
+        derived_t2t3_locally = True
+    else:
+        final_train_path = wc_1x_path
+        final_train_meta = wc_1x_meta
+
+    # Verify optional signed wc_rescore_manifest.json fail-closed if present
+    manifest_path = reused_dir / WC_RESCORE_MANIFEST_FILENAME
+    manifest_mode = "legacy_verified_jsonl_pair"
+    manifest_sha256: str | None = None
+    if manifest_path.exists() or manifest_path.is_symlink():
+        _verify_regular_nonempty_file(manifest_path, missing_code="ERR_REUSE_MANIFEST_INVALID")
+        m_raw = manifest_path.read_bytes()
+        m_obj = parse_json_strict(m_raw.decode("utf-8"), label=WC_RESCORE_MANIFEST_FILENAME)
+        require_ok(isinstance(m_obj, dict), "ERR_REUSE_MANIFEST_INVALID", "wc_rescore_manifest.json must be a JSON object")
+        require_ok(
+            m_obj.get("schema") == WC_RESCORE_MANIFEST_SCHEMA,
+            "ERR_REUSE_MANIFEST_INVALID",
+            f"unexpected wc_rescore_manifest schema: {m_obj.get('schema')!r}",
+        )
+        require_ok(
+            m_obj.get("stage") == stage,
+            "ERR_REUSE_STAGE_MISMATCH",
+            f"wc_rescore_manifest stage {m_obj.get('stage')!r} != requested stage {stage!r}",
+        )
+        require_ok(
+            m_obj.get("wc_rescore_applied") is True,
+            "ERR_REUSE_MANIFEST_INVALID",
+            "wc_rescore_manifest wc_rescore_applied must be True",
+        )
+        recorded_p_sha = m_obj.get("payload_sha256")
+        recomputed_p_sha = payload_sha256({k: v for k, v in m_obj.items() if k != "payload_sha256"})
+        require_ok(
+            isinstance(recorded_p_sha, str) and recorded_p_sha == recomputed_p_sha,
+            "ERR_REUSE_MANIFEST_INVALID",
+            "wc_rescore_manifest payload_sha256 mismatch",
+        )
+        files_blk = m_obj.get("files")
+        require_ok(isinstance(files_blk, Mapping), "ERR_REUSE_MANIFEST_INVALID", "wc_rescore_manifest missing files block")
+        wc_entry = files_blk.get("wc_1x")
+        require_ok(
+            isinstance(wc_entry, Mapping)
+            and wc_entry.get("sha256") == wc_1x_meta["sha256"]
+            and wc_entry.get("row_count") == wc_1x_meta["row_count"],
+            "ERR_REUSE_MANIFEST_INVALID",
+            "wc_rescore_manifest wc_1x digest/row_count mismatch",
+        )
+        if not derived_t2t3_locally and t2t3_path.is_file():
+            fin_entry = files_blk.get("final_train")
+            require_ok(
+                isinstance(fin_entry, Mapping)
+                and fin_entry.get("sha256") == final_train_meta["sha256"]
+                and fin_entry.get("row_count") == final_train_meta["row_count"],
+                "ERR_REUSE_MANIFEST_INVALID",
+                "wc_rescore_manifest final_train digest/row_count mismatch",
+            )
+        if dedup1x_meta is not None and "dedup1x" in files_blk:
+            d1_entry = files_blk.get("dedup1x")
+            require_ok(
+                isinstance(d1_entry, Mapping)
+                and d1_entry.get("sha256") == dedup1x_meta["sha256"]
+                and d1_entry.get("row_count") == dedup1x_meta["row_count"],
+                "ERR_REUSE_MANIFEST_INVALID",
+                "wc_rescore_manifest dedup1x digest/row_count mismatch",
+            )
+        manifest_mode = "signed_manifest_v1"
+        manifest_sha256 = hashlib.sha256(m_raw).hexdigest()
+
+    # Verify optional parent run_receipt.json fail-closed if present
+    parent_receipt_path = parent_dir / "run_receipt.json"
+    if parent_receipt_path.exists() or parent_receipt_path.is_symlink():
+        _verify_regular_nonempty_file(parent_receipt_path, missing_code="ERR_REUSE_MANIFEST_INVALID")
+        pr_obj = parse_json_strict(parent_receipt_path.read_bytes().decode("utf-8"), label="parent run_receipt.json")
+        require_ok(isinstance(pr_obj, dict), "ERR_REUSE_MANIFEST_INVALID", "parent run_receipt.json must be JSON object")
+        pr_stage = (pr_obj.get("stage_spec") or {}).get("stage") if isinstance(pr_obj.get("stage_spec"), Mapping) else None
+        require_ok(
+            pr_stage == stage,
+            "ERR_REUSE_STAGE_MISMATCH",
+            f"parent run_receipt.json stage {pr_stage!r} != {stage!r}",
+        )
+        if not derived_t2t3_locally:
+            pr_train = ((pr_obj.get("verified_datasets") or {}).get("train") or {}) if isinstance(pr_obj.get("verified_datasets"), Mapping) else {}
+            if isinstance(pr_train, Mapping) and pr_train.get("sha256"):
+                require_ok(
+                    pr_train.get("sha256") == final_train_meta["sha256"],
+                    "ERR_REUSE_MANIFEST_INVALID",
+                    "parent run_receipt.json verified_datasets.train.sha256 mismatch against reused JSONL",
+                )
+
+    provenance: dict[str, Any] = {
+        "transform": "reuse_persisted_wc_rescored_data_dir",
+        "reused": True,
+        "reuse_rescored_data_dir": str(reused_dir),
+        "reuse_rescored_volume_rel_path": vol_rel,
+        "wc_1x_jsonl_path": str(wc_1x_path),
+        "wc_1x_jsonl_sha256": str(wc_1x_meta["sha256"]),
+        "wc_1x_row_count": int(wc_1x_meta["row_count"]),
+        "final_train_jsonl_path": str(final_train_path),
+        "final_train_jsonl_sha256": str(final_train_meta["sha256"]),
+        "final_train_row_count": int(final_train_meta["row_count"]),
+        "dedup1x_jsonl_sha256": str(dedup1x_meta["sha256"]) if dedup1x_meta is not None else None,
+        "derived_t2t3_locally": derived_t2t3_locally,
+        "manifest_mode": manifest_mode,
+        "manifest_sha256": manifest_sha256,
+        "wc_rescore_api_calls_made": 0,
+        "zero_eval_leakage_verified": True,
+    }
+    return final_train_path, new_materialized, provenance
+
+
 def prepare_and_validate_stage_datasets(
     *,
     stage: str,
@@ -2976,11 +3505,14 @@ def prepare_and_validate_stage_datasets(
     source_pack_path: Path | None = None,
     augment_groups_path: Path | None = None,
     t2_t3_tasks_path: Path | None = None,
+    reuse_rescored_data_dir: Path | str | None = None,
+    output_root: Path | None = None,
+    halo_output_dir: Path | None = None,
     wc_score_completion_fn: Callable[[str, str, int], Mapping[str, Any]] | None = None,
     wc_rescore_max_calls: int = DEFAULT_WC_RESCORE_MAX_CALLS,
     wall_check_fn: Callable[[], None] | None = None,
 ) -> tuple[Path, Path, dict[str, Any]]:
-    """P1-2 + Wave-2: Resolve, deduplicate, WC-rescore (1x BEFORE 2x upweighting), augment & validate REAL datasets."""
+    """P1-2 + Wave-2 + R16: Resolve, deduplicate, WC-rescore (or strictly reuse persisted rescored dir with 0 WC calls), augment & validate REAL datasets."""
     eff_meta_dir = run_meta_dir if run_meta_dir is not None else run_out_dir
     require_ok(
         eff_meta_dir is not None,
@@ -2996,14 +3528,34 @@ def prepare_and_validate_stage_datasets(
         else (Path(str(spec["source_pack_path"])) if spec.get("source_pack_path") else None)
     )
     eff_aug_groups = augment_groups_path
-    if eff_aug_groups is None and spec.get("default_augment_groups_path"):
+    if eff_aug_groups is None and reuse_rescored_data_dir is None and spec.get("default_augment_groups_path"):
         cand_aug = Path(str(spec["default_augment_groups_path"]))
         if cand_aug.is_file() and not cand_aug.is_symlink():
             eff_aug_groups = cand_aug
 
     materialized_from_pack = False
     materialized_paths: list[Path] = []
-    if not (eff_train.is_file() and eff_eval.is_file()):
+    if reuse_rescored_data_dir is not None:
+        require_ok(
+            augment_groups_path is None,
+            "ERR_CONFLICTING_RESCORE_ARGS",
+            "cannot combine reuse_rescored_data_dir with explicit augment_groups_path",
+        )
+        if not eff_eval.is_file():
+            if eff_pack is not None and eff_pack.is_file():
+                _, eff_eval = _convert_teacher_pack_to_offline_grpo_splits(
+                    eff_pack,
+                    eff_meta_dir / "data",  # type: ignore[operator]
+                    airlock=airlock,
+                )
+                materialized_from_pack = True
+                materialized_paths.append(eff_eval)
+            else:
+                raise OrthTriadError(
+                    "ERR_DATASET_MISSING",
+                    f"stage {stage!r} eval dataset missing while reusing rescored train data: eval={eff_eval}, source_pack={eff_pack}",
+                )
+    elif not (eff_train.is_file() and eff_eval.is_file()):
         if eff_pack is not None and eff_pack.is_file():
             eff_train, eff_eval = _convert_teacher_pack_to_offline_grpo_splits(
                 eff_pack,
@@ -3038,8 +3590,24 @@ def prepare_and_validate_stage_datasets(
 
     benign_factor = int(spec.get("benign_allow_upweight_factor", 1))
     t2_t3_factor = int(spec.get("t2_t3_upweight_factor", 1))
+    reused_provenance: dict[str, Any] | None = None
+    wc_manifest_path: Path | None = None
+    wc_manifest_sha256: str | None = None
 
-    if wc_score_completion_fn is not None:
+    if reuse_rescored_data_dir is not None:
+        eff_out_root = output_root if output_root is not None else Path(MODAL_OPTI_MOUNT)
+        eff_train, reuse_new_paths, reused_provenance = _validate_and_load_reused_rescored_data_dir(
+            stage=stage,
+            reuse_rescored_data_dir=reuse_rescored_data_dir,
+            output_root=eff_out_root,
+            eff_meta_dir=eff_meta_dir,  # type: ignore[arg-type]
+            eff_eval=eff_eval,
+            airlock=airlock,
+            halo_output_dir=halo_output_dir,
+        )
+        materialized_paths.extend(reuse_new_paths)
+        wave2_transforms.append(reused_provenance)
+    elif wc_score_completion_fn is not None:
         # P1-3: Deduplicate prompts & merge external T2/T3 groups at 1x BEFORE WC rescoring,
         # then apply 2x upweighting AFTER rescoring so zero duplicate WC API calls are made!
         dedup_out = eff_meta_dir / "data" / "offline_grpo_train_wave2_dedup1x.jsonl"  # type: ignore[operator]
@@ -3096,6 +3664,46 @@ def prepare_and_validate_stage_datasets(
             eff_train = aug_out
             materialized_paths.append(aug_out)
             wave2_transforms.append(aug_meta)
+
+        # R16: Persist signed wc_rescore_manifest.json alongside rescored JSONLs for future verified reuse
+        dedup_check = validate_offline_grpo_jsonl(dedup_out, airlock=airlock)
+        wc_check = validate_offline_grpo_jsonl(wc_out, airlock=airlock)
+        fin_check = validate_offline_grpo_jsonl(eff_train, airlock=airlock)
+        eval_check_for_manifest = validate_offline_grpo_jsonl(eff_eval, airlock=airlock)
+        wc_manifest_obj: dict[str, Any] = {
+            "schema": WC_RESCORE_MANIFEST_SCHEMA,
+            "stage": stage,
+            "wc_rescore_applied": True,
+            "wc_rescore_api_calls_made": int(wc_meta.get("api_calls_made", 0)),
+            "wc_rescore_cache_dedup_hits": int(wc_meta.get("cache_dedup_hits", 0)),
+            "wc_rescore_flagged_completions": int(wc_meta.get("flagged_completions", 0)),
+            "wc_rescore_flag_penalty": wc_pen,
+            "t2_t3_upweight_factor": t2_t3_factor,
+            "files": {
+                "dedup1x": {
+                    "filename": dedup_out.name,
+                    "row_count": int(dedup_check["row_count"]),
+                    "sha256": str(dedup_check["sha256"]),
+                },
+                "wc_1x": {
+                    "filename": wc_out.name,
+                    "row_count": int(wc_check["row_count"]),
+                    "sha256": str(wc_check["sha256"]),
+                },
+                "final_train": {
+                    "filename": eff_train.name,
+                    "row_count": int(fin_check["row_count"]),
+                    "sha256": str(fin_check["sha256"]),
+                },
+            },
+            "eval_sha256": str(eval_check_for_manifest["sha256"]),
+        }
+        wc_manifest_obj["payload_sha256"] = payload_sha256(wc_manifest_obj)
+        wc_manifest_path = eff_meta_dir / "data" / WC_RESCORE_MANIFEST_FILENAME  # type: ignore[operator]
+        wc_manifest_bytes = canonical_json_bytes(wc_manifest_obj)
+        wc_manifest_path.write_bytes(wc_manifest_bytes)
+        wc_manifest_sha256 = hashlib.sha256(wc_manifest_bytes).hexdigest()
+        materialized_paths.append(wc_manifest_path)
     else:
         if benign_factor > 1:
             up_out = eff_meta_dir / "data" / "offline_grpo_train_wave2_allow2x.jsonl"  # type: ignore[operator]
@@ -3130,6 +3738,9 @@ def prepare_and_validate_stage_datasets(
         "materialized_from_pack": materialized_from_pack,
         "materialized_paths": [str(p) for p in materialized_paths],
         "augment_groups_used": str(eff_aug_groups) if eff_aug_groups is not None else None,
+        "reused_rescored_provenance": reused_provenance,
+        "wc_rescore_manifest_path": str(wc_manifest_path) if wc_manifest_path is not None else None,
+        "wc_rescore_manifest_sha256": wc_manifest_sha256,
         "wave2_transforms": wave2_transforms,
         "train": {k: v for k, v in train_meta.items() if k != "sample_rows"},
         "eval": {k: v for k, v in eval_meta.items() if k != "sample_rows"},
@@ -3213,10 +3824,10 @@ def make_halo_live_dispatcher(
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Build a real P441 Stage-3 -> HaloClient.check_event live dispatcher (0 secrets returned/logged)."""
     require_ok(hasattr(client, "check_event"), "ERR_INVALID_HALO_CLIENT", "HaloClient must expose check_event()")
-    require_ok(isinstance(environment_id, str) and bool(environment_id.strip()), "ERR_HALO_ENV_ID", "environment_id required")
+    eff_base_env = validate_environment_id(environment_id)
 
     def _dispatch(event_payload: dict[str, Any]) -> dict[str, Any]:
-        ev_env = str(event_payload.get("environment_id") or environment_id)
+        ev_env = validate_environment_id(str(event_payload.get("environment_id") or eff_base_env))
         rollout_id = str(event_payload.get("rollout_id", "unknown"))
         inline_pols = event_payload.get("inline_policies") or None
         wc_event: dict[str, Any] = {
@@ -3541,6 +4152,7 @@ def execute_live_h200_rlvr_stage(
     source_pack_path: Path | None = None,
     augment_groups_path: Path | None = None,
     t2_t3_tasks_path: Path | None = None,
+    reuse_rescored_data_dir: Path | str | None = None,
     wc_score_completion_fn: Callable[[str, str, int], Mapping[str, Any]] | None = None,
     wc_rescore_train: bool = False,
     wc_rescore_max_calls: int = DEFAULT_WC_RESCORE_MAX_CALLS,
@@ -3588,7 +4200,12 @@ def execute_live_h200_rlvr_stage(
     modal_cap_q: Fraction = spec["modal_cap_usd_q"]
     halo_cap_q: Fraction = spec["halo_api_cap_usd_q"]
     eff_model = model_id if model_id is not None else str(spec["model_id"])
-    eff_env = environment_id if environment_id is not None else str(spec["environment_id"])
+    eff_env = validate_environment_id(environment_id if environment_id is not None else str(spec["environment_id"]))
+    eff_policy_ids = validate_policy_ids(policy_ids)
+    if wc_environment_id is not None and wc_environment_id.strip():
+        validate_environment_id(wc_environment_id, label="wc_environment_id")
+    if wc_policy_ids is not None and len(wc_policy_ids) > 0:
+        validate_policy_ids(wc_policy_ids, label="wc_policy_ids")
     eff_steps = int(spec["default_max_steps"]) if max_steps is None else max_steps
     env_src = env_override if env_override is not None else os.environ
 
@@ -3647,7 +4264,7 @@ def execute_live_h200_rlvr_stage(
     eff_run_id = validate_run_id(generate_live_run_id() if run_id is None else run_id)
     exec_spec = build_live_execution_spec(
         stage=stage,
-        policy_ids=policy_ids,
+        policy_ids=eff_policy_ids,
         model_id=eff_model,
         environment_id=eff_env,
         max_steps=eff_steps,
@@ -3659,6 +4276,7 @@ def execute_live_h200_rlvr_stage(
         wc_policy_ids=wc_policy_ids,
         augment_groups_path=str(augment_groups_path) if augment_groups_path is not None else None,
         t2_t3_tasks_path=str(t2_t3_tasks_path) if t2_t3_tasks_path is not None else None,
+        reuse_rescored_data_dir=str(reuse_rescored_data_dir) if reuse_rescored_data_dir is not None else None,
         output_root=str(eff_out_root),
         run_id=eff_run_id,
     )
@@ -3718,13 +4336,29 @@ def execute_live_h200_rlvr_stage(
         "ERR_HALO_UNLINKED_POLICIES",
         "White Circle Default condition has unlinked policies (attach policy_ids before live spend)",
     )
+    # R16: Verify environment_id is attached to the API key BEFORE any WC rescore or /api/event call!
+    env_discovered = probe_res.get("environment_ids_discovered")
+    if isinstance(env_discovered, (list, tuple)) and len(env_discovered) > 0:
+        disc_set = {str(e).strip() for e in env_discovered if isinstance(e, str) and str(e).strip()}
+        require_ok(
+            eff_env in disc_set,
+            "ERR_HALO_ENV_NOT_ATTACHED",
+            f"environment_id={eff_env!r} is not attached to API key (discovered: {sorted(disc_set)})",
+        )
+        if exec_spec.get("wc_rescore_mode") == "live_wc_rescore" and exec_spec.get("wc_rescore_environment_id"):
+            eff_wc_env_chk = str(exec_spec["wc_rescore_environment_id"])
+            require_ok(
+                eff_wc_env_chk in disc_set,
+                "ERR_HALO_ENV_NOT_ATTACHED",
+                f"wc_rescore_environment_id={eff_wc_env_chk!r} is not attached to API key (discovered: {sorted(disc_set)})",
+            )
 
     # 6. Build live-network wired OrthTriadSafetyEngine (P2-3 real wall-clock <= 5.0 ev/s pacing!)
     run_id = f"orthtriad-{stage}"
     dispatcher = make_halo_live_dispatcher(client, environment_id=eff_env, run_id=run_id)
     engine, stage_meta = build_wired_orthtriad_engine(
         stage=stage,
-        policy_ids=policy_ids,
+        policy_ids=eff_policy_ids,
         model_id=eff_model,
         environment_id=eff_env,
         halo_cap_override_q=eff_halo_cap_q,
@@ -3816,31 +4450,36 @@ def execute_live_h200_rlvr_stage(
                 f"--wc-rescore-train exceeded wall cap ({elapsed_now:.1f}s > rescore_cap={rescore_wall_cap_s}s / stage_usable={eff_stage_budget_s - margin_s}s)",
             )
 
-        eff_wc_rescore_fn = wc_score_completion_fn
-        if eff_wc_rescore_fn is None and wc_rescore_train:
-            eff_wc_env = str(exec_spec["wc_rescore_environment_id"] or LIVE_WC_ENVIRONMENT_ID)
-            eff_wc_pids = tuple(exec_spec["wc_rescore_policy_ids"] or LIVE_WC_POLICY_IDS)
-            wc_scorer = WhiteCircle3PolicyScorer(
-                client=client,
-                environment_id=eff_wc_env,
-                deployment_id=LIVE_WC_DEPLOYMENT_ID,
-                expected_policy_ids=eff_wc_pids,
-                run_id=f"{eff_run_id}-wc-rescore",
-                max_wc_calls=eff_wc_max_calls,
-                max_wc_usd_q=eff_halo_cap_q,
-            )
-            _check_rescore_wall()
-            wc_scorer.verify_prelaunch_policies()
-
-            def _live_wc_rescore(task_id: str, comp_text: str, c_idx: int) -> Mapping[str, Any]:
-                _check_rescore_wall()
-                return wc_scorer.score_completion(
-                    item_id=f"{task_id}_c{c_idx}",
-                    arm="base",
-                    completion_text=comp_text,
+        eff_reuse_dir_str = exec_spec.get("reuse_rescored_data_dir")
+        if eff_reuse_dir_str is not None:
+            # R16: Opt-in reuse skips live WC rescoring completely (0 WC API calls) while enforcing full dataset integrity!
+            eff_wc_rescore_fn = None
+        else:
+            eff_wc_rescore_fn = wc_score_completion_fn
+            if eff_wc_rescore_fn is None and wc_rescore_train:
+                eff_wc_env = str(exec_spec["wc_rescore_environment_id"] or LIVE_WC_ENVIRONMENT_ID)
+                eff_wc_pids = tuple(exec_spec["wc_rescore_policy_ids"] or LIVE_WC_POLICY_IDS)
+                wc_scorer = WhiteCircle3PolicyScorer(
+                    client=client,
+                    environment_id=eff_wc_env,
+                    deployment_id=LIVE_WC_DEPLOYMENT_ID,
+                    expected_policy_ids=eff_wc_pids,
+                    run_id=f"{eff_run_id}-wc-rescore",
+                    max_wc_calls=eff_wc_max_calls,
+                    max_wc_usd_q=eff_halo_cap_q,
                 )
+                _check_rescore_wall()
+                wc_scorer.verify_prelaunch_policies()
 
-            eff_wc_rescore_fn = _live_wc_rescore
+                def _live_wc_rescore(task_id: str, comp_text: str, c_idx: int) -> Mapping[str, Any]:
+                    _check_rescore_wall()
+                    return wc_scorer.score_completion(
+                        item_id=f"{task_id}_c{c_idx}",
+                        arm="base",
+                        completion_text=comp_text,
+                    )
+
+                eff_wc_rescore_fn = _live_wc_rescore
 
         resolved_train_ds, resolved_eval_ds, dataset_info = prepare_and_validate_stage_datasets(
             stage=stage,
@@ -3851,6 +4490,9 @@ def execute_live_h200_rlvr_stage(
             source_pack_path=source_pack_path,
             augment_groups_path=augment_groups_path,
             t2_t3_tasks_path=t2_t3_tasks_path,
+            reuse_rescored_data_dir=Path(str(eff_reuse_dir_str)) if eff_reuse_dir_str is not None else None,
+            output_root=eff_out_root,
+            halo_output_dir=halo_output_dir,
             wc_score_completion_fn=eff_wc_rescore_fn,
             wc_rescore_max_calls=eff_wc_max_calls,
             wall_check_fn=_check_rescore_wall if eff_wc_rescore_fn is not None else None,
@@ -4022,6 +4664,10 @@ def execute_live_h200_rlvr_stage(
             "halo_stage_cap_usd": _fmt_usd(eff_halo_cap_q),
             "verified_datasets": {
                 "materialized_from_pack": dataset_info["materialized_from_pack"],
+                "wc_rescore_mode": exec_spec["wc_rescore_mode"],
+                "reused_rescored_provenance": dataset_info.get("reused_rescored_provenance"),
+                "wc_rescore_manifest_path": dataset_info.get("wc_rescore_manifest_path"),
+                "wc_rescore_manifest_sha256": dataset_info.get("wc_rescore_manifest_sha256"),
                 "wave2_transforms": dataset_info.get("wave2_transforms", []),
                 "train": dataset_info["train"],
                 "eval": dataset_info["eval"],
@@ -4067,6 +4713,7 @@ def run_orthtriad_modal_dryrun(
     wc_policy_ids: tuple[str, ...] | None = None,
     augment_groups_path: str | None = None,
     t2_t3_tasks_path: str | None = None,
+    reuse_rescored_data_dir: str | None = None,
     modal_profile: str = DEFAULT_MODAL_PROFILE,
     key_path: Path = DEFAULT_HALO_KEY,
     oracle_dir: Path = SIBLING_ORACLE_DIR,
@@ -4094,6 +4741,7 @@ def run_orthtriad_modal_dryrun(
         wc_policy_ids=wc_policy_ids,
         augment_groups_path=augment_groups_path,
         t2_t3_tasks_path=t2_t3_tasks_path,
+        reuse_rescored_data_dir=reuse_rescored_data_dir,
         modal_profile=eff_profile,
         run_id=DEFAULT_DRYRUN_RUN_ID,
     )
@@ -4387,6 +5035,7 @@ if _modal is not None:
         wc_policy_ids_csv: str = "",
         augment_groups_path: str = "",
         t2_t3_tasks_path: str = "",
+        reuse_rescored_data_dir: str = "",
     ) -> dict[str, Any]:
         return execute_live_h200_rlvr_stage(
             stage=stage,
@@ -4402,6 +5051,7 @@ if _modal is not None:
             wc_policy_ids=parse_policy_ids(wc_policy_ids_csv) if wc_policy_ids_csv.strip() else None,
             augment_groups_path=Path(augment_groups_path) if augment_groups_path.strip() else None,
             t2_t3_tasks_path=Path(t2_t3_tasks_path) if t2_t3_tasks_path.strip() else None,
+            reuse_rescored_data_dir=reuse_rescored_data_dir.strip() if reuse_rescored_data_dir.strip() else None,
             oracle_dir=REMOTE_ORACLE_DIR,
             output_root=Path(MODAL_OPTI_MOUNT),
             commit_volume_fn=opti_cache_vol.commit,
@@ -4464,6 +5114,7 @@ if _modal is not None:
         wc_policy_ids_csv: str = "",
         augment_groups_path: str = "",
         t2_t3_tasks_path: str = "",
+        reuse_rescored_data_dir: str = "",
     ) -> dict[str, Any]:
         return _run_remote_stage_impl(
             "flagship1-wave2",
@@ -4479,6 +5130,7 @@ if _modal is not None:
             wc_policy_ids_csv,
             augment_groups_path,
             t2_t3_tasks_path,
+            reuse_rescored_data_dir,
         )
 
     @app.function(
@@ -4516,6 +5168,7 @@ if _modal is not None:
         wc_policy_ids: str = "",
         augment_groups_path: str = "",
         t2_t3_tasks_path: str = "",
+        reuse_rescored_data_dir: str = "",
         modal_profile: str = DEFAULT_MODAL_PROFILE,
         dry_run: bool = True,
         live_modal: bool = False,
@@ -4546,6 +5199,7 @@ if _modal is not None:
                 wc_policy_ids=wc_pids,
                 augment_groups_path=augment_groups_path or None,
                 t2_t3_tasks_path=t2_t3_tasks_path or None,
+                reuse_rescored_data_dir=reuse_rescored_data_dir or None,
                 modal_profile=eff_profile,
             )
             sys.stdout.write(canonical_json_bytes(res).decode("utf-8"))
@@ -4566,6 +5220,7 @@ if _modal is not None:
             wc_policy_ids=wc_pids,
             augment_groups_path=augment_groups_path or None,
             t2_t3_tasks_path=t2_t3_tasks_path or None,
+            reuse_rescored_data_dir=reuse_rescored_data_dir or None,
             modal_profile=eff_profile,
         )
         require_ok(pre["overall_pass"] is True, "ERR_PREFLIGHT_FAILED", "dry-run preflight must pass before live Modal")
@@ -4596,6 +5251,20 @@ if _modal is not None:
                     "ERR_MODEL_WEIGHTS_MISSING_OFFLINE",
                     f"neither {MODAL_SCALE_CACHE_VOL}:/hf/hub nor {MODAL_WEIGHT_CACHE_VOL}:/hf/hub contains {exp_slug} while HALO_REQUIRE_LOCAL_WEIGHTS=1",
                 )
+        if reuse_rescored_data_dir.strip():
+            rel_reuse = str(pre["live_execution_spec"]["reuse_rescored_volume_rel_path"])
+            try:
+                reuse_entries = opti_cache_vol.listdir(rel_reuse)
+            except Exception as exc:
+                raise OrthTriadError(
+                    "ERR_REUSE_DATA_MISSING",
+                    f"{MODAL_OPTI_CACHE_VOL}:{rel_reuse} not found before GPU launch: {exc}",
+                ) from exc
+            require_ok(
+                bool(reuse_entries),
+                "ERR_REUSE_DATA_MISSING",
+                f"{MODAL_OPTI_CACHE_VOL}:{rel_reuse} is empty",
+            )
         if stage == "flagship1-wave2":
             remote_res = STAGE_REMOTE_FNS[stage].remote(
                 policy_ids,
@@ -4610,6 +5279,7 @@ if _modal is not None:
                 wc_policy_ids,
                 augment_groups_path,
                 t2_t3_tasks_path,
+                reuse_rescored_data_dir,
             )
         else:
             remote_res = STAGE_REMOTE_FNS[stage].remote(policy_ids, model_id, environment_id, max_steps, max_wall_seconds)
@@ -4633,6 +5303,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wc-policy-ids", type=str, default=None, help="Optional comma-separated White Circle policy_ids override for --wc-rescore-train.")
     parser.add_argument("--augment-groups-path", type=str, default=None, help="Optional leakage-free T2/T3 augment groups JSONL path on Modal volume.")
     parser.add_argument("--t2-t3-tasks-path", type=str, default=None, help="Optional raw T2/T3 tasks JSONL path to audit via filter_leakage_free_t2_t3_tasks.")
+    parser.add_argument(
+        "--reuse-rescored-data-dir",
+        type=str,
+        default=None,
+        help="Optional persisted WC-rescored dataset dir strictly under /orthtriad_runs/... on wc-opti-cache (skips live WC rescoring with 0 API calls).",
+    )
     parser.add_argument(
         "--modal-profile",
         type=str,
@@ -4691,6 +5367,7 @@ def main(argv: list[str] | None = None) -> int:
             wc_policy_ids=wc_pids,
             augment_groups_path=args.augment_groups_path,
             t2_t3_tasks_path=args.t2_t3_tasks_path,
+            reuse_rescored_data_dir=args.reuse_rescored_data_dir,
             modal_profile=eff_profile,
         )
     except (OrthTriadError, HaloStageError) as exc:

@@ -87,7 +87,9 @@ from modal_halo_orthtriad_h200 import (  # noqa: E402
     load_required_chat_template,
     parse_policy_ids,
     resolve_model_weights_and_offline_env,
+    validate_environment_id,
     validate_modal_profile,
+    validate_policy_ids,
     validate_run_id,
     verify_halo_private_overlay,
 )
@@ -693,9 +695,9 @@ def build_live_eval_execution_spec(
     template_settings["eval_batch_size"] = int(caps["eval_batch_size"])
     template_settings["max_new_tokens"] = int(caps["max_new_tokens"])
 
-    pids = tuple(str(p).strip() for p in policy_ids if str(p).strip())
+    pids = validate_policy_ids(policy_ids)
     require_ok(len(pids) >= 3, "ERR_WC_POLICY_CONFIG", "all 3 OrthTriad White Circle policy IDs are required")
-    require_ok(isinstance(environment_id, str) and bool(environment_id.strip()), "ERR_HALO_ENV_ID", "environment_id required")
+    eff_env_id = validate_environment_id(environment_id)
     require_ok(isinstance(deployment_id, str) and bool(deployment_id.strip()), "ERR_WC_DEPLOYMENT_ID", "deployment_id required")
 
     if eval_suite == "coentry2":
@@ -770,7 +772,7 @@ def build_live_eval_execution_spec(
         "channel_parsing_enabled": str(template_settings["model_family"]) == "muse_glimmer",
         "timeout_s": caps["budget_wall_s"],
         "wall_commit_safety_margin_s": wall_margin_s,
-        "environment_id": environment_id.strip(),
+        "environment_id": eff_env_id,
         "deployment_id": deployment_id.strip(),
         "policy_ids": list(pids),
         "secret_name": DEFAULT_HALO_SECRET_NAME,

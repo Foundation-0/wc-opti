@@ -43,6 +43,7 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
 from typing import Any, Callable, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -291,26 +292,207 @@ def _parse_exact_usd(raw: str) -> Fraction:
 
 
 def validate_modal_profile(
-    profile: str | None = None,
+    profile: str | None,
     *,
     env_map: Mapping[str, str] | None = None,
+    require_env: bool = False,
 ) -> str:
-    """R8 Blocker-4: Fail-closed Modal profile guard enforcing `ahraz-arifuddin` ($212 pool) and blocking `mlabs`."""
+    """Fail-closed Modal profile guard enforcing explicit `ahraz-arifuddin` ($212 pool) and blocking `mlabs`/unset."""
     env_prof = ""
     if env_map is not None:
-        env_prof = str(env_map.get("MODAL_PROFILE", "")).strip()
-    req_prof = (profile.strip() if isinstance(profile, str) else "") or env_prof or DEFAULT_MODAL_PROFILE
-    if env_prof and env_prof != DEFAULT_MODAL_PROFILE:
+        raw_env = env_map.get("MODAL_PROFILE")
+        if raw_env is not None:
+            require_ok(
+                isinstance(raw_env, str),
+                "ERR_FORBIDDEN_MODAL_PROFILE",
+                f"MODAL_PROFILE env must be str, got {type(raw_env).__name__}",
+            )
+            env_prof = raw_env.strip()
+        if require_env:
+            if not env_prof or env_prof.lower() in FORBIDDEN_MODAL_PROFILES or env_prof != DEFAULT_MODAL_PROFILE:
+                raise OrthTriadError(
+                    "ERR_FORBIDDEN_MODAL_PROFILE",
+                    f"MODAL_PROFILE={env_prof!r} rejected fail-closed; explicit MODAL_PROFILE={DEFAULT_MODAL_PROFILE!r} is required (never unset or 'mlabs')",
+                )
+        elif env_prof and (env_prof.lower() in FORBIDDEN_MODAL_PROFILES or env_prof != DEFAULT_MODAL_PROFILE):
+            raise OrthTriadError(
+                "ERR_FORBIDDEN_MODAL_PROFILE",
+                f"MODAL_PROFILE={env_prof!r} rejected fail-closed; only {DEFAULT_MODAL_PROFILE!r} ($212 pool) is permitted (never 'mlabs')",
+            )
+
+    if not isinstance(profile, str) or not profile.strip():
         raise OrthTriadError(
             "ERR_FORBIDDEN_MODAL_PROFILE",
-            f"MODAL_PROFILE={env_prof!r} rejected fail-closed; only {DEFAULT_MODAL_PROFILE!r} ($212 pool) is permitted (never 'mlabs')",
+            f"explicit Modal profile {DEFAULT_MODAL_PROFILE!r} is required; got unset/empty {profile!r}",
         )
+    req_prof = profile.strip()
     if req_prof.lower() in FORBIDDEN_MODAL_PROFILES or req_prof != DEFAULT_MODAL_PROFILE:
         raise OrthTriadError(
             "ERR_FORBIDDEN_MODAL_PROFILE",
             f"modal profile {req_prof!r} rejected fail-closed; only {DEFAULT_MODAL_PROFILE!r} ($212 pool) is permitted (never 'mlabs')",
         )
     return req_prof
+
+
+def _read_modal_toml_profile_summary(config_path: Path) -> tuple[frozenset[str], frozenset[str]]:
+    """Read ONLY profile section names & active flags from a Modal TOML file (O_NOFOLLOW, zero secret values)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(config_path), flags)
+    except OSError as exc:
+        raise OrthTriadError(
+            "ERR_FORBIDDEN_MODAL_PROFILE",
+            f"unable to open Modal config {config_path.name!r} safely: {exc}",
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        require_ok(
+            stat.S_ISREG(st.st_mode),
+            "ERR_FORBIDDEN_MODAL_PROFILE",
+            f"Modal config {config_path.name!r} is not a regular file",
+        )
+        require_ok(
+            st.st_size <= 262_144,
+            "ERR_FORBIDDEN_MODAL_PROFILE",
+            f"Modal config {config_path.name!r} exceeds size bound",
+        )
+        raw = os.read(fd, st.st_size + 1)
+    finally:
+        os.close(fd)
+    try:
+        parsed = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise OrthTriadError(
+            "ERR_FORBIDDEN_MODAL_PROFILE",
+            f"Modal config {config_path.name!r} parse error: {type(exc).__name__}",
+        ) from exc
+    defined = frozenset(k for k, v in parsed.items() if isinstance(k, str) and isinstance(v, Mapping))
+    active = frozenset(
+        k for k, v in parsed.items() if isinstance(k, str) and isinstance(v, Mapping) and v.get("active") is True
+    )
+    return defined, active
+
+
+def enforce_public_modal_profile(
+    *,
+    modal_mod: Any = None,
+    requested_profile: str | None = None,
+    env_map: Mapping[str, str] | None = None,
+    config_path: Path | None = None,
+) -> str:
+    """Enforce explicit `ahraz-arifuddin` profile using ONLY public env/SDK/TOML interfaces (0 private `_profile`)."""
+    eff_env = env_map if env_map is not None else os.environ
+    eff_req = requested_profile if requested_profile is not None else eff_env.get("MODAL_PROFILE")
+    eff_profile = validate_modal_profile(eff_req, env_map=eff_env, require_env=True)
+
+    cfg_mod = getattr(modal_mod, "config", None) if modal_mod is not None else None
+    cfg_profiles_fn = getattr(cfg_mod, "config_profiles", None)
+    if callable(cfg_profiles_fn):
+        avail = {str(p) for p in cfg_profiles_fn()}
+        require_ok(
+            DEFAULT_MODAL_PROFILE in avail,
+            "ERR_FORBIDDEN_MODAL_PROFILE",
+            f"public modal.config.config_profiles() does not contain required profile {DEFAULT_MODAL_PROFILE!r}",
+        )
+
+    toml_cand: Path | None = config_path
+    if toml_cand is None:
+        env_cfg = str(eff_env.get("MODAL_CONFIG_PATH", "")).strip()
+        if env_cfg:
+            toml_cand = Path(env_cfg)
+        else:
+            pub_cfg_path = getattr(cfg_mod, "user_config_path", None)
+            if isinstance(pub_cfg_path, (str, os.PathLike)) and str(pub_cfg_path).strip():
+                toml_cand = Path(str(pub_cfg_path))
+    if toml_cand is not None and toml_cand.exists():
+        defined, _active = _read_modal_toml_profile_summary(toml_cand)
+        require_ok(
+            DEFAULT_MODAL_PROFILE in defined,
+            "ERR_FORBIDDEN_MODAL_PROFILE",
+            f"Modal config {toml_cand.name!r} does not define required profile {DEFAULT_MODAL_PROFILE!r}",
+        )
+    return eff_profile
+
+
+def load_required_chat_template(
+    chat_template_path: Path,
+    *,
+    expected_root: Path | None = None,
+) -> str:
+    """Fail-closed regular-file loader for required Jinja chat templates (O_NOFOLLOW, ancestor check, non-empty)."""
+    require_ok(
+        isinstance(chat_template_path, Path),
+        "ERR_CHAT_TEMPLATE_MISSING",
+        f"chat_template_path must be Path, got {type(chat_template_path).__name__}",
+    )
+    if expected_root is not None:
+        require_ok(
+            expected_root.is_dir() and not expected_root.is_symlink(),
+            "ERR_CHAT_TEMPLATE_MISSING",
+            f"chat_template workspace root missing or symlinked: {expected_root}",
+        )
+        root_resolved = expected_root.resolve()
+        try:
+            rel_parts = chat_template_path.relative_to(expected_root).parts
+        except ValueError as exc:
+            raise OrthTriadError(
+                "ERR_CHAT_TEMPLATE_MISSING",
+                f"chat_template_path {chat_template_path} is not confined within {expected_root}",
+            ) from exc
+        cur = expected_root
+        for part in rel_parts:
+            cur = cur / part
+            require_ok(
+                not cur.is_symlink(),
+                "ERR_CHAT_TEMPLATE_MISSING",
+                f"symlink forbidden in chat_template_path: {cur}",
+            )
+        require_ok(
+            chat_template_path.exists() and (chat_template_path.resolve() == root_resolved or root_resolved in chat_template_path.resolve().parents),
+            "ERR_CHAT_TEMPLATE_MISSING",
+            f"chat_template_path missing or escapes workspace root: {chat_template_path}",
+        )
+    require_ok(
+        not chat_template_path.is_symlink(),
+        "ERR_CHAT_TEMPLATE_MISSING",
+        f"chat_template_path must not be a symlink: {chat_template_path}",
+    )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(chat_template_path), flags)
+    except OSError as exc:
+        raise OrthTriadError(
+            "ERR_CHAT_TEMPLATE_MISSING",
+            f"required chat_template_path missing or unreadable ({chat_template_path}): {exc}",
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        require_ok(
+            stat.S_ISREG(st.st_mode),
+            "ERR_CHAT_TEMPLATE_MISSING",
+            f"chat_template_path is not a regular file: {chat_template_path}",
+        )
+        require_ok(
+            0 < st.st_size <= 2_097_152,
+            "ERR_CHAT_TEMPLATE_MISSING",
+            f"chat_template_path size out of bounds ({st.st_size} B): {chat_template_path}",
+        )
+        raw = os.read(fd, st.st_size + 1)
+    finally:
+        os.close(fd)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise OrthTriadError(
+            "ERR_CHAT_TEMPLATE_MISSING",
+            f"chat_template_path is not valid UTF-8 ({chat_template_path}): {exc}",
+        ) from exc
+    require_ok(
+        bool(text.strip()),
+        "ERR_CHAT_TEMPLATE_MISSING",
+        f"chat_template_path is empty: {chat_template_path}",
+    )
+    return text
 
 
 def _require_strict_nonneg_int(val: Any, code: str, label: str) -> int:
@@ -2380,24 +2562,20 @@ def execute_live_h200_rlvr_stage(
         lean_digests[fname] = got
 
     # 1b. Fail-closed verification of baked /workspace halo-private@2e91de0e overlay BEFORE GPU/API/weights!
-    if halo_workspace_dir is not None:
-        workspace_overlay_res = verify_halo_private_overlay(
-            halo_workspace_dir,
-            require_git_sha=False,
-        )
-    elif REMOTE_HALO_WORKSPACE_PATH.is_dir() and (REMOTE_HALO_WORKSPACE_PATH / "halo").is_dir():
-        workspace_overlay_res = verify_halo_private_overlay(
-            REMOTE_HALO_WORKSPACE_PATH,
-            require_git_sha=False,
-        )
-    else:
-        workspace_overlay_res = {
-            "schema": "halo_private_overlay_manifest.v1",
-            "pinned_sha": HALO_OVERLAY_PINNED_SHA,
-            "verified_in_container": False,
-            "mode": "host_mock_no_workspace",
-            "overall_pass": True,
-        }
+    eff_workspace = halo_workspace_dir if halo_workspace_dir is not None else REMOTE_HALO_WORKSPACE_PATH
+    workspace_overlay_res = verify_halo_private_overlay(
+        eff_workspace,
+        require_git_sha=False,
+    )
+    req_chat_tpl_rel = (
+        "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja"
+        if (_is_muse_glimmer_model(eff_model) or stage == "coentry2-3h")
+        else "jinja-templates/gemma4/gemma4-reasoning-effort.jinja"
+        if _is_gemma4_model(eff_model)
+        else None
+    )
+    if req_chat_tpl_rel is not None:
+        load_required_chat_template(eff_workspace / req_chat_tpl_rel, expected_root=eff_workspace)
 
     # 2. P1-3: Enforce hard HALO_MAX_BUDGET_USD environment cap BEFORE launching anything!
     eff_modal_cap_q = modal_cap_q
@@ -2937,10 +3115,11 @@ except Exception:
 
 if _modal is not None:
     if _modal.is_local():
-        _sdk_prof = getattr(getattr(_modal, "config", None), "_profile", None) or getattr(
-            getattr(getattr(_modal, "config", None), "config", None), "active_profile", None
+        enforce_public_modal_profile(
+            modal_mod=_modal,
+            requested_profile=os.environ.get("MODAL_PROFILE"),
+            env_map=os.environ,
         )
-        validate_modal_profile(_sdk_prof if isinstance(_sdk_prof, str) else None, env_map=os.environ)
     app = _modal.App("halo-orthtriad-qsi-h200")
     scale_cache_vol = _modal.Volume.from_name(MODAL_SCALE_CACHE_VOL).read_only()
     weight_cache_vol = _modal.Volume.from_name(MODAL_WEIGHT_CACHE_VOL).read_only()
@@ -3081,13 +3260,11 @@ if _modal is not None:
         live_modal: bool = False,
         confirm_live_spend: bool = False,
     ) -> None:
-        eff_profile = validate_modal_profile(modal_profile, env_map=os.environ)
-        # Fail-closed check against active Modal SDK profile so `modal --profile mlabs run ...` can NEVER bill `mlabs`!
-        active_prof_name = getattr(getattr(_modal, "config", None), "_profile", None) or getattr(
-            getattr(getattr(_modal, "config", None), "config", None), "active_profile", None
+        eff_profile = enforce_public_modal_profile(
+            modal_mod=_modal,
+            requested_profile=modal_profile,
+            env_map=os.environ,
         )
-        if isinstance(active_prof_name, str) and active_prof_name.strip():
-            validate_modal_profile(active_prof_name.strip())
         pids = parse_policy_ids(policy_ids)
         eff_steps = max_steps if max_steps > 0 else None
         if dry_run and not live_modal:

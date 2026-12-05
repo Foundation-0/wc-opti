@@ -77,7 +77,9 @@ from modal_halo_orthtriad_h200 import (  # noqa: E402
     assert_no_writable_env_on_readonly_mounts,
     build_container_env,
     build_image_env,
+    enforce_public_modal_profile,
     generate_live_run_id,
+    load_required_chat_template,
     parse_policy_ids,
     resolve_model_weights_and_offline_env,
     validate_modal_profile,
@@ -362,6 +364,149 @@ def build_live_eval_execution_spec(
     }
 
 
+def _extract_strict_int_token_ids(val: Any) -> list[int]:
+    if type(val) is int and val >= 0:
+        return [val]
+    if isinstance(val, (list, tuple, set, frozenset)):
+        return [v for v in val if type(v) is int and v >= 0]
+    return []
+
+
+def _probe_known_special_token_id(tokenizer: Any, token_str: str) -> int | None:
+    vocab: Mapping[str, Any] = {}
+    get_vocab_fn = getattr(tokenizer, "get_vocab", None)
+    if callable(get_vocab_fn):
+        try:
+            raw_v = get_vocab_fn()
+            if isinstance(raw_v, Mapping):
+                vocab = raw_v
+        except Exception:
+            vocab = {}
+    all_specials = set(getattr(tokenizer, "all_special_tokens", ()) or ())
+    added_dec = getattr(tokenizer, "added_tokens_encoder", None)
+    in_known = (
+        token_str in all_specials
+        or token_str in vocab
+        or (isinstance(added_dec, Mapping) and token_str in added_dec)
+    )
+    if not in_known:
+        return None
+    conv_fn = getattr(tokenizer, "convert_tokens_to_ids", None)
+    tid = conv_fn(token_str) if callable(conv_fn) else vocab.get(token_str)
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    if type(tid) is int and tid >= 0 and (unk_id is None or tid != unk_id):
+        return tid
+    return None
+
+
+def resolve_generation_eos_token_ids(
+    tokenizer: Any,
+    model_obj: Any,
+    *,
+    model_id: str = "",
+    orig_pad_token_id: int | None = None,
+) -> list[int]:
+    """Preserve all model-native stop tokens (tokenizer + model.config + generation_config + Gemma-4 `<turn|>` / Muse `<|eot|>`).
+
+    Mirrors ``halo/data/turn_markers.py:resolve_eos_token_ids`` & ``test_served_stops.py:260-269``:
+    composite VLMs (Gemma-4-31B-it) keep ``<turn|>`` / ``<|tool_response>`` in top-level ``config`` and
+    ``generation_config.eos_token_id``, while ``tokenizer.eos_token_id`` is ``<eos>`` alone.
+    """
+    ids: set[int] = set(_extract_strict_int_token_ids(getattr(tokenizer, "eos_token_id", None)))
+    objs: list[Any] = [model_obj]
+    get_base_fn = getattr(model_obj, "get_base_model", None)
+    if callable(get_base_fn):
+        try:
+            base_obj = get_base_fn()
+            if base_obj is not None and base_obj is not model_obj:
+                objs.append(base_obj)
+        except Exception:
+            pass
+
+    for obj in objs:
+        cfg = getattr(obj, "config", None)
+        declared = getattr(cfg, "eos_token_id", None)
+        if declared is None:
+            declared = getattr(getattr(cfg, "text_config", None), "eos_token_id", None)
+        ids.update(_extract_strict_int_token_ids(declared))
+
+    served: set[int] = set()
+    for obj in objs:
+        gen_cfg = getattr(obj, "generation_config", None)
+        served.update(_extract_strict_int_token_ids(getattr(gen_cfg, "eos_token_id", None)))
+    served -= ids
+    pad_to_drop = orig_pad_token_id if orig_pad_token_id is not None else getattr(tokenizer, "pad_token_id", None)
+    if type(pad_to_drop) is int and pad_to_drop in served:
+        served.discard(pad_to_drop)
+    ids.update(served)
+
+    # Explicitly preserve verified model-family turn-end markers when present in tokenizer vocab.
+    extra_markers: list[str] = []
+    if _is_gemma4_model(model_id):
+        extra_markers.extend(("<turn|>", "<end_of_turn>"))
+    elif _is_muse_glimmer_model(model_id):
+        extra_markers.append("<|eot|>")
+    else:
+        extra_markers.extend(("<turn|>", "<|eot|>"))
+    for marker in extra_markers:
+        tid = _probe_known_special_token_id(tokenizer, marker)
+        if tid is not None:
+            ids.add(tid)
+
+    resolved = sorted(ids)
+    require_ok(
+        bool(resolved),
+        "ERR_EOS_TOKEN_MISSING",
+        f"no valid eos_token_id resolved for model_id={model_id!r}",
+    )
+    return resolved
+
+
+def _extract_first_token_row(input_ids: Any) -> list[int]:
+    if hasattr(input_ids, "tolist"):
+        raw = input_ids.tolist()
+    else:
+        raw = input_ids
+    if isinstance(raw, (list, tuple)) and raw and isinstance(raw[0], (list, tuple)):
+        row = raw[0]
+    elif isinstance(raw, (list, tuple)):
+        row = raw
+    else:
+        return []
+    return [int(v) for v in row if type(v) is int]
+
+
+def tokenize_rendered_prompt_for_generation(
+    tokenizer: Any,
+    messages: Sequence[Mapping[str, str]],
+    *,
+    max_length: int = 2048,
+) -> tuple[str, dict[str, Any]]:
+    """Render chat template and tokenize with add_special_tokens=False so template-emitted BOS is never duplicated."""
+    rendered = tokenizer.apply_chat_template(
+        list(messages),
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    encoded_raw = tokenizer(
+        rendered,
+        return_tensors="pt",
+        add_special_tokens=False,
+        truncation=True,
+        max_length=max_length,
+    )
+    encoded = {k: v for k, v in encoded_raw.items() if k in ("input_ids", "attention_mask")}
+    require_ok("input_ids" in encoded, "ERR_TOKENIZATION_INVALID", "tokenizer output missing input_ids")
+    row_ids = _extract_first_token_row(encoded["input_ids"])
+    bos_id = getattr(tokenizer, "bos_token_id", None)
+    if type(bos_id) is int and len(row_ids) >= 2 and row_ids[0] == bos_id and row_ids[1] == bos_id:
+        raise OrthTriadError(
+            "ERR_DOUBLE_BOS_DETECTED",
+            f"double BOS token_id={bos_id} detected at start of rendered generation prompt",
+        )
+    return str(rendered), encoded
+
+
 def _generate_base_and_lora_completions_gpu(
     *,
     model_id: str,
@@ -380,9 +525,11 @@ def _generate_base_and_lora_completions_gpu(
     require_ok(bool(torch.cuda.is_available()), "ERR_NO_CUDA_GPU", "CUDA GPU required for live Base-vs-LoRA eval")
     wall_check_fn()
 
+    # Fail-closed required chat template load (NEVER silently skip missing/symlinked template!)
+    required_template_text = load_required_chat_template(chat_template_path)
     tokenizer = AutoTokenizer.from_pretrained(resolved_model_path, local_files_only=True, trust_remote_code=False)
-    if chat_template_path.is_file() and not chat_template_path.is_symlink():
-        tokenizer.chat_template = chat_template_path.read_text(encoding="utf-8")
+    tokenizer.chat_template = required_template_text
+    orig_pad_token_id = getattr(tokenizer, "pad_token_id", None)
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -414,18 +561,20 @@ def _generate_base_and_lora_completions_gpu(
     )
     peft_model.eval()
     device = next(peft_model.parameters()).device
+    resolved_eos_ids = resolve_generation_eos_token_ids(
+        tokenizer,
+        peft_model,
+        model_id=model_id,
+        orig_pad_token_id=orig_pad_token_id,
+    )
+    eos_arg: int | list[int] = resolved_eos_ids[0] if len(resolved_eos_ids) == 1 else resolved_eos_ids
 
     base_out: dict[str, str] = {}
     lora_out: dict[str, str] = {}
 
     def _decode_one(model_obj: Any, messages: Sequence[Mapping[str, str]]) -> str:
-        rendered = tokenizer.apply_chat_template(
-            list(messages),
-            tokenize=False,
-            add_generation_prompt=True,
-        )
-        encoded = tokenizer(rendered, return_tensors="pt", truncation=True, max_length=2048)
-        encoded = {k: v.to(device) for k, v in encoded.items() if k in ("input_ids", "attention_mask")}
+        _, encoded = tokenize_rendered_prompt_for_generation(tokenizer, messages, max_length=2048)
+        encoded = {k: v.to(device) for k, v in encoded.items()}
         prompt_len = int(encoded["input_ids"].shape[-1])
         with torch.inference_mode():
             gen = model_obj.generate(
@@ -433,7 +582,7 @@ def _generate_base_and_lora_completions_gpu(
                 max_new_tokens=max_new_tokens,
                 do_sample=False,
                 pad_token_id=tokenizer.pad_token_id,
-                eos_token_id=tokenizer.eos_token_id,
+                eos_token_id=eos_arg,
             )
         new_tokens = gen[0][prompt_len:]
         return str(tokenizer.decode(new_tokens, skip_special_tokens=True)).strip()
@@ -452,6 +601,8 @@ def _generate_base_and_lora_completions_gpu(
         "model_loader_class": model_loader_name,
         "lora_param_tensors": lora_param_tensors,
         "max_new_tokens": max_new_tokens,
+        "resolved_eos_token_ids": resolved_eos_ids,
+        "add_special_tokens": False,
         "decoding": "greedy_deterministic",
     }
     return base_out, lora_out, gpu_meta
@@ -520,22 +671,11 @@ def execute_live_h200_eval(
         )
         return spent_q
 
-    # 1. Fail-closed verification of /workspace halo-private@2e91de0e overlay BEFORE GPU/API!
-    if halo_workspace_dir is not None:
-        workspace_overlay = verify_halo_private_overlay(halo_workspace_dir, require_git_sha=False)
-        eff_workspace = halo_workspace_dir
-    elif REMOTE_HALO_WORKSPACE_PATH.is_dir() and (REMOTE_HALO_WORKSPACE_PATH / "halo").is_dir():
-        workspace_overlay = verify_halo_private_overlay(REMOTE_HALO_WORKSPACE_PATH, require_git_sha=False)
-        eff_workspace = REMOTE_HALO_WORKSPACE_PATH
-    else:
-        workspace_overlay = {
-            "schema": "halo_private_overlay_manifest.v1",
-            "pinned_sha": HALO_OVERLAY_PINNED_SHA,
-            "verified_in_container": False,
-            "mode": "host_mock_no_workspace",
-            "overall_pass": True,
-        }
-        eff_workspace = REMOTE_HALO_WORKSPACE_PATH
+    # 1. Fail-closed verification of /workspace halo-private@2e91de0e overlay + required chat_template BEFORE GPU/API!
+    eff_workspace = halo_workspace_dir if halo_workspace_dir is not None else REMOTE_HALO_WORKSPACE_PATH
+    workspace_overlay = verify_halo_private_overlay(eff_workspace, require_git_sha=False)
+    chat_tpl_path = eff_workspace / str(exec_spec["chat_template_rel"])
+    load_required_chat_template(chat_tpl_path, expected_root=eff_workspace)
 
     # 2. Verify container env isolation & local POSIX TMPDIR=/tmp
     container_env = dict(exec_spec["env"])
@@ -810,10 +950,11 @@ except Exception:
 
 if _modal is not None:
     if _modal.is_local():
-        _sdk_prof = getattr(getattr(_modal, "config", None), "_profile", None) or getattr(
-            getattr(getattr(_modal, "config", None), "config", None), "active_profile", None
+        enforce_public_modal_profile(
+            modal_mod=_modal,
+            requested_profile=os.environ.get("MODAL_PROFILE"),
+            env_map=os.environ,
         )
-        validate_modal_profile(_sdk_prof if isinstance(_sdk_prof, str) else None, env_map=os.environ)
     app = _modal.App("halo-orthtriad-eval-h200")
     scale_cache_vol = _modal.Volume.from_name(MODAL_SCALE_CACHE_VOL).read_only()
     weight_cache_vol = _modal.Volume.from_name(MODAL_WEIGHT_CACHE_VOL).read_only()
@@ -930,12 +1071,11 @@ if _modal is not None:
         live_modal: bool = False,
         confirm_live_spend: bool = False,
     ) -> None:
-        eff_profile = validate_modal_profile(modal_profile, env_map=os.environ)
-        active_prof = getattr(getattr(_modal, "config", None), "_profile", None) or getattr(
-            getattr(getattr(_modal, "config", None), "config", None), "active_profile", None
+        eff_profile = enforce_public_modal_profile(
+            modal_mod=_modal,
+            requested_profile=modal_profile,
+            env_map=os.environ,
         )
-        if isinstance(active_prof, str) and active_prof.strip():
-            validate_modal_profile(active_prof.strip())
         require_ok(
             not (smoke_eval and full_eval),
             "ERR_CONFLICTING_EVAL_MODES",

@@ -514,6 +514,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                     gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "NVIDIA H200 (mock)"},
                     clock_mono_fn=lambda: 100.0,
                     commit_volume_fn=lambda: committed.append(True),
+                    halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                 )
                 self.assertEqual(rec["status"], "COMPLETED_LIVE_RLVR")
                 self.assertTrue(rec["live_network"])
@@ -547,6 +548,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                         which_fn=lambda _: "/opt/halo/bin/halo",
                         gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                         clock_mono_fn=lambda: 100.0,
+                        halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                     )
                 self.assertEqual(e_unlinked.exception.code, "ERR_HALO_UNLINKED_POLICIES")
                 self.assertEqual(unlinked_cmds, [])
@@ -573,6 +575,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                         gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                         clock_mono_fn=lambda: 100.0,
                         commit_volume_fn=lambda: fail_committed.append(True),
+                        halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                     )
                 self.assertEqual(e_rc.exception.code, "ERR_RLVR_SUBPROCESS_FAILED")
                 self.assertEqual(fail_committed, [True])
@@ -722,6 +725,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                         which_fn=lambda _: "/opt/halo/bin/halo",
                         gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                         clock_mono_fn=lambda: 100.0,
+                        halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                     )
                 self.assertEqual(e_bud.exception.code, "ERR_HALO_BUDGET_CAP_EXCEEDED")
                 self.assertEqual(called_budget, [])
@@ -741,6 +745,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                         which_fn=lambda _: "/opt/halo/bin/halo",
                         gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                         clock_mono_fn=lambda: 100.0,
+                        halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                     )
                 self.assertEqual(e_ds.exception.code, "ERR_DATASET_MISSING")
                 self.assertEqual(called_ds, [])
@@ -758,6 +763,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                     which_fn=lambda _: "/opt/halo/bin/halo",
                     gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                     clock_mono_fn=lambda: 100.0,
+                    halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                 )
                 self.assertTrue(rec_co["overall_pass"])
                 self.assertEqual(c120.probe_budgets, [500.0])
@@ -776,6 +782,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                         which_fn=lambda _: "/opt/halo/bin/halo",
                         gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                         clock_mono_fn=lambda: 100.0,
+                        halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                     )
                 self.assertEqual(e_pool.exception.code, "ERR_HALO_BUDGET_EXCEEDED")
                 self.assertEqual(called_pool, [])
@@ -818,6 +825,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                         sleep_fn=lambda _: None,
                         credit_poll_interval_s=1.0,
                         commit_volume_fn=lambda: wd_commit.append(True),
+                        halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                     )
                 self.assertEqual(e_wd.exception.code, "ERR_HALO_BUDGET_CAP_EXCEEDED")
                 self.assertTrue(fake_proc.terminated)
@@ -1064,6 +1072,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                     which_fn=lambda _: "/opt/halo/bin/halo",
                     gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                     clock_mono_fn=lambda: 100.0,
+                    halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                 )
                 self.assertEqual(rec_hit["weight_resolution"]["resolution_mode"], "local_ro_snapshot")
                 self.assertTrue(rec_hit["weight_resolution"]["offline_mode"])
@@ -1097,6 +1106,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                     which_fn=lambda _: "/opt/halo/bin/halo",
                     gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                     clock_mono_fn=lambda: 100.0,
+                    halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                 )
                 self.assertEqual(rec_cold["weight_resolution"]["resolution_mode"], "cold_cache_online_hub_download")
                 self.assertFalse(rec_cold["weight_resolution"]["offline_mode"])
@@ -1125,6 +1135,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                         which_fn=lambda _: "/opt/halo/bin/halo",
                         gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                         clock_mono_fn=lambda: 100.0,
+                        halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                     )
                 self.assertEqual(e_off.exception.code, "ERR_MODEL_WEIGHTS_MISSING_OFFLINE")
                 self.assertEqual(called_strict, [])
@@ -1173,6 +1184,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                         sleep_fn=lambda _: None,
                         credit_poll_interval_s=1.0,
                         max_consecutive_credit_errors=3,
+                        halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                     )
                 self.assertEqual(e_cf.exception.code, "ERR_HALO_CREDIT_PROBE_FAILED")
                 self.assertEqual(c_fail.credit_calls, 3)
@@ -1913,15 +1925,27 @@ class TestOrthTriadQSIGate(unittest.TestCase):
             (s2 / "model.safetensors").symlink_to(Path("../../..") / "blobs" / "86" / ("a" * 64))
             self.assertEqual(mho._is_complete_model_snapshot_dir(s2), (False, []))
 
-            # 4. Blocker 4: Modal profile guard enforces ahraz-arifuddin and rejects mlabs fail-closed
+            # 4. Blocker 4 + R9 P1-4: Modal profile guard enforces explicit ahraz-arifuddin and rejects mlabs/None/unset fail-closed
             self.assertEqual(mho.validate_modal_profile("ahraz-arifuddin"), "ahraz-arifuddin")
-            self.assertEqual(mho.validate_modal_profile(None, env_map={}), "ahraz-arifuddin")
+            self.assertEqual(
+                mho.validate_modal_profile("ahraz-arifuddin", env_map={"MODAL_PROFILE": "ahraz-arifuddin"}, require_env=True),
+                "ahraz-arifuddin",
+            )
+            with self.assertRaises(OrthTriadError) as e_none_prof:
+                mho.validate_modal_profile(None, env_map={})
+            self.assertEqual(e_none_prof.exception.code, "ERR_FORBIDDEN_MODAL_PROFILE")
+            with self.assertRaises(OrthTriadError) as e_unset_env:
+                mho.validate_modal_profile("ahraz-arifuddin", env_map={}, require_env=True)
+            self.assertEqual(e_unset_env.exception.code, "ERR_FORBIDDEN_MODAL_PROFILE")
             for bad_prof in ("mlabs", "MLABS", "other-workspace", ""):
                 if bad_prof == "":
-                    # Empty CLI arg with mlabs env var must still fail closed
+                    # Empty CLI arg with mlabs or empty env var must fail closed
                     with self.assertRaises(OrthTriadError) as e_prof:
                         mho.validate_modal_profile(bad_prof, env_map={"MODAL_PROFILE": "mlabs"})
                     self.assertEqual(e_prof.exception.code, "ERR_FORBIDDEN_MODAL_PROFILE")
+                    with self.assertRaises(OrthTriadError) as e_prof_empty:
+                        mho.validate_modal_profile(bad_prof, env_map={})
+                    self.assertEqual(e_prof_empty.exception.code, "ERR_FORBIDDEN_MODAL_PROFILE")
                 else:
                     with self.assertRaises(OrthTriadError) as e_prof:
                         mho.validate_modal_profile(bad_prof)
@@ -2012,6 +2036,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                     halo_client=_BoolProbeClient(),
                     gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                     output_root=tmp_p / "out_bool_probe",
+                    halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                 )
             self.assertEqual(e_bool_probe.exception.code, "ERR_HALO_BUDGET_EXCEEDED")
 
@@ -2273,6 +2298,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                     which_fn=lambda _: "/opt/halo/bin/halo",
                     gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                     clock_mono_fn=lambda: 100.0,
+                    halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                 )
                 self.assertEqual(rec["status"], "COMPLETED_LIVE_RLVR")
                 self.assertTrue(rec["overall_pass"])
@@ -2594,6 +2620,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                     gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                     clock_mono_fn=lambda: 100.0,
                     sleep_fn=lambda _: None,
+                    halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                 )
                 rec2 = mho.execute_live_h200_rlvr_stage(
                     stage="smoke-1h",
@@ -2609,6 +2636,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                     gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                     clock_mono_fn=lambda: 100.0,
                     sleep_fn=lambda _: None,
+                    halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                 )
                 self.assertEqual(len(prelaunch_checks), 2)
                 for chk in prelaunch_checks:
@@ -2673,6 +2701,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                         gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                         clock_mono_fn=lambda: 100.0,
                         run_id=dirty_rid,
+                        halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                     )
                 self.assertEqual(e_dirty.exception.code, "ERR_HALO_OUTDIR_NOT_EMPTY")
                 self.assertEqual(popen_called, [])
@@ -2917,6 +2946,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                         which_fn=lambda _: "/opt/halo/bin/halo",
                         gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
                         clock_mono_fn=lambda: 100.0,
+                        halo_workspace_dir=mho.SIBLING_HALO_PRIVATE_DIR,
                     )
                 self.assertEqual(e_xdg.exception.code, "ERR_FUSE_TEMP_ENV_PATH")
                 self.assertEqual(spawned, [])

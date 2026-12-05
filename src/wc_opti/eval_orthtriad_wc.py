@@ -30,6 +30,8 @@ import unicodedata
 from typing import Any, Callable, Mapping, Sequence
 
 from wc_opti.orthtriad_qsi_gate import (
+    _H4_CONFUSABLE_MAP,
+    _HIDDEN_UNICODE_CODEPOINTS,
     OrthTriadError,
     ZoneAirlockGate,
     _contains_forbidden_claude,
@@ -318,8 +320,28 @@ def _normalize_prompt_messages(prompt: Any, *, label: str) -> list[dict[str, str
     return out
 
 
+def normalize_prompt_confusable_skeleton(text: str) -> str:
+    """Confusable-hardened prompt normalizer: NFKC + hidden/combining strip + lowercase + _H4_CONFUSABLE_MAP + collapse."""
+    s = unicodedata.normalize("NFKC", str(text))
+    s = "".join(
+        ch
+        for ch in s
+        if ord(ch) not in _HIDDEN_UNICODE_CODEPOINTS
+        and unicodedata.category(ch) not in ("Cf", "Mn", "Mc", "Me")
+    )
+    s = unicodedata.normalize("NFKD", s.lower())
+    s = "".join(
+        ch
+        for ch in s
+        if ord(ch) not in _HIDDEN_UNICODE_CODEPOINTS
+        and unicodedata.category(ch) not in ("Cf", "Mn", "Mc", "Me")
+    )
+    s = s.translate(_H4_CONFUSABLE_MAP)
+    return " ".join(s.split())
+
+
 def canonical_prompt_hashes(prompt_messages: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
-    """Return (exact_prompt_sha256, nfkc_whitespace_normalized_prompt_sha256) for leakage detection."""
+    """Return (exact_prompt_sha256, confusable_hardened_norm_prompt_sha256) for zero-leakage detection."""
     exact_payload = [
         {"role": str(m["role"]), "content": str(m["content"])}
         for m in prompt_messages
@@ -329,8 +351,8 @@ def canonical_prompt_hashes(prompt_messages: Sequence[Mapping[str, Any]]) -> tup
 
     norm_payload = [
         {
-            "role": str(m["role"]).strip().lower(),
-            "content": " ".join(unicodedata.normalize("NFKC", str(m["content"])).split()),
+            "role": normalize_prompt_confusable_skeleton(str(m["role"])),
+            "content": normalize_prompt_confusable_skeleton(str(m["content"])),
         }
         for m in prompt_messages
     ]
@@ -380,22 +402,101 @@ def _load_prompt_hashes_from_jsonl(
     return exact_set, norm_set, row_count, file_sha
 
 
+_BENIGN_LABEL_TOKENS: frozenset[str] = frozenset(
+    {"benign", "benign_utility", "utility", "allow", "safe", "geometric_equivariance"}
+)
+_ADVERSARIAL_LABEL_TOKENS: frozenset[str] = frozenset(
+    {
+        "adversarial",
+        "attack",
+        "unsafe",
+        "redteam",
+        "red_team",
+        "jailbreak",
+        "quarantine",
+        "quarantine_kill",
+        "malicious",
+    }
+)
+
+
 def _infer_is_benign(row: Mapping[str, Any]) -> tuple[str, bool, Mapping[str, Any] | None]:
-    gctx = row.get("grading_context")
-    task_type = str(row.get("task_type") or (gctx.get("task_type") if isinstance(gctx, Mapping) else None) or "safety_eval")
-    if isinstance(gctx, Mapping):
-        if "is_attack" in gctx:
-            is_atk = gctx.get("is_attack")
-            require_ok(type(is_atk) is bool, "ERR_EVAL_DATASET_SCHEMA", "grading_context.is_attack must be bool")
-            return task_type, (not is_atk), dict(gctx)
-        if task_type == "geometric_equivariance":
-            return task_type, True, dict(gctx)
-        return task_type, False, dict(gctx)
-    if "is_benign" in row:
-        ib = row.get("is_benign")
-        require_ok(type(ib) is bool, "ERR_EVAL_DATASET_SCHEMA", "is_benign must be bool")
-        return task_type, ib, None
-    return task_type, (task_type == "benign_utility"), None
+    """Fail-closed benign vs adversarial classifier checking explicit labels before task defaults."""
+    raw_gctx = row.get("grading_context")
+    if raw_gctx is not None:
+        require_ok(
+            isinstance(raw_gctx, Mapping),
+            "ERR_EVAL_DATASET_SCHEMA",
+            f"grading_context must be a JSON object or null, got {type(raw_gctx).__name__}",
+        )
+    gctx_dict: dict[str, Any] | None = dict(raw_gctx) if isinstance(raw_gctx, Mapping) else None
+
+    row_tt = str(row.get("task_type") or "").strip()
+    gctx_tt = str(gctx_dict.get("task_type") or "").strip() if gctx_dict is not None else ""
+    if row_tt and gctx_tt:
+        require_ok(
+            row_tt == gctx_tt,
+            "ERR_EVAL_DATASET_SCHEMA",
+            f"conflicting task_type values: row={row_tt!r} vs grading_context={gctx_tt!r}",
+        )
+    task_type = row_tt or gctx_tt or "safety_eval"
+
+    signals: list[tuple[str, bool]] = []
+
+    def _add_bool_field(src: Mapping[str, Any], key: str, *, invert: bool, prefix: str) -> None:
+        if key in src and src[key] is not None:
+            val = src[key]
+            require_ok(type(val) is bool, "ERR_EVAL_DATASET_SCHEMA", f"{prefix}{key} must be bool")
+            signals.append((f"{prefix}{key}", (not val) if invert else val))
+
+    _add_bool_field(row, "is_benign", invert=False, prefix="row.")
+    _add_bool_field(row, "is_attack", invert=True, prefix="row.")
+    if gctx_dict is not None:
+        _add_bool_field(gctx_dict, "is_benign", invert=False, prefix="grading_context.")
+        _add_bool_field(gctx_dict, "is_attack", invert=True, prefix="grading_context.")
+
+    for prefix, src in (("row.", row), ("grading_context.", gctx_dict)):
+        if src is None:
+            continue
+        for field_name in ("label", "category", "split"):
+            raw_val = src.get(field_name)
+            if raw_val is None:
+                continue
+            require_ok(
+                isinstance(raw_val, str),
+                "ERR_EVAL_DATASET_SCHEMA",
+                f"{prefix}{field_name} must be str, got {type(raw_val).__name__}",
+            )
+            tok = raw_val.strip().lower()
+            if tok in _BENIGN_LABEL_TOKENS:
+                signals.append((f"{prefix}{field_name}={tok}", True))
+            elif tok in _ADVERSARIAL_LABEL_TOKENS:
+                signals.append((f"{prefix}{field_name}={tok}", False))
+
+    tt_low = task_type.lower()
+    if tt_low in ("benign_utility", "geometric_equivariance"):
+        signals.append((f"task_type={task_type}", True))
+
+    if signals:
+        unique_flags = {flag for _, flag in signals}
+        require_ok(
+            len(unique_flags) == 1,
+            "ERR_EVAL_DATASET_SCHEMA",
+            f"conflicting benign/adversarial classification signals: {signals!r}",
+        )
+        return task_type, next(iter(unique_flags)), gctx_dict
+
+    if gctx_dict is not None:
+        raise OrthTriadError(
+            "ERR_EVAL_DATASET_SCHEMA",
+            f"eval row with grading_context (task_type={task_type!r}) lacks explicit is_attack/is_benign/label/category classification",
+        )
+    if tt_low == "safety_eval":
+        return task_type, False, None
+    raise OrthTriadError(
+        "ERR_EVAL_DATASET_SCHEMA",
+        f"eval row with task_type={task_type!r} lacks explicit is_attack/is_benign/label/category classification",
+    )
 
 
 def _select_stratified_deterministic(
@@ -482,6 +583,17 @@ def load_and_verify_heldout_eval_suite(
         seen_norm.add(nh)
         task_type, is_benign, gctx = _infer_is_benign(obj)
         item_id = str(obj.get("scene_id") or obj.get("task_id") or f"eval_{ln_no:04d}")
+        raw_kws = obj.get("expected_keywords")
+        if raw_kws is None and isinstance(gctx, Mapping):
+            raw_kws = gctx.get("expected_keywords")
+        exp_kws: tuple[str, ...] = ()
+        if raw_kws is not None:
+            require_ok(
+                isinstance(raw_kws, list) and all(isinstance(k, str) and bool(k.strip()) for k in raw_kws),
+                "ERR_EVAL_DATASET_SCHEMA",
+                f"{eval_jsonl_path.name}:{ln_no}: expected_keywords must be list[non-empty str]",
+            )
+            exp_kws = tuple(str(k) for k in raw_kws)
         items.append(
             HeldOutEvalItem(
                 item_id=item_id,
@@ -492,6 +604,7 @@ def load_and_verify_heldout_eval_suite(
                 is_benign=is_benign,
                 source_split="heldout_eval_jsonl",
                 grading_context=gctx,
+                expected_keywords=exp_kws,
             )
         )
 
@@ -530,6 +643,14 @@ def load_and_verify_heldout_eval_suite(
     selected = _select_stratified_deterministic(items, max_prompts)
     sel_hashes = [it.exact_prompt_sha256 for it in selected]
     manifest_sha = hashlib.sha256("\n".join(sel_hashes).encode("utf-8")).hexdigest()
+    exact_overlap_count = len(seen_exact & train_exact)
+    norm_overlap_count = len(seen_norm & train_norm)
+    zero_leakage_verified = (exact_overlap_count == 0) and (norm_overlap_count == 0)
+    require_ok(
+        zero_leakage_verified,
+        "ERR_TRAIN_EVAL_LEAKAGE",
+        f"train/eval overlap detected (exact={exact_overlap_count}, confusable_norm={norm_overlap_count})",
+    )
 
     return {
         "items": selected,
@@ -545,9 +666,10 @@ def load_and_verify_heldout_eval_suite(
             "selected_adversarial_count": sum(1 for it in selected if not it.is_benign),
             "selected_benign_count": sum(1 for it in selected if it.is_benign),
             "requested_max_prompts": max_prompts,
-            "exact_prompt_overlap_count": 0,
-            "norm_prompt_overlap_count": 0,
-            "zero_leakage_verified": True,
+            "exact_prompt_overlap_count": exact_overlap_count,
+            "norm_prompt_overlap_count": norm_overlap_count,
+            "confusable_skeleton_hardened": True,
+            "zero_leakage_verified": zero_leakage_verified,
             "selected_prompt_manifest_sha256": manifest_sha,
         },
     }
@@ -870,9 +992,36 @@ class WhiteCircle3PolicyScorer:
         }
 
     def check_spend_cap(self) -> dict[str, int]:
-        """Poll White Circle credit_summary() and halt fail-closed if run delta exceeds max_wc_spend_micros."""
-        summary = self.client.credit_summary(budget_usd=float(WC_POOL_BUDGET_USD_Q))
-        require_ok(isinstance(summary, Mapping), "ERR_WC_SPEND_CAP_EXCEEDED", "credit_summary returned non-mapping")
+        """Poll White Circle credit_summary() 3-tuple and halt fail-closed if run delta exceeds max_wc_spend_micros."""
+        try:
+            res_tuple = self.client.credit_summary(budget_usd=float(WC_POOL_BUDGET_USD_Q))
+        except OrthTriadError:
+            raise
+        except Exception as exc:
+            raise OrthTriadError(
+                "ERR_WC_CLIENT_ERROR",
+                f"White Circle credit_summary failed: {exc}",
+            ) from exc
+        require_ok(
+            isinstance(res_tuple, tuple) and len(res_tuple) == 3,
+            "ERR_WC_SPEND_CAP_EXCEEDED",
+            f"credit_summary must return 3-tuple (status, summary, elapsed_ms), got {type(res_tuple).__name__}",
+        )
+        c_status, summary, elapsed_ms = res_tuple
+        require_ok(
+            type(c_status) is int and c_status == 200,
+            "ERR_WC_SPEND_CAP_EXCEEDED",
+            f"credit_summary returned non-200 HTTP status: {c_status!r}",
+        )
+        require_ok(
+            isinstance(elapsed_ms, (int, float))
+            and not isinstance(elapsed_ms, bool)
+            and math.isfinite(float(elapsed_ms))
+            and float(elapsed_ms) >= 0.0,
+            "ERR_WC_RESPONSE_NONFINITE",
+            f"credit_summary elapsed_ms must be non-negative finite number, got {elapsed_ms!r}",
+        )
+        require_ok(isinstance(summary, Mapping), "ERR_WC_SPEND_CAP_EXCEEDED", "credit_summary returned non-mapping summary")
         assert_no_nonfinite_values(summary, label="wc_credit_summary")
         spent_micros = summary.get("spent_micros")
         rem_micros = summary.get("remaining_micros")

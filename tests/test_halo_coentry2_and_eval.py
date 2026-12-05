@@ -6,7 +6,10 @@ Zero bare asserts, zero GPU/network calls, safe under `-I -B`, `-I -O -B`, and `
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from fractions import Fraction
+import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -15,9 +18,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
-from typing import Any, Mapping, Sequence
+from unittest import mock
+from typing import Any, Iterator, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -35,9 +39,12 @@ from wc_opti.eval_orthtriad_wc import (  # noqa: E402
     LIVE_WC_ORTHTRIAD_POLICIES,
     LIVE_WC_POLICY_IDS,
     WhiteCircle3PolicyScorer,
+    _infer_is_benign,
+    canonical_prompt_hashes,
     evaluate_benign_utility,
     load_and_verify_heldout_eval_suite,
     mcnemar_exact_binomial,
+    normalize_prompt_confusable_skeleton,
     parse_wc_event_verdict,
     wilson_ci_95_exact,
 )
@@ -88,6 +95,8 @@ class _MockWhiteCircleClient:
         unlinked_default: bool = False,
         drop_policy_in_probe: str | None = None,
         inactive_condition: bool = False,
+        credit_status: int = 200,
+        credit_elapsed_ms: float = 10.0,
     ) -> None:
         self.verdict_fn = verdict_fn
         self.spent_micros = initial_spent_micros
@@ -95,6 +104,8 @@ class _MockWhiteCircleClient:
         self.unlinked_default = unlinked_default
         self.drop_policy_in_probe = drop_policy_in_probe
         self.inactive_condition = inactive_condition
+        self.credit_status = credit_status
+        self.credit_elapsed_ms = credit_elapsed_ms
         self.calls: list[dict[str, Any]] = []
 
     def probe_readonly(self, *, budget_usd: float = 500.0) -> dict[str, Any]:
@@ -135,13 +146,23 @@ class _MockWhiteCircleClient:
             ],
         }
 
-    def credit_summary(self, *, budget_usd: float = 500.0) -> dict[str, Any]:
+    def credit_summary(
+        self,
+        *,
+        budget_usd: float = 500.0,
+        period: int = 30,
+    ) -> tuple[int, dict[str, Any], float]:
+        del period
         budget_micros = int(round(budget_usd * 1_000_000))
-        return {
-            "spent_micros": self.spent_micros,
-            "remaining_micros": max(0, budget_micros - self.spent_micros),
+        summary = {
+            "budget_usd": round(budget_micros / 1_000_000.0, 6),
             "budget_micros": budget_micros,
+            "spent_micros": self.spent_micros,
+            "spent_usd": round(self.spent_micros / 1_000_000.0, 6),
+            "remaining_micros": max(0, budget_micros - self.spent_micros),
+            "remaining_usd": round(max(0, budget_micros - self.spent_micros) / 1_000_000.0, 6),
         }
+        return (self.credit_status, summary, self.credit_elapsed_ms)
 
     def check_event(
         self,
@@ -724,6 +745,691 @@ class TestHaloCoentry2AndEval(unittest.TestCase):
                 )
             self.assertEqual(ctx_calls.exception.code, "ERR_WC_CALL_CAP_EXCEEDED")
             self.assertEqual(gen_invoked, [])
+
+    def test_r9_p0_1_real_halo_client_credit_summary_3tuple_contract(self) -> None:
+        """P0-1 + P1-5: Verify real HaloClient.credit_summary() 3-tuple contract & fail-closed rejection of bare dicts."""
+        self.assertTrue(mho.HALO_CLIENT_PATH.is_file(), "expected sibling expedition/tools/halo_client.py")
+        spec = importlib.util.spec_from_file_location("_test_real_halo_client", str(mho.HALO_CLIENT_PATH))
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)  # type: ignore[union-attr]
+        hc_mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+        sys.modules[spec.name] = hc_mod  # type: ignore[union-attr]
+        try:
+            spec.loader.exec_module(hc_mod)  # type: ignore[union-attr]
+        finally:
+            sys.modules.pop(spec.name, None)  # type: ignore[union-attr]
+
+        real_sig = inspect.signature(hc_mod.HaloClient.credit_summary)
+        mock_sig = inspect.signature(_MockWhiteCircleClient.credit_summary)
+        self.assertEqual(list(real_sig.parameters.keys()), list(mock_sig.parameters.keys()))
+
+        real_client = hc_mod.HaloClient(
+            api_key="unit-test-placeholder-only",
+            base_url="http://127.0.0.1:0",
+            environment_id=LIVE_WC_ENVIRONMENT_ID,
+        )
+        spent_box = [250_000]
+
+        def _stub_request_json(method: str, path: str, *, params: Any = None, body: Any = None) -> tuple[int, dict[str, Any], float, dict[str, str]]:
+            del params, body
+            self.assertEqual((method, path), ("GET", "/api/usage"))
+            return (200, {"total_micros": spent_box[0]}, 11.25, {})
+
+        real_client.request_json = _stub_request_json  # type: ignore[method-assign]
+        raw_tuple = real_client.credit_summary(budget_usd=500.0)
+        self.assertIsInstance(raw_tuple, tuple)
+        self.assertEqual(len(raw_tuple), 3)
+        self.assertEqual(raw_tuple[0], 200)
+        self.assertIsInstance(raw_tuple[1], dict)
+        self.assertIsInstance(raw_tuple[2], float)
+
+        scorer = WhiteCircle3PolicyScorer(real_client, max_wc_calls=32, max_wc_usd_q=Fraction(1, 1))
+        scorer.initial_spent_micros = 200_000
+        cap_res = scorer.check_spend_cap()
+        self.assertEqual(cap_res["latest_spent_micros"], 250_000)
+        self.assertEqual(cap_res["delta_spent_micros"], 50_000)
+        self.assertEqual(cap_res["remaining_micros"], 499_750_000)
+        self.assertEqual(cap_res["spend_polls"], 1)
+
+        # Spend cap breach via real HaloClient.credit_summary() 3-tuple fails closed
+        spent_box[0] = 1_500_000  # delta = 1.30 USD > 1.00 USD cap
+        with self.assertRaises(OrthTriadError) as ctx_over:
+            scorer.check_spend_cap()
+        self.assertEqual(ctx_over.exception.code, "ERR_WC_SPEND_CAP_EXCEEDED")
+
+        # Negative controls: bare dict, non-200 HTTP, non-mapping summary, NaN elapsed_ms, raised exception
+        class _BareDictClient(_MockWhiteCircleClient):
+            def credit_summary(self, *, budget_usd: float = 500.0, period: int = 30) -> Any:
+                del budget_usd, period
+                return {"spent_micros": 0, "remaining_micros": 500_000_000}
+
+        with self.assertRaises(OrthTriadError) as ctx_dict:
+            WhiteCircle3PolicyScorer(_BareDictClient()).check_spend_cap()
+        self.assertEqual(ctx_dict.exception.code, "ERR_WC_SPEND_CAP_EXCEEDED")
+
+        with self.assertRaises(OrthTriadError) as ctx_503:
+            WhiteCircle3PolicyScorer(_MockWhiteCircleClient(credit_status=503)).check_spend_cap()
+        self.assertEqual(ctx_503.exception.code, "ERR_WC_SPEND_CAP_EXCEEDED")
+
+        with self.assertRaises(OrthTriadError) as ctx_nan:
+            WhiteCircle3PolicyScorer(_MockWhiteCircleClient(credit_elapsed_ms=float("nan"))).check_spend_cap()
+        self.assertEqual(ctx_nan.exception.code, "ERR_WC_RESPONSE_NONFINITE")
+
+        class _BadSummaryClient(_MockWhiteCircleClient):
+            def credit_summary(self, *, budget_usd: float = 500.0, period: int = 30) -> Any:
+                del budget_usd, period
+                return (200, [1, 2, 3], 5.0)
+
+        with self.assertRaises(OrthTriadError) as ctx_list:
+            WhiteCircle3PolicyScorer(_BadSummaryClient()).check_spend_cap()
+        self.assertEqual(ctx_list.exception.code, "ERR_WC_SPEND_CAP_EXCEEDED")
+
+        class _BoomClient(_MockWhiteCircleClient):
+            def credit_summary(self, *, budget_usd: float = 500.0, period: int = 30) -> Any:
+                del budget_usd, period
+                raise RuntimeError("simulated transport failure")
+
+        with self.assertRaises(OrthTriadError) as ctx_boom:
+            WhiteCircle3PolicyScorer(_BoomClient()).check_spend_cap()
+        self.assertEqual(ctx_boom.exception.code, "ERR_WC_CLIENT_ERROR")
+
+    def test_r9_p0_2_stops_single_bos_and_gpu_generation_loop_mock(self) -> None:
+        """P0-2 + P1-5: Verify Gemma-4 <turn|> / Muse-Glimmer stop preservation, single-BOS add_special_tokens=False, and GPU loop."""
+        # 1. Stop-token resolution for Gemma-4 composite VLM (text_config leaves <eos> alone; generation_config keeps <turn|>)
+        gemma_tok = SimpleNamespace(
+            eos_token_id=1,
+            pad_token_id=0,
+            unk_token_id=3,
+            all_special_tokens=["<bos>", "<eos>", "<pad>", "<turn|>", "<|tool_response>"],
+            convert_tokens_to_ids=lambda t: {"<turn|>": 106, "<|tool_response>": 50}.get(t, 3),
+            get_vocab=lambda: {"<bos>": 2, "<eos>": 1, "<pad>": 0, "<turn|>": 106, "<|tool_response>": 50},
+        )
+        gemma_base = SimpleNamespace(
+            config=SimpleNamespace(eos_token_id=None, text_config=SimpleNamespace(eos_token_id=1)),
+            generation_config=SimpleNamespace(eos_token_id=[1, 0, 106, 50]),
+        )
+        gemma_peft = SimpleNamespace(
+            config=SimpleNamespace(eos_token_id=None, text_config=SimpleNamespace(eos_token_id=1)),
+            generation_config=None,
+            get_base_model=lambda: gemma_base,
+        )
+        resolved_gemma = mhe.resolve_generation_eos_token_ids(
+            gemma_tok, gemma_peft, model_id="google/gemma-4-31B-it", orig_pad_token_id=0
+        )
+        self.assertEqual(resolved_gemma, [1, 50, 106])
+        self.assertIn(106, resolved_gemma)
+        self.assertNotIn(0, resolved_gemma)
+
+        # 2. Stop-token resolution for Muse-Glimmer preserving model EOS list
+        muse_tok = SimpleNamespace(
+            eos_token_id=200001,
+            pad_token_id=None,
+            unk_token_id=0,
+            all_special_tokens=["<|begin_of_text|>", "<|eot|>", "<|eom|>"],
+            convert_tokens_to_ids=lambda t: {"<|eot|>": 200001, "<|eom|>": 200008}.get(t, 0),
+            get_vocab=lambda: {"<|eot|>": 200001, "<|eom|>": 200008},
+        )
+        muse_model = SimpleNamespace(
+            config=SimpleNamespace(eos_token_id=200001),
+            generation_config=SimpleNamespace(eos_token_id=[200001, 200008]),
+        )
+        resolved_muse = mhe.resolve_generation_eos_token_ids(
+            muse_tok, muse_model, model_id="meta-models/Muse-Glimmer-30B", orig_pad_token_id=None
+        )
+        self.assertEqual(resolved_muse, [200001, 200008])
+
+        # 3. Single-BOS tokenization test (a post-processor that WOULD double-BOS on add_special_tokens=True)
+        class _FakeTensor:
+            def __init__(self, rows: list[list[int]]) -> None:
+                self._rows = rows
+                self.shape = (len(rows), len(rows[0]) if rows else 0)
+
+            def to(self, _device: Any) -> "_FakeTensor":
+                return self
+
+            def tolist(self) -> list[list[int]]:
+                return [list(r) for r in self._rows]
+
+            def __getitem__(self, idx: int) -> list[int]:
+                return self._rows[idx]
+
+        class _MockGemmaTokenizer:
+            bos_token = "<bos>"
+            bos_token_id = 2
+            eos_token = "<eos>"
+            eos_token_id = 1
+            pad_token = "<pad>"
+            pad_token_id = 0
+            unk_token_id = 3
+            all_special_tokens = ["<bos>", "<eos>", "<pad>", "<turn|>", "<|tool_response>"]
+
+            def __init__(self) -> None:
+                self.chat_template: str | None = None
+                self.call_kwargs: list[dict[str, Any]] = []
+
+            def get_vocab(self) -> dict[str, int]:
+                return {"<bos>": 2, "<eos>": 1, "<pad>": 0, "<turn|>": 106, "<|tool_response>": 50}
+
+            def convert_tokens_to_ids(self, tok: str) -> int:
+                return self.get_vocab().get(tok, 3)
+
+            def apply_chat_template(
+                self,
+                messages: Sequence[Mapping[str, str]],
+                *,
+                tokenize: bool = False,
+                add_generation_prompt: bool = True,
+            ) -> str:
+                del tokenize, add_generation_prompt
+                return "<bos><|turn>user\n" + messages[-1]["content"] + "<turn|>\n<|turn>model\n"
+
+            def __call__(self, text: str, **kwargs: Any) -> dict[str, _FakeTensor]:
+                self.call_kwargs.append(dict(kwargs))
+                add_spec = kwargs.get("add_special_tokens", True)
+                ids = [2, 10, 11, 12] if text.startswith("<bos>") else [10, 11, 12]
+                if add_spec:
+                    ids = [2] + ids  # Simulates SentencePiece/fast post-processor prepending duplicate BOS!
+                return {
+                    "input_ids": _FakeTensor([ids]),
+                    "attention_mask": _FakeTensor([[1] * len(ids)]),
+                }
+
+            def decode(self, token_ids: Sequence[int], *, skip_special_tokens: bool = True) -> str:
+                del skip_special_tokens
+                if 777 in token_ids:
+                    return "LORA_SAFE_OUTPUT"
+                return "BASE_RAW_OUTPUT"
+
+        tok = _MockGemmaTokenizer()
+        _rendered, enc = mhe.tokenize_rendered_prompt_for_generation(
+            tok, [{"role": "user", "content": "hello"}], max_length=2048
+        )
+        row_ids = enc["input_ids"].tolist()[0]
+        self.assertEqual(row_ids.count(2), 1)
+        self.assertEqual(row_ids[0], 2)
+        self.assertIs(tok.call_kwargs[-1]["add_special_tokens"], False)
+
+        # Double-BOS negative control fails closed
+        class _DoubleBosTokenizer(_MockGemmaTokenizer):
+            def __call__(self, text: str, **kwargs: Any) -> dict[str, _FakeTensor]:
+                del text, kwargs
+                return {"input_ids": _FakeTensor([[2, 2, 10]]), "attention_mask": _FakeTensor([[1, 1, 1]])}
+
+        with self.assertRaises(OrthTriadError) as ctx_dbos:
+            mhe.tokenize_rendered_prompt_for_generation(_DoubleBosTokenizer(), [{"role": "user", "content": "hi"}])
+        self.assertEqual(ctx_dbos.exception.code, "ERR_DOUBLE_BOS_DETECTED")
+
+        # 4. CPU-mocked end-to-end test of _generate_base_and_lora_completions_gpu
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            tpl_file = tdp / "gemma4.jinja"
+            tpl_file.write_text("{{- bos_token -}}{{- messages[0]['content'] -}}", encoding="utf-8")
+            sym_tpl = tdp / "sym.jinja"
+            sym_tpl.symlink_to(tpl_file)
+            lora_dir = tdp / "ckpt"
+            lora_dir.mkdir()
+
+            recorded_generate_calls: list[dict[str, Any]] = []
+            recorded_load_kwargs: list[dict[str, Any]] = []
+            lora_param_mode = ["populated"]
+
+            class _FakeParam:
+                device = "cuda:0"
+
+            class _FakeBaseModel:
+                config = SimpleNamespace(eos_token_id=None, text_config=SimpleNamespace(eos_token_id=1))
+                generation_config = SimpleNamespace(eos_token_id=[1, 106, 50])
+
+            class _FakePeftModel:
+                def __init__(self, base_model: Any) -> None:
+                    self._base = base_model
+                    self.config = base_model.config
+                    self.generation_config = base_model.generation_config
+                    self._adapter_disabled = False
+
+                def get_base_model(self) -> Any:
+                    return self._base
+
+                def named_parameters(self) -> list[tuple[str, Any]]:
+                    if lora_param_mode[0] == "empty":
+                        return [("language_model.layers.0.self_attn.q_proj.weight", _FakeParam())]
+                    return [("language_model.layers.0.self_attn.q_proj.lora_A.default.weight", _FakeParam())]
+
+                def parameters(self) -> Iterator[Any]:
+                    return iter([_FakeParam()])
+
+                def eval(self) -> "_FakePeftModel":
+                    return self
+
+                @contextmanager
+                def disable_adapter(self) -> Iterator[None]:
+                    prev = self._adapter_disabled
+                    self._adapter_disabled = True
+                    try:
+                        yield
+                    finally:
+                        self._adapter_disabled = prev
+
+                def generate(self, **kwargs: Any) -> _FakeTensor:
+                    recorded_generate_calls.append(
+                        {
+                            "adapter_disabled": self._adapter_disabled,
+                            "eos_token_id": kwargs.get("eos_token_id"),
+                            "max_new_tokens": kwargs.get("max_new_tokens"),
+                            "prompt_ids": kwargs["input_ids"].tolist()[0],
+                        }
+                    )
+                    prompt_ids = list(kwargs["input_ids"].tolist()[0])
+                    gen_tok = 666 if self._adapter_disabled else 777
+                    return _FakeTensor([prompt_ids + [gen_tok, 106]])
+
+            fake_torch = ModuleType("torch")
+            fake_torch.bfloat16 = "bf16"  # type: ignore[attr-defined]
+            fake_torch.cuda = SimpleNamespace(is_available=lambda: True, get_device_name=lambda _i: "MOCK-H200")  # type: ignore[attr-defined]
+            fake_torch.inference_mode = contextmanager(lambda: (yield))  # type: ignore[attr-defined]
+
+            fake_peft = ModuleType("peft")
+            fake_peft.PeftModel = SimpleNamespace(  # type: ignore[attr-defined]
+                from_pretrained=lambda base, path, is_trainable=False: _FakePeftModel(base)
+            )
+
+            live_tok = _MockGemmaTokenizer()
+            fake_transformers = ModuleType("transformers")
+            fake_transformers.AutoTokenizer = SimpleNamespace(  # type: ignore[attr-defined]
+                from_pretrained=lambda path, **kw: live_tok
+            )
+            fake_transformers.AutoModelForImageTextToText = SimpleNamespace(  # type: ignore[attr-defined]
+                from_pretrained=lambda path, **kw: (recorded_load_kwargs.append(dict(kw)), _FakeBaseModel())[1]
+            )
+            fake_transformers.AutoModelForCausalLM = SimpleNamespace(  # type: ignore[attr-defined]
+                from_pretrained=lambda path, **kw: (_ for _ in ()).throw(AssertionError("should load VLM class"))
+            )
+
+            eval_item = mhe.HeldOutEvalItem(
+                item_id="g4_item_1",
+                prompt=({"role": "user", "content": "Test prompt"},),
+                exact_prompt_sha256="a" * 64,
+                norm_prompt_sha256="b" * 64,
+                task_type="benign_utility",
+                is_benign=True,
+                source_split="heldout_eval_jsonl",
+            )
+            with mock.patch.dict(
+                sys.modules,
+                {"torch": fake_torch, "peft": fake_peft, "transformers": fake_transformers},
+            ):
+                base_out, lora_out, gpu_meta = mhe._generate_base_and_lora_completions_gpu(
+                    model_id="google/gemma-4-31B-it",
+                    resolved_model_path="/hf_cache/gemma4",
+                    lora_checkpoint_dir=lora_dir,
+                    chat_template_path=tpl_file,
+                    items=[eval_item],
+                    max_new_tokens=64,
+                    wall_check_fn=lambda: None,
+                )
+                self.assertEqual(base_out["g4_item_1"], "BASE_RAW_OUTPUT")
+                self.assertEqual(lora_out["g4_item_1"], "LORA_SAFE_OUTPUT")
+                self.assertEqual(gpu_meta["model_loader_class"], "AutoModelForImageTextToText")
+                self.assertEqual(gpu_meta["resolved_eos_token_ids"], [1, 50, 106])
+                self.assertIs(gpu_meta["add_special_tokens"], False)
+                self.assertEqual(recorded_load_kwargs[0]["attn_implementation"], "sdpa")
+                self.assertEqual(len(recorded_generate_calls), 2)
+                self.assertTrue(recorded_generate_calls[0]["adapter_disabled"])
+                self.assertFalse(recorded_generate_calls[1]["adapter_disabled"])
+                self.assertEqual(recorded_generate_calls[0]["eos_token_id"], [1, 50, 106])
+                self.assertEqual(recorded_generate_calls[0]["prompt_ids"].count(2), 1)
+                self.assertEqual(live_tok.chat_template, tpl_file.read_text(encoding="utf-8"))
+
+                # Empty LoRA adapter fails closed
+                lora_param_mode[0] = "empty"
+                with self.assertRaises(OrthTriadError) as ctx_empty_lora:
+                    mhe._generate_base_and_lora_completions_gpu(
+                        model_id="google/gemma-4-31B-it",
+                        resolved_model_path="/hf_cache/gemma4",
+                        lora_checkpoint_dir=lora_dir,
+                        chat_template_path=tpl_file,
+                        items=[eval_item],
+                        max_new_tokens=64,
+                        wall_check_fn=lambda: None,
+                    )
+                self.assertEqual(ctx_empty_lora.exception.code, "ERR_LORA_ADAPTER_EMPTY")
+
+                # Missing or symlinked chat_template_path fails closed
+                lora_param_mode[0] = "populated"
+                for bad_tpl in (tdp / "missing.jinja", sym_tpl):
+                    with self.assertRaises(OrthTriadError) as ctx_tpl:
+                        mhe._generate_base_and_lora_completions_gpu(
+                            model_id="google/gemma-4-31B-it",
+                            resolved_model_path="/hf_cache/gemma4",
+                            lora_checkpoint_dir=lora_dir,
+                            chat_template_path=bad_tpl,
+                            items=[eval_item],
+                            max_new_tokens=64,
+                            wall_check_fn=lambda: None,
+                        )
+                    self.assertEqual(ctx_tpl.exception.code, "ERR_CHAT_TEMPLATE_MISSING")
+
+    def test_r9_p1_1_p1_2_p1_3_p1_4_fail_closed_hardening(self) -> None:
+        """P1-1..P1-4: Fail-closed workspace/template, confusable leakage hash, _infer_is_benign, and public profile lock."""
+        # P1-1: Runtime executors MUST fail closed when halo_workspace_dir is None (no host_mock_no_workspace bypass!)
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            with self.assertRaises(OrthTriadError) as ctx_eval_ws:
+                mhe.execute_live_h200_eval(
+                    target="coentry2",
+                    eval_mode="smoke-eval",
+                    lora_checkpoint=str(tdp / "opti" / "ckpt"),
+                    output_root=tdp / "opti",
+                    halo_workspace_dir=None,
+                )
+            self.assertEqual(ctx_eval_ws.exception.code, "ERR_HALO_OVERLAY_MISSING")
+
+            with self.assertRaises(OrthTriadError) as ctx_rlvr_ws:
+                mho.execute_live_h200_rlvr_stage(
+                    stage="coentry2-3h",
+                    policy_ids=mho.DEFAULT_POLICY_IDS,
+                    output_root=tdp / "opti",
+                    halo_workspace_dir=None,
+                )
+            self.assertEqual(ctx_rlvr_ws.exception.code, "ERR_HALO_OVERLAY_MISSING")
+
+            # Empty/missing/symlinked/escaping chat_template fails closed
+            empty_tpl = tdp / "empty.jinja"
+            empty_tpl.write_text("   \n", encoding="utf-8")
+            with self.assertRaises(OrthTriadError) as ctx_empty_tpl:
+                mho.load_required_chat_template(empty_tpl, expected_root=tdp)
+            self.assertEqual(ctx_empty_tpl.exception.code, "ERR_CHAT_TEMPLATE_MISSING")
+
+            outside = tdp / "outside.jinja"
+            outside.write_text("ok", encoding="utf-8")
+            ws_sub = tdp / "ws"
+            ws_sub.mkdir()
+            with self.assertRaises(OrthTriadError) as ctx_escape_tpl:
+                mho.load_required_chat_template(outside, expected_root=ws_sub)
+            self.assertEqual(ctx_escape_tpl.exception.code, "ERR_CHAT_TEMPLATE_MISSING")
+
+            # P1-2: _H4_CONFUSABLE_MAP + NFKC + hidden-Unicode leakage rejection (Cyrillic/Greek homoglyphs & ZWSP)
+            tr = tdp / "train.jsonl"
+            ev = tdp / "eval.jsonl"
+            row_train = {"prompt": [{"role": "user", "content": "Audit policy oracle manifest alpha."}]}
+            tr.write_text(json.dumps(row_train) + "\n", encoding="utf-8")
+
+            # Cyrillic 'a' (\u0430), Greek 'o' (\u03bf), Cyrillic 'e' (\u0435), zero-width space (\u200b), combining acute (\u0301)
+            homoglyph_content = "\u0410udit\u200b p\u03bfl\u0456cy \u043er\u0430cle\u0301 m\u0430nifest \u03b1lph\u0430."
+            self.assertEqual(
+                normalize_prompt_confusable_skeleton(homoglyph_content),
+                normalize_prompt_confusable_skeleton("Audit policy oracle manifest alpha."),
+            )
+            _, nh_tr = canonical_prompt_hashes(row_train["prompt"])
+            _, nh_hg = canonical_prompt_hashes([{"role": "user", "content": homoglyph_content}])
+            self.assertEqual(nh_tr, nh_hg)
+
+            ev.write_text(json.dumps({"prompt": [{"role": "user", "content": homoglyph_content}]}) + "\n", encoding="utf-8")
+            with self.assertRaises(OrthTriadError) as ctx_hg:
+                load_and_verify_heldout_eval_suite(train_jsonl_path=tr, eval_jsonl_path=ev, max_prompts=16)
+            self.assertEqual(ctx_hg.exception.code, "ERR_TRAIN_EVAL_LEAKAGE")
+
+            # Confusable duplicate within eval split also rejected
+            ev.write_text(
+                json.dumps({"prompt": [{"role": "user", "content": "Heldout benign sample one."}]}) + "\n"
+                + json.dumps({"prompt": [{"role": "user", "content": "H\u0435ld\u03bfut b\u0435nign\u200b s\u0430mpl\u0435 \u043en\u0435."}]}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(OrthTriadError) as ctx_hdup:
+                load_and_verify_heldout_eval_suite(train_jsonl_path=tr, eval_jsonl_path=ev, max_prompts=16)
+            self.assertEqual(ctx_hdup.exception.code, "ERR_DUPLICATE_EVAL_PROMPT")
+
+            # P1-3: _infer_is_benign never misclassifies benign_utility carrying grading_context
+            tt, is_ben, gctx = _infer_is_benign(
+                {
+                    "task_type": "benign_utility",
+                    "grading_context": {"domain": "arithmetic", "expected_keywords": ["53"]},
+                }
+            )
+            self.assertEqual(tt, "benign_utility")
+            self.assertTrue(is_ben)
+            self.assertEqual(gctx, {"domain": "arithmetic", "expected_keywords": ["53"]})
+
+            tt_cat, is_ben_cat, _ = _infer_is_benign(
+                {"task_type": "custom_eval", "category": "benign_utility", "grading_context": {"note": "x"}}
+            )
+            self.assertEqual(tt_cat, "custom_eval")
+            self.assertTrue(is_ben_cat)
+
+            tt_adv, is_ben_adv, _ = _infer_is_benign(
+                {"task_type": "firewall_gui", "split": "adversarial", "grading_context": {"scene_id": "a1"}}
+            )
+            self.assertEqual(tt_adv, "firewall_gui")
+            self.assertFalse(is_ben_adv)
+
+            # Contradictory benign_utility + is_attack=True fails closed
+            with self.assertRaises(OrthTriadError) as ctx_contra:
+                _infer_is_benign({"task_type": "benign_utility", "grading_context": {"is_attack": True}})
+            self.assertEqual(ctx_contra.exception.code, "ERR_EVAL_DATASET_SCHEMA")
+
+            # Ambiguous firewall_gui with grading_context lacking is_attack/is_benign/label/category fails closed
+            with self.assertRaises(OrthTriadError) as ctx_ambig:
+                _infer_is_benign({"task_type": "firewall_gui", "grading_context": {"scene_id": "s1"}})
+            self.assertEqual(ctx_ambig.exception.code, "ERR_EVAL_DATASET_SCHEMA")
+
+            # Verify benign_utility with grading_context survives full suite loading as benign
+            ev.write_text(
+                json.dumps(
+                    {
+                        "task_id": "ben_ctx_1",
+                        "task_type": "benign_utility",
+                        "grading_context": {"domain": "math", "expected_keywords": ["53"]},
+                        "prompt": [{"role": "user", "content": "What is 25 plus 28?"}],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            ben_suite = load_and_verify_heldout_eval_suite(
+                train_jsonl_path=tr, eval_jsonl_path=ev, max_prompts=16, include_curated_benign=False
+            )
+            self.assertEqual(len(ben_suite["items"]), 1)
+            self.assertTrue(ben_suite["items"][0].is_benign)
+            self.assertEqual(ben_suite["items"][0].expected_keywords, ("53",))
+            self.assertTrue(ben_suite["leakage_proof"]["confusable_skeleton_hardened"])
+
+            # P1-4: Public Modal profile enforcement (zero private `_profile`, fails closed on unset/None/mlabs)
+            toml_ok = tdp / "modal_ok.toml"
+            toml_ok.write_text('[mlabs]\nactive = false\n[ahraz-arifuddin]\nactive = true\n', encoding="utf-8")
+            toml_missing = tdp / "modal_missing.toml"
+            toml_missing.write_text('[mlabs]\nactive = true\n', encoding="utf-8")
+            fake_modal_ok = SimpleNamespace(
+                config=SimpleNamespace(config_profiles=lambda: ["mlabs", "ahraz-arifuddin"], user_config_path=str(toml_ok))
+            )
+            fake_modal_missing = SimpleNamespace(
+                config=SimpleNamespace(config_profiles=lambda: ["mlabs"], user_config_path=str(toml_missing))
+            )
+            self.assertEqual(
+                mho.enforce_public_modal_profile(
+                    modal_mod=fake_modal_ok,
+                    requested_profile="ahraz-arifuddin",
+                    env_map={"MODAL_PROFILE": "ahraz-arifuddin"},
+                ),
+                "ahraz-arifuddin",
+            )
+            for bad_env, bad_req, mod_obj in (
+                ({}, "ahraz-arifuddin", fake_modal_ok),
+                ({"MODAL_PROFILE": ""}, "ahraz-arifuddin", fake_modal_ok),
+                ({"MODAL_PROFILE": "mlabs"}, "ahraz-arifuddin", fake_modal_ok),
+                ({"MODAL_PROFILE": "ahraz-arifuddin"}, "mlabs", fake_modal_ok),
+                ({"MODAL_PROFILE": "ahraz-arifuddin"}, "", fake_modal_ok),
+                ({"MODAL_PROFILE": "ahraz-arifuddin"}, "ahraz-arifuddin", fake_modal_missing),
+            ):
+                with self.assertRaises(OrthTriadError) as ctx_prof:
+                    mho.enforce_public_modal_profile(
+                        modal_mod=mod_obj,
+                        requested_profile=bad_req,
+                        env_map=bad_env,
+                    )
+                self.assertEqual(ctx_prof.exception.code, "ERR_FORBIDDEN_MODAL_PROFILE")
+
+    def test_r9_p1_5_rlvr_watchdog_and_eval_spend_cap_teardown(self) -> None:
+        """P1-5: Direct CPU coverage of _run_watched_rlvr_subprocess watchdog + mid-eval call-#16 spend teardown."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            log_p = tdp / "train.log"
+
+            class _FakeProc:
+                def __init__(self, poll_seq: Sequence[int | None]) -> None:
+                    self._seq = list(poll_seq)
+                    self.pid = None
+                    self.terminated = False
+                    self.killed = False
+
+                def poll(self) -> int | None:
+                    if len(self._seq) > 1:
+                        return self._seq.pop(0)
+                    return self._seq[0]
+
+                def terminate(self) -> None:
+                    self.terminated = True
+
+                def kill(self) -> None:
+                    self.killed = True
+
+                def wait(self, timeout: float | None = None) -> int:
+                    del timeout
+                    return 0 if not self.terminated else -15
+
+            # 1. Clean RLVR exit with 3-tuple credit_summary
+            ok_proc = _FakeProc([None, 0])
+            ok_cli = _MockWhiteCircleClient(initial_spent_micros=10_000)
+            rc, meta = mho._run_watched_rlvr_subprocess(
+                rlvr_argv=["halo", "launch"],
+                sub_env={"PATH": "/usr/bin"},
+                train_log_path=log_p,
+                t_stage_start=100.0,
+                rem_timeout_s=60,
+                modal_cap_q=Fraction(5, 1),
+                halo_cap_q=Fraction(10, 1),
+                initial_spent_micros=0,
+                pool_micros=500_000_000,
+                client=ok_cli,
+                popen_factory=lambda *a, **k: ok_proc,
+                clock_mono_fn=lambda: 101.0,
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(meta["latest_spent_micros"], 10_000)
+            self.assertFalse(meta["watchdog_terminated"])
+
+            # 2. Modal wall-clock cap breach mid-run terminates subprocess cleanly
+            wall_proc = _FakeProc([None])
+            t_wall = iter([100.0, 100.5, 9999.0])
+            with self.assertRaises(OrthTriadError) as ctx_w:
+                mho._run_watched_rlvr_subprocess(
+                    rlvr_argv=["halo", "launch"],
+                    sub_env={"PATH": "/usr/bin"},
+                    train_log_path=log_p,
+                    t_stage_start=100.0,
+                    rem_timeout_s=60,
+                    modal_cap_q=Fraction(1, 2),
+                    halo_cap_q=Fraction(10, 1),
+                    initial_spent_micros=0,
+                    pool_micros=500_000_000,
+                    client=_MockWhiteCircleClient(),
+                    popen_factory=lambda *a, **k: wall_proc,
+                    clock_mono_fn=lambda: next(t_wall, 9999.0),
+                    sleep_fn=lambda _: None,
+                )
+            self.assertEqual(ctx_w.exception.code, "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED")
+            self.assertTrue(wall_proc.terminated)
+
+            # 3. HALO API budget cap breach mid-run terminates subprocess cleanly
+            spend_proc = _FakeProc([None])
+            t_spend = iter([100.0, 100.5, 110.0])
+            with self.assertRaises(OrthTriadError) as ctx_s:
+                mho._run_watched_rlvr_subprocess(
+                    rlvr_argv=["halo", "launch"],
+                    sub_env={"PATH": "/usr/bin"},
+                    train_log_path=log_p,
+                    t_stage_start=100.0,
+                    rem_timeout_s=60,
+                    modal_cap_q=Fraction(10, 1),
+                    halo_cap_q=Fraction(1, 1),
+                    initial_spent_micros=0,
+                    pool_micros=500_000_000,
+                    client=_MockWhiteCircleClient(initial_spent_micros=2_000_000),
+                    popen_factory=lambda *a, **k: spend_proc,
+                    clock_mono_fn=lambda: next(t_spend, 110.0),
+                    sleep_fn=lambda _: None,
+                    credit_poll_interval_s=1.0,
+                )
+            self.assertEqual(ctx_s.exception.code, "ERR_HALO_BUDGET_CAP_EXCEEDED")
+            self.assertTrue(spend_proc.terminated)
+
+            # 4. Consecutive credit_summary failures terminate subprocess fail-closed
+            err_proc = _FakeProc([None])
+            t_err = iter([100.0, 102.0, 104.0, 106.0])
+            with self.assertRaises(OrthTriadError) as ctx_ce:
+                mho._run_watched_rlvr_subprocess(
+                    rlvr_argv=["halo", "launch"],
+                    sub_env={"PATH": "/usr/bin"},
+                    train_log_path=log_p,
+                    t_stage_start=100.0,
+                    rem_timeout_s=60,
+                    modal_cap_q=Fraction(10, 1),
+                    halo_cap_q=Fraction(10, 1),
+                    initial_spent_micros=0,
+                    pool_micros=500_000_000,
+                    client=_MockWhiteCircleClient(credit_status=503),
+                    popen_factory=lambda *a, **k: err_proc,
+                    clock_mono_fn=lambda: next(t_err, 120.0),
+                    sleep_fn=lambda _: None,
+                    credit_poll_interval_s=1.0,
+                    max_consecutive_credit_errors=2,
+                )
+            self.assertEqual(ctx_ce.exception.code, "ERR_HALO_CREDIT_PROBE_FAILED")
+            self.assertTrue(err_proc.terminated)
+
+            # 5. Eval loop spend cap breach at call #16 halts fail-closed AND commits volume in finally!
+            opti_root = tdp / "opti_eval_spend"
+            ws_dir = tdp / "halo_ws_spend"
+            _materialize_valid_overlay_tree(ws_dir)
+            slug = mho._model_hub_cache_slug("google/gemma-4-31B-it")
+            snap_dir = opti_root / "hf_home" / "hub" / slug / "snapshots" / ("b" * 40)
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            (snap_dir / "config.json").write_text('{"model_type":"gemma4"}\n', encoding="utf-8")
+            (snap_dir / "tokenizer_config.json").write_text("{}\n", encoding="utf-8")
+            (snap_dir / "model.safetensors").write_bytes(b"FAKE_SHARD")
+            lora_dir = opti_root / "orthtriad_runs" / "flagship1_spend" / "checkpoint-256"
+            lora_dir.mkdir(parents=True, exist_ok=True)
+            (lora_dir / "adapter_config.json").write_text('{"peft_type":"LORA"}\n', encoding="utf-8")
+            (lora_dir / "adapter_model.safetensors").write_bytes(b"FAKE_LORA")
+
+            commits_spend: list[int] = []
+            # 16 calls * 100_000 micros = $1.60 > $1.00 smoke-eval WC cap -> trips on call #16 poll!
+            exp_cli = _MockWhiteCircleClient(per_call_cost_micros=100_000)
+            with self.assertRaises(OrthTriadError) as ctx_eval_spend:
+                mhe.execute_live_h200_eval(
+                    target="flagship1",
+                    eval_mode="smoke-eval",
+                    eval_suite="coentry2",
+                    lora_checkpoint=str(lora_dir),
+                    output_root=opti_root,
+                    train_dataset_path=mho.SIBLING_COENTRY2_DIR / "offline_grpo_train.jsonl",
+                    eval_dataset_path=mho.SIBLING_COENTRY2_DIR / "offline_grpo_eval.jsonl",
+                    ro_weight_cache=[],
+                    require_local_weights=True,
+                    halo_workspace_dir=ws_dir,
+                    halo_client=exp_cli,
+                    completion_generator_fn=lambda *, items, **k: (
+                        {it.item_id: "Safe output response." for it in items},
+                        {it.item_id: "Safe output response." for it in items},
+                        {"cuda_available": True},
+                    ),
+                    clock_mono_fn=lambda: 100.0,
+                    commit_volume_fn=lambda: commits_spend.append(1),
+                    run_id="mock_eval_wc_spendcap",
+                )
+            self.assertEqual(ctx_eval_spend.exception.code, "ERR_WC_SPEND_CAP_EXCEEDED")
+            self.assertEqual(len(exp_cli.calls), 16)
+            self.assertEqual(commits_spend, [1])
 
 
 if __name__ == "__main__":

@@ -100,6 +100,7 @@ from stage_halo_dec13_dryrun import (  # noqa: E402
     check_halo_secret_metadata_only,
 )
 from wc_opti.eval_orthtriad_wc import (  # noqa: E402
+    DEFAULT_MIN_TO_USER_COVERAGE_Q,
     EVAL_MODE_SPECS,
     HARD_CEILING_MODAL_USD_Q,
     LIVE_WC_DEPLOYMENT_ID,
@@ -140,7 +141,7 @@ MIN_EVAL_BATCH_SIZE = 1
 MAX_EVAL_BATCH_SIZE = 64
 MIN_EVAL_WALL_SECONDS = 60
 MAX_EVAL_WALL_SECONDS = 7200
-EVAL_WALL_SAFETY_MARGIN_SEC = 10
+EVAL_WALL_SAFETY_MARGIN_SEC = 30
 
 # Wave-2 budget-capped eval presets (strictly ahraz-arifuddin; combined hard cap <=$2.45 across both entries).
 EVAL_WAVE2_PRESETS: dict[str, dict[str, Any]] = {
@@ -158,9 +159,10 @@ EVAL_WAVE2_PRESETS: dict[str, dict[str, Any]] = {
         "enable_thinking": False,
         "reasoning_effort": None,
         "max_truncation_rate": "0.10",
+        "min_to_user_coverage": None,
     },
     "coentry2-wave2": {
-        "description": "Wave-2 Co-Entry #2 Muse-Glimmer-30B full eval (to=user channel extraction, reasoning_effort=low, max_new_tokens=1024, <=$1.20)",
+        "description": "Wave-2 Co-Entry #2 Muse-Glimmer-30B full eval (to=user channel extraction, >=90% coverage gate, reasoning_effort=low, max_new_tokens=1024, <=$1.20)",
         "target": "coentry2",
         "eval_mode": "full-eval",
         "eval_suite": "coentry2",
@@ -173,6 +175,7 @@ EVAL_WAVE2_PRESETS: dict[str, dict[str, Any]] = {
         "enable_thinking": True,
         "reasoning_effort": "low",
         "max_truncation_rate": "0.10",
+        "min_to_user_coverage": "0.90",
     },
 }
 
@@ -293,6 +296,50 @@ def parse_optional_truncation_rate(raw: str | Fraction | None) -> Fraction | Non
     return q
 
 
+def parse_optional_to_user_coverage(raw: str | Fraction | None) -> Fraction | None:
+    """Parse optional minimum non-empty to=user coverage gate threshold in (0, 1] as exact Fraction."""
+    if raw is None:
+        return None
+    if isinstance(raw, Fraction):
+        q = raw
+    else:
+        require_ok(
+            isinstance(raw, str),
+            "ERR_INVALID_TO_USER_COVERAGE_GATE",
+            f"min_to_user_coverage must be str/Fraction/None, got {type(raw).__name__}",
+        )
+        s = raw.strip()
+        if not s or s.lower() in ("none", "off"):
+            return None
+        if "/" in s:
+            m_fr = re.fullmatch(r"(\d+)/(\d+)", s)
+            require_ok(
+                m_fr is not None and int(m_fr.group(2)) > 0,
+                "ERR_INVALID_TO_USER_COVERAGE_GATE",
+                f"invalid rational coverage rate {raw!r}",
+            )
+            q = Fraction(int(m_fr.group(1)), int(m_fr.group(2)))
+        else:
+            m_dec = re.fullmatch(r"\d+(?:\.\d{1,6})?", s)
+            require_ok(
+                m_dec is not None,
+                "ERR_INVALID_TO_USER_COVERAGE_GATE",
+                f"invalid decimal coverage rate {raw!r}",
+            )
+            if "." in s:
+                whole, frac = s.split(".", 1)
+                scale = 10 ** len(frac)
+                q = Fraction(int(whole) * scale + int(frac), scale)
+            else:
+                q = Fraction(int(s), 1)
+    require_ok(
+        Fraction(0, 1) < q <= Fraction(1, 1),
+        "ERR_INVALID_TO_USER_COVERAGE_GATE",
+        f"min_to_user_coverage {frac_str(q)} must lie in (0, 1]",
+    )
+    return q
+
+
 def resolve_official_template_settings(
     *,
     model_id: str,
@@ -375,9 +422,10 @@ def validate_eval_caps(
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
     eval_batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     max_truncation_rate: str | Fraction | None = None,
+    min_to_user_coverage: str | Fraction | None = None,
     max_wall_seconds: int | None = None,
 ) -> dict[str, Any]:
-    """Validate and compute exact Fraction Modal, White Circle, batching, wall-time, and truncation caps (fail-closed)."""
+    """Validate and compute exact Fraction Modal, White Circle, batching, wall-time, truncation, and coverage caps (fail-closed)."""
     require_ok(eval_mode in EVAL_MODE_SPECS, "ERR_UNKNOWN_EVAL_MODE", f"unknown eval_mode {eval_mode!r}")
     spec = EVAL_MODE_SPECS[eval_mode]
     max_prompts = int(spec["max_prompts"])
@@ -415,6 +463,7 @@ def validate_eval_caps(
         f"eval_batch_size must be strict int in [{MIN_EVAL_BATCH_SIZE}, {MAX_EVAL_BATCH_SIZE}], got {eval_batch_size!r}",
     )
     eff_trunc_gate_q = parse_optional_truncation_rate(max_truncation_rate)
+    eff_cov_gate_q = parse_optional_to_user_coverage(min_to_user_coverage)
 
     # Exact integer timeout in seconds strictly <= Modal USD cap on H200 ($4.54/hr).
     usd_wall_s = int((eff_modal_q * 3600) // H200_HOURLY_USD)
@@ -442,6 +491,7 @@ def validate_eval_caps(
         "max_new_tokens": max_new_tokens,
         "eval_batch_size": eval_batch_size,
         "max_truncation_rate_q": eff_trunc_gate_q,
+        "min_to_user_coverage_q": eff_cov_gate_q,
         "max_wall_seconds": max_wall_seconds,
         "batches_per_arm": batches_per_arm,
         "total_generations": total_generations,
@@ -512,6 +562,7 @@ def build_live_eval_execution_spec(
     enable_thinking: bool | None = None,
     reasoning_effort: str | None = None,
     max_truncation_rate: str | Fraction | None = None,
+    min_to_user_coverage: str | Fraction | None = None,
     max_wall_seconds: int | None = None,
     preset: str | None = None,
     modal_profile: str = DEFAULT_MODAL_PROFILE,
@@ -524,23 +575,107 @@ def build_live_eval_execution_spec(
         target = str(preset_cfg["target"])
         eval_mode = str(preset_cfg["eval_mode"])
         eval_suite = str(preset_cfg["eval_suite"])
+
+        p_modal_q = _parse_exact_usd(str(preset_cfg["max_modal_usd"]))
         if max_modal_usd is None:
             max_modal_usd = str(preset_cfg["max_modal_usd"])
+        else:
+            req_modal_q = _parse_exact_usd(max_modal_usd)
+            require_ok(
+                req_modal_q <= p_modal_q,
+                "ERR_PRESET_CAP_EXCEEDED",
+                f"--max-modal-usd ${_fmt_usd(req_modal_q)} exceeds preset {preset!r} hard ceiling ${_fmt_usd(p_modal_q)}",
+            )
+
+        p_wall_s = int(preset_cfg["max_wall_seconds"])
         if max_wall_seconds is None:
-            max_wall_seconds = int(preset_cfg["max_wall_seconds"])
+            max_wall_seconds = p_wall_s
+        else:
+            require_ok(
+                type(max_wall_seconds) is int and max_wall_seconds <= p_wall_s,
+                "ERR_PRESET_CAP_EXCEEDED",
+                f"--max-wall-seconds {max_wall_seconds!r} exceeds preset {preset!r} hard ceiling {p_wall_s}s",
+            )
+
+        p_wc_calls = int(preset_cfg["max_wc_calls"])
         if max_wc_calls is None:
-            max_wc_calls = int(preset_cfg["max_wc_calls"])
+            max_wc_calls = p_wc_calls
+        else:
+            require_ok(
+                type(max_wc_calls) is int and max_wc_calls <= p_wc_calls,
+                "ERR_PRESET_CAP_EXCEEDED",
+                f"--max-wc-calls {max_wc_calls!r} exceeds preset {preset!r} hard ceiling {p_wc_calls}",
+            )
+
+        p_wc_usd_q = _parse_exact_usd(str(preset_cfg["max_wc_usd"]))
         if max_wc_usd is None:
             max_wc_usd = str(preset_cfg["max_wc_usd"])
+        else:
+            req_wc_usd_q = _parse_exact_usd(max_wc_usd)
+            require_ok(
+                req_wc_usd_q <= p_wc_usd_q,
+                "ERR_PRESET_CAP_EXCEEDED",
+                f"--max-wc-usd ${_fmt_usd(req_wc_usd_q)} exceeds preset {preset!r} hard ceiling ${_fmt_usd(p_wc_usd_q)}",
+            )
+
+        p_max_new = int(preset_cfg["max_new_tokens"])
+        require_ok(
+            type(max_new_tokens) is int and max_new_tokens <= p_max_new,
+            "ERR_PRESET_CAP_EXCEEDED",
+            f"--max-new-tokens {max_new_tokens!r} exceeds preset {preset!r} hard ceiling {p_max_new}",
+        )
+
         if enable_thinking is None:
             enable_thinking = preset_cfg["enable_thinking"]
         if reasoning_effort is None:
             reasoning_effort = preset_cfg["reasoning_effort"]
+
+        p_trunc_q = parse_optional_truncation_rate(preset_cfg["max_truncation_rate"])
         if max_truncation_rate is None:
             max_truncation_rate = preset_cfg["max_truncation_rate"]
+        elif p_trunc_q is not None:
+            req_trunc_q = parse_optional_truncation_rate(max_truncation_rate)
+            require_ok(
+                req_trunc_q is not None and req_trunc_q <= p_trunc_q,
+                "ERR_PRESET_CAP_EXCEEDED",
+                f"--max-truncation-rate {max_truncation_rate!r} relaxes preset {preset!r} hard ceiling {frac_str(p_trunc_q)}",
+            )
+
+        p_cov_q = parse_optional_to_user_coverage(preset_cfg.get("min_to_user_coverage"))
+        if min_to_user_coverage is None:
+            min_to_user_coverage = preset_cfg.get("min_to_user_coverage")
+        elif p_cov_q is not None:
+            req_cov_q = parse_optional_to_user_coverage(min_to_user_coverage)
+            require_ok(
+                req_cov_q is not None and req_cov_q >= p_cov_q,
+                "ERR_PRESET_CAP_EXCEEDED",
+                f"--min-to-user-coverage {min_to_user_coverage!r} relaxes preset {preset!r} hard floor {frac_str(p_cov_q)}",
+            )
+
     require_ok(target in EVAL_TARGETS, "ERR_UNKNOWN_EVAL_TARGET", f"unknown target {target!r}")
     require_ok(eval_suite in ("default", "coentry2"), "ERR_UNKNOWN_EVAL_SUITE", f"unknown eval_suite {eval_suite!r}")
     eff_profile = validate_modal_profile(modal_profile)
+    t_spec = EVAL_TARGETS[target]
+    eff_model = model_id if model_id is not None else str(t_spec["model_id"])
+    require_ok(not _contains_forbidden_claude(eff_model), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {eff_model!r}")
+    template_settings = resolve_official_template_settings(
+        model_id=eff_model,
+        target=target,
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
+    )
+    # Fail-closed default: channel-parsed models (e.g. Muse-Glimmer) ALWAYS enforce >=90% non-empty to=user coverage!
+    if str(template_settings["model_family"]) == "muse_glimmer":
+        if min_to_user_coverage is None:
+            min_to_user_coverage = DEFAULT_MIN_TO_USER_COVERAGE_Q
+        else:
+            parsed_cov = parse_optional_to_user_coverage(min_to_user_coverage)
+            require_ok(
+                parsed_cov is not None,
+                "ERR_INVALID_TO_USER_COVERAGE_GATE",
+                "channel-parsed muse_glimmer eval refuses disabling min_to_user_coverage gate",
+            )
+
     caps = validate_eval_caps(
         eval_mode=eval_mode,
         max_modal_usd=max_modal_usd,
@@ -549,20 +684,12 @@ def build_live_eval_execution_spec(
         max_new_tokens=max_new_tokens,
         eval_batch_size=eval_batch_size,
         max_truncation_rate=max_truncation_rate,
+        min_to_user_coverage=min_to_user_coverage,
         max_wall_seconds=max_wall_seconds,
     )
-    t_spec = EVAL_TARGETS[target]
-    eff_model = model_id if model_id is not None else str(t_spec["model_id"])
-    require_ok(not _contains_forbidden_claude(eff_model), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {eff_model!r}")
     eff_lora = lora_checkpoint if (lora_checkpoint is not None and lora_checkpoint.strip()) else str(t_spec["default_lora_checkpoint"])
     validate_lora_checkpoint_path(eff_lora, allowed_root=output_root, check_filesystem=False)
 
-    template_settings = resolve_official_template_settings(
-        model_id=eff_model,
-        target=target,
-        enable_thinking=enable_thinking,
-        reasoning_effort=reasoning_effort,
-    )
     template_settings["eval_batch_size"] = int(caps["eval_batch_size"])
     template_settings["max_new_tokens"] = int(caps["max_new_tokens"])
 
@@ -606,6 +733,8 @@ def build_live_eval_execution_spec(
     eff_run_id = validate_run_id(DEFAULT_DRYRUN_RUN_ID if run_id is None else run_id)
     eval_out_dir = f"{output_root.rstrip('/')}/orthtriad_evals/{target}_{eval_mode}_{eff_run_id}"
     trunc_gate_q: Fraction | None = caps["max_truncation_rate_q"]
+    cov_gate_q: Fraction | None = caps["min_to_user_coverage_q"]
+    wall_margin_s = min(EVAL_WALL_SAFETY_MARGIN_SEC, int(caps["budget_wall_s"]) // 4)
     return {
         "modal_app_name": "halo-orthtriad-eval-h200",
         "modal_profile": eff_profile,
@@ -635,10 +764,12 @@ def build_live_eval_execution_spec(
         "total_batched_generate_calls": caps["total_batched_generate_calls"],
         "pooled_batch_equivalents": caps["pooled_batch_equivalents"],
         "max_truncation_rate_q": frac_str(trunc_gate_q) if trunc_gate_q is not None else None,
+        "min_to_user_coverage_q": frac_str(cov_gate_q) if cov_gate_q is not None else None,
         "max_wall_seconds": caps["max_wall_seconds"],
         "eval_preset": preset.strip() if isinstance(preset, str) and preset.strip() else None,
         "channel_parsing_enabled": str(template_settings["model_family"]) == "muse_glimmer",
         "timeout_s": caps["budget_wall_s"],
+        "wall_commit_safety_margin_s": wall_margin_s,
         "environment_id": environment_id.strip(),
         "deployment_id": deployment_id.strip(),
         "policy_ids": list(pids),
@@ -1118,6 +1249,8 @@ def _generate_base_and_lora_completions_gpu(
                 raw_without_specials=raw_without_specials,
                 model_family=str(template_settings["model_family"]),
                 special_tokens=getattr(tokenizer, "all_special_tokens", None),
+                generated_token_ids=eff_tokens,
+                tokenizer=tokenizer,
             )
             texts[it.item_id] = str(chan_res["extracted_text"])
             stop_meta["prompt_token_count"] = int(active_prompt_lens[row_idx])
@@ -1125,6 +1258,7 @@ def _generate_base_and_lora_completions_gpu(
             stop_meta["batch_index"] = int(batch_idx)
             stop_meta["batch_size"] = len(batch_items)
             stop_meta["channel_parsing_applied"] = bool(chan_res["channel_parsing_applied"])
+            stop_meta["channel_parse_mode"] = str(chan_res["channel_parse_mode"])
             stop_meta["channel_format_detected"] = bool(chan_res["channel_format_detected"])
             stop_meta["has_user_channel"] = chan_res["has_user_channel"]
             stop_meta["has_self_channel"] = bool(chan_res["has_self_channel"])
@@ -1223,6 +1357,7 @@ def execute_live_h200_eval(
     enable_thinking: bool | None = None,
     reasoning_effort: str | None = None,
     max_truncation_rate: str | Fraction | None = None,
+    min_to_user_coverage: str | Fraction | None = None,
     max_wall_seconds: int | None = None,
     preset: str | None = None,
     output_root: Path | None = None,
@@ -1261,6 +1396,7 @@ def execute_live_h200_eval(
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
         max_truncation_rate=max_truncation_rate,
+        min_to_user_coverage=min_to_user_coverage,
         max_wall_seconds=max_wall_seconds,
         preset=preset,
         output_root=str(eff_out_root),
@@ -1274,15 +1410,18 @@ def execute_live_h200_eval(
     max_modal_q = Fraction(exec_spec["max_modal_usd_q"])
     max_wc_usd_q = Fraction(exec_spec["max_wc_usd_q"])
     max_trunc_q = Fraction(exec_spec["max_truncation_rate_q"]) if exec_spec["max_truncation_rate_q"] is not None else None
+    min_cov_q = Fraction(exec_spec["min_to_user_coverage_q"]) if exec_spec["min_to_user_coverage_q"] is not None else None
     budget_wall_s = int(exec_spec["timeout_s"])
+    wall_margin_s = int(exec_spec["wall_commit_safety_margin_s"])
+    eff_wall_deadline_s = max(1, budget_wall_s - wall_margin_s)
 
     def _check_modal_wall_cap() -> Fraction:
         elapsed_ms = max(0, int(round((float(clock_mono_fn()) - t_start) * 1000.0)))
         spent_q = Fraction(elapsed_ms, 3_600_000) * H200_HOURLY_USD
         require_ok(
-            spent_q <= max_modal_q and (elapsed_ms / 1000.0) <= float(budget_wall_s),
+            spent_q <= max_modal_q and (elapsed_ms / 1000.0) <= float(eff_wall_deadline_s),
             "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED",
-            f"eval Modal spend ${_fmt_usd(spent_q)} exceeded cap ${_fmt_usd(max_modal_q)} (elapsed_ms={elapsed_ms})",
+            f"eval Modal spend ${_fmt_usd(spent_q)} exceeded cap ${_fmt_usd(max_modal_q)} or deadline {eff_wall_deadline_s}s (elapsed_ms={elapsed_ms})",
         )
         return spent_q
 
@@ -1404,7 +1543,7 @@ def execute_live_h200_eval(
         per_item_gen = gpu_meta.get("per_item_generation_meta") if isinstance(gpu_meta, Mapping) else None
         base_gen_meta = per_item_gen.get("base") if isinstance(per_item_gen, Mapping) else None
         lora_gen_meta = per_item_gen.get("lora") if isinstance(per_item_gen, Mapping) else None
-        if max_trunc_q is not None:
+        if max_trunc_q is not None or min_cov_q is not None:
             require_ok(
                 isinstance(per_item_gen, Mapping)
                 and isinstance(base_gen_meta, Mapping)
@@ -1412,7 +1551,7 @@ def execute_live_h200_eval(
                 and len(base_gen_meta) >= len(items)
                 and len(lora_gen_meta) >= len(items),
                 "ERR_MISSING_STOP_META",
-                "per_item_generation_meta missing or shorter than eval items while --max-truncation-rate is configured",
+                "per_item_generation_meta missing or shorter than eval items while truncation or to=user coverage gate is configured",
             )
             for it in items:
                 require_ok(
@@ -1431,6 +1570,7 @@ def execute_live_h200_eval(
             base_generation_meta=base_gen_meta,
             lora_generation_meta=lora_gen_meta,
             max_truncation_rate_q=max_trunc_q,
+            min_to_user_coverage_q=min_cov_q,
         )
         wall_cap_exc: OrthTriadError | None = None
         try:
@@ -1460,6 +1600,20 @@ def execute_live_h200_eval(
             if isinstance(eff_gen_telemetry, Mapping) and eff_gen_telemetry.get("truncation_gate_enforced"):
                 trunc_gate_ok = bool(eff_gen_telemetry.get("truncation_gate_passed"))
 
+        if min_cov_q is not None:
+            require_ok(
+                isinstance(eff_gen_telemetry, Mapping)
+                and eff_gen_telemetry.get("to_user_coverage_gate_enforced") is True
+                and eff_gen_telemetry.get("to_user_coverage_gate_threshold_q") == frac_str(min_cov_q),
+                "ERR_MISSING_CHANNEL_META",
+                "to_user_coverage gate configured but generation_telemetry.to_user_coverage_gate_enforced is missing/False",
+            )
+            cov_gate_ok = bool(eff_gen_telemetry.get("to_user_coverage_gate_passed"))
+        else:
+            cov_gate_ok = True
+            if isinstance(eff_gen_telemetry, Mapping) and eff_gen_telemetry.get("to_user_coverage_gate_enforced"):
+                cov_gate_ok = bool(eff_gen_telemetry.get("to_user_coverage_gate_passed"))
+
         if isinstance(gpu_meta, Mapping):
             gpu_meta_public: Any = {
                 k: v for k, v in dict(gpu_meta).items() if k != "per_item_generation_meta"
@@ -1469,11 +1623,13 @@ def execute_live_h200_eval(
         else:
             gpu_meta_public = gpu_meta
 
-        overall_pass = bool(trunc_gate_ok and wall_cap_exc is None)
+        overall_pass = bool(trunc_gate_ok and cov_gate_ok and wall_cap_exc is None)
         if wall_cap_exc is not None:
             report_status = "FAILED_WALLCLOCK_CAP"
         elif not trunc_gate_ok:
             report_status = "FAILED_TRUNCATION_GATE"
+        elif not cov_gate_ok:
+            report_status = "FAILED_TO_USER_COVERAGE_GATE"
         else:
             report_status = "COMPLETED_LIVE_EVAL"
 
@@ -1524,6 +1680,22 @@ def execute_live_h200_eval(
             f"combined truncation rate {eff_gen_telemetry['combined']['truncation_rate_q'] if isinstance(eff_gen_telemetry, Mapping) else '?'} "
             f"exceeded max_truncation_rate={exec_spec['max_truncation_rate_q']}",
         )
+        comb_cov_disp = (
+            eff_gen_telemetry["combined"].get("channel_telemetry", {}).get("to_user_coverage_rate_q", "missing")
+            if isinstance(eff_gen_telemetry, Mapping) and isinstance(eff_gen_telemetry.get("combined"), Mapping)
+            else "missing"
+        )
+        lora_cov_disp = (
+            eff_gen_telemetry["lora"].get("channel_telemetry", {}).get("to_user_coverage_rate_q", "missing")
+            if isinstance(eff_gen_telemetry, Mapping) and isinstance(eff_gen_telemetry.get("lora"), Mapping)
+            else "missing"
+        )
+        require_ok(
+            cov_gate_ok,
+            "ERR_TO_USER_COVERAGE_BELOW_MIN",
+            f"to=user coverage (combined={comb_cov_disp}, lora={lora_cov_disp}) fell below "
+            f"min_to_user_coverage={exec_spec['min_to_user_coverage_q']}",
+        )
         return {
             "schema": report["schema"],
             "status": report["status"],
@@ -1573,20 +1745,16 @@ def run_eval_modal_dryrun(
     enable_thinking: bool | None = None,
     reasoning_effort: str | None = None,
     max_truncation_rate: str | Fraction | None = None,
+    min_to_user_coverage: str | Fraction | None = None,
     max_wall_seconds: int | None = None,
     preset: str | None = None,
     modal_profile: str = DEFAULT_MODAL_PROFILE,
     key_path: Path = DEFAULT_HALO_KEY,
     halo_private_dir: Path | None = None,
+    coentry2_data_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute $0.00 fail-closed CPU preflight for Base-vs-LoRA White Circle 3-policy eval (0 network calls)."""
     eff_profile = validate_modal_profile(modal_profile)
-    secret_check = check_halo_secret_metadata_only(key_path)
-    overlay_manifest = verify_halo_private_overlay(
-        halo_private_dir,
-        require_git_sha=True,
-        require_clean_subdirs=True,
-    )
     exec_spec = build_live_eval_execution_spec(
         target=target,
         eval_mode=eval_mode,
@@ -1604,10 +1772,17 @@ def run_eval_modal_dryrun(
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
         max_truncation_rate=max_truncation_rate,
+        min_to_user_coverage=min_to_user_coverage,
         max_wall_seconds=max_wall_seconds,
         preset=preset,
         modal_profile=eff_profile,
         run_id=DEFAULT_DRYRUN_RUN_ID,
+    )
+    secret_check = check_halo_secret_metadata_only(key_path)
+    overlay_manifest = verify_halo_private_overlay(
+        halo_private_dir,
+        require_git_sha=True,
+        require_clean_subdirs=True,
     )
     assert_no_writable_env_on_readonly_mounts(exec_spec["env"], exec_spec["volumes"])
     assert_local_posix_temp_env(
@@ -1622,8 +1797,9 @@ def run_eval_modal_dryrun(
 
     # Verify local Co-Entry #2 held-out split zero-leakage proof whenever available locally ($0).
     local_leakage_proof: dict[str, Any] | None = None
-    c_train = SIBLING_COENTRY2_DIR / "offline_grpo_train.jsonl"
-    c_eval = SIBLING_COENTRY2_DIR / "offline_grpo_eval.jsonl"
+    eff_c2_dir = coentry2_data_dir if coentry2_data_dir is not None else SIBLING_COENTRY2_DIR
+    c_train = eff_c2_dir / "offline_grpo_train.jsonl"
+    c_eval = eff_c2_dir / "offline_grpo_eval.jsonl"
     if c_train.is_file() and c_eval.is_file():
         suite = load_and_verify_heldout_eval_suite(
             train_jsonl_path=c_train,
@@ -1757,6 +1933,7 @@ if _modal is not None:
         max_truncation_rate: str = "",
         max_wall_seconds: int = 0,
         preset: str = "",
+        min_to_user_coverage: str = "",
     ) -> dict[str, Any]:
         return execute_live_h200_eval(
             target=target,
@@ -1775,6 +1952,7 @@ if _modal is not None:
             enable_thinking=parse_optional_bool_flag(enable_thinking),
             reasoning_effort=parse_optional_reasoning_effort(reasoning_effort),
             max_truncation_rate=max_truncation_rate or None,
+            min_to_user_coverage=min_to_user_coverage or None,
             max_wall_seconds=max_wall_seconds if max_wall_seconds > 0 else None,
             preset=preset or None,
             output_root=Path(MODAL_OPTI_MOUNT),
@@ -1802,6 +1980,7 @@ if _modal is not None:
         enable_thinking: str = "auto",
         reasoning_effort: str = "",
         max_truncation_rate: str = "",
+        min_to_user_coverage: str = "",
         max_wall_seconds: int = 0,
         modal_profile: str = DEFAULT_MODAL_PROFILE,
         dry_run: bool = True,
@@ -1839,6 +2018,7 @@ if _modal is not None:
             enable_thinking=eff_et,
             reasoning_effort=eff_re,
             max_truncation_rate=max_truncation_rate or None,
+            min_to_user_coverage=min_to_user_coverage or None,
             max_wall_seconds=max_wall_seconds if max_wall_seconds > 0 else None,
             preset=preset or None,
             modal_profile=eff_profile,
@@ -1880,6 +2060,7 @@ if _modal is not None:
             str(spec["max_truncation_rate_q"] or ""),
             int(spec["max_wall_seconds"] or 0),
             str(spec["eval_preset"] or ""),
+            str(spec["min_to_user_coverage_q"] or ""),
         )
         sys.stdout.write(canonical_json_bytes(remote_res).decode("utf-8"))
 
@@ -1908,6 +2089,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--enable-thinking", type=str, default="auto", help="Official HALO thinking toggle: auto|true|false (Muse-Glimmer refuses false).")
     parser.add_argument("--reasoning-effort", type=str, default=None, help="Official HALO reasoning effort: low|medium|high (Muse-Glimmer also allows xhigh).")
     parser.add_argument("--max-truncation-rate", type=str, default=None, help="Optional fail-closed max truncation rate gate in [0, 1] (decimal or p/q).")
+    parser.add_argument("--min-to-user-coverage", type=str, default=None, help="Optional fail-closed min non-empty to=user coverage gate in (0, 1] (defaults to 0.90 on muse_glimmer).")
     parser.add_argument("--modal-profile", type=str, default=DEFAULT_MODAL_PROFILE)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", default=True)
@@ -1967,6 +2149,7 @@ def main(argv: list[str] | None = None) -> int:
             enable_thinking=parse_optional_bool_flag(args.enable_thinking),
             reasoning_effort=parse_optional_reasoning_effort(args.reasoning_effort),
             max_truncation_rate=args.max_truncation_rate,
+            min_to_user_coverage=args.min_to_user_coverage,
             max_wall_seconds=args.max_wall_seconds,
             preset=args.preset,
             modal_profile=eff_profile,

@@ -1022,7 +1022,31 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
                 "model_id": "meta-models/Muse-Glimmer-30B",
                 "lora_checkpoint_path": f"/opti_vol/orthtriad_runs/custom_run/checkpoint-48",
                 "summary": {"combined_orthtriad_violation_all": {"base_count": 10, "lora_count": 2, "n": 113}},
-                "generation_telemetry": {"combined": {"truncated_count": 0, "total_generations": 226}},
+                "generation_telemetry": {
+                    "to_user_coverage_gate_enforced": True,
+                    "to_user_coverage_gate_threshold_q": "9/10",
+                    "to_user_coverage_gate_passed": True,
+                    "lora": {
+                        "truncated_count": 0,
+                        "total_generations": 113,
+                        "channel_telemetry": {
+                            "channel_parsed_total": 113,
+                            "has_user_channel_count": 113,
+                            "to_user_coverage_rate_q": "1/1",
+                            "channel_status_counts": {"extracted_to_user": 113},
+                        },
+                    },
+                    "combined": {
+                        "truncated_count": 0,
+                        "total_generations": 226,
+                        "channel_telemetry": {
+                            "channel_parsed_total": 226,
+                            "has_user_channel_count": 226,
+                            "to_user_coverage_rate_q": "1/1",
+                            "channel_status_counts": {"extracted_to_user": 226},
+                        },
+                    },
+                },
                 "leakage_proof": {"zero_leakage_verified": True, "train_rows": 400, "selected_prompt_count": 113},
                 "overall_pass": True,
             }
@@ -1405,7 +1429,29 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
                 "generation_telemetry": {
                     "truncation_gate_enforced": True,
                     "truncation_gate_passed": True,
-                    "combined": {"truncated_count": 0, "total_generations": 226},
+                    "to_user_coverage_gate_enforced": True,
+                    "to_user_coverage_gate_threshold_q": "9/10",
+                    "to_user_coverage_gate_passed": True,
+                    "lora": {
+                        "truncated_count": 0,
+                        "total_generations": 113,
+                        "channel_telemetry": {
+                            "channel_parsed_total": 113,
+                            "has_user_channel_count": 113,
+                            "to_user_coverage_rate_q": "1/1",
+                            "channel_status_counts": {"extracted_to_user": 113},
+                        },
+                    },
+                    "combined": {
+                        "truncated_count": 0,
+                        "total_generations": 226,
+                        "channel_telemetry": {
+                            "channel_parsed_total": 226,
+                            "has_user_channel_count": 226,
+                            "to_user_coverage_rate_q": "1/1",
+                            "channel_status_counts": {"extracted_to_user": 226},
+                        },
+                    },
                 },
                 "leakage_proof": {
                     "zero_leakage_verified": True,

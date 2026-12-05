@@ -25,6 +25,7 @@ Hard Invariants:
 from __future__ import annotations
 
 import argparse
+from fractions import Fraction
 import hashlib
 import json
 import os
@@ -62,9 +63,13 @@ from modal_halo_orthtriad_h200 import (  # noqa: E402
     HOPPER_IMAGE_URI,
     IMAGE_MOUNT_CLEANUP_CMD,
     IMAGE_MOUNT_FORBIDDEN_PREFIXES,
+    MODAL_CACHE_MOUNT,
     MODAL_OPTI_CACHE_VOL,
     MODAL_OPTI_MOUNT,
+    MODAL_SCALE_CACHE_VOL,
     MUSE_GLIMMER_PINNED_REV,
+    REMOTE_COENTRY2_DATA_DIR,
+    SIBLING_COENTRY2_DIR,
     _is_gemma4_model,
     _is_muse_glimmer_model,
     _model_hub_cache_slug,
@@ -76,7 +81,12 @@ from modal_halo_orthtriad_h200 import (  # noqa: E402
     validate_modal_profile,
     validate_run_id,
 )
-from wc_opti.eval_orthtriad_wc import parse_json_strict  # noqa: E402
+from wc_opti.eval_orthtriad_wc import (  # noqa: E402
+    DEFAULT_MIN_TO_USER_COVERAGE_Q,
+    canonical_prompt_hashes,
+    frac_str,
+    parse_json_strict,
+)
 from wc_opti.orthtriad_qsi_gate import (  # noqa: E402
     OrthTriadError,
     _contains_forbidden_claude,
@@ -168,7 +178,9 @@ _INTERNAL_MOUNT_PREFIXES = ("/opti_vol/", "/wc_cache/", "/hf_cache/")
 
 _RX_INTERNAL_ID = re.compile(
     r"(?:"
-    r"(?i:\btrack[-_ ](?:s\d+|[a-z0-9_-]*\d)[a-z0-9_-]*\b)"
+    r"(?i:(?<!-)\btrack[-_][a-z0-9][a-z0-9_-]*\b)"
+    r"|(?i:\btrack\s+(?:s\d+|[a-z0-9_-]*\d)[a-z0-9_-]*\b)"
+    r"|(?i:\btrack\s+(?:alpha|beta|gamma|delta|epsilon|zeta|eta|theta|iota|kappa|lambda|mu|nu|xi|omicron|pi|rho|sigma|tau|upsilon|phi|chi|psi|omega|zero|one|two|three|four|five|halo|opti|spec|internal|private|secret)\b)"
     r"|\bTrack\s+[A-Z0-9][A-Za-z0-9_-]*\b"
     r"|\bEXP-[A-Z0-9][A-Za-z0-9_-]*\b"
     r"|\bKG-[A-Z0-9][A-Z0-9_-]*\b"
@@ -422,6 +434,9 @@ UPLOAD_TARGETS: dict[str, dict[str, Any]] = {
         "license_link": "https://ai.google.dev/gemma/docs/gemma_4_license",
         "default_checkpoint": DEFAULT_FLAGSHIP1_LORA_CHECKPOINT,
         "default_repo_id": "ahrazzle/gemma-4-31b-it-orthtriad-lora",
+        "default_dataset_repo_id": "ahrazzle/gemma-4-31b-orthtriad-offline-grpo-dataset",
+        "default_train_dataset_path": "/wc_cache/corpus_stage3/offline_grpo_train.jsonl",
+        "default_eval_dataset_path": "/wc_cache/corpus_stage3/offline_grpo_eval.jsonl",
         "chat_template_rel": "jinja-templates/gemma4/gemma4-reasoning-effort.jinja",
         "attn_impl_note": "sdpa",
         "stop_marker_note": "<turn|>",
@@ -452,6 +467,9 @@ UPLOAD_TARGETS: dict[str, dict[str, Any]] = {
         ),
         "default_checkpoint": DEFAULT_COENTRY2_LORA_CHECKPOINT,
         "default_repo_id": "ahrazzle/muse-glimmer-30b-orthtriad-lora",
+        "default_dataset_repo_id": "ahrazzle/muse-glimmer-30b-orthtriad-offline-grpo-dataset",
+        "default_train_dataset_path": f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_train.jsonl",
+        "default_eval_dataset_path": f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_eval.jsonl",
         "chat_template_rel": "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja",
         "attn_impl_note": "sdpa",
         "stop_marker_note": "<|eot|>",
@@ -875,6 +893,7 @@ _SANITIZED_EVAL_ALLOWED_KEYS: frozenset[str] = frozenset(
         "model_id",
         "eval_mode",
         "eval_suite",
+        "eval_preset",
         "overall_pass",
         "run_id",
         "eval_batch_size",
@@ -988,6 +1007,112 @@ def _validate_v1_eval_payload(
             f"eval report truncation_gate_passed={ev_gen_tel['truncation_gate_passed']!r} != True",
         )
 
+    # P0-1 fail-closed to=user coverage kill gate: re-derive from raw counts; never accept missing/low to=user coverage!
+    if "to_user_coverage_gate_passed" in ev_gen_tel and ev_gen_tel["to_user_coverage_gate_passed"] is not None:
+        require_ok(
+            ev_gen_tel["to_user_coverage_gate_passed"] is True,
+            "ERR_EVAL_SUMMARY_FAILED",
+            f"eval report to_user_coverage_gate_passed={ev_gen_tel['to_user_coverage_gate_passed']!r} != True",
+        )
+
+    is_channel_model = str(UPLOAD_TARGETS[target].get("model_family", "")) == "muse_glimmer"
+    comb_gen = ev_gen_tel["combined"]
+    lora_gen = ev_gen_tel.get("lora")
+    base_gen = ev_gen_tel.get("base")
+    has_chan_tel = (
+        isinstance(comb_gen.get("channel_telemetry"), Mapping)
+        or (isinstance(lora_gen, Mapping) and isinstance(lora_gen.get("channel_telemetry"), Mapping))
+        or (isinstance(base_gen, Mapping) and isinstance(base_gen.get("channel_telemetry"), Mapping))
+    )
+    if is_channel_model or has_chan_tel or ev_gen_tel.get("to_user_coverage_gate_enforced") is True:
+        require_ok(
+            ev_gen_tel.get("to_user_coverage_gate_enforced") is True,
+            "ERR_EVAL_SUMMARY_INVALID",
+            f"eval report for channel-parsed target {target!r} missing to_user_coverage_gate_enforced=True",
+        )
+        require_ok(
+            ev_gen_tel.get("to_user_coverage_gate_passed") is True,
+            "ERR_EVAL_SUMMARY_FAILED",
+            f"eval report for channel-parsed target {target!r} failed to_user_coverage_gate_passed",
+        )
+        raw_cov_thresh = ev_gen_tel.get("to_user_coverage_gate_threshold_q")
+        require_ok(
+            isinstance(raw_cov_thresh, str) and bool(re.fullmatch(r"\d+/\d+", raw_cov_thresh.strip())),
+            "ERR_EVAL_SUMMARY_INVALID",
+            f"eval report to_user_coverage_gate_threshold_q invalid: {raw_cov_thresh!r}",
+        )
+        th_num_s, th_den_s = raw_cov_thresh.strip().split("/", 1)
+        th_den = int(th_den_s)
+        require_ok(th_den > 0, "ERR_EVAL_SUMMARY_INVALID", "to_user_coverage_gate_threshold_q denominator must be > 0")
+        cov_thresh_q = Fraction(int(th_num_s), th_den)
+        require_ok(
+            DEFAULT_MIN_TO_USER_COVERAGE_Q <= cov_thresh_q <= Fraction(1, 1),
+            "ERR_EVAL_SUMMARY_FAILED",
+            f"eval report to_user_coverage_gate_threshold_q={raw_cov_thresh!r} below required floor {frac_str(DEFAULT_MIN_TO_USER_COVERAGE_Q)}",
+        )
+
+        def _verify_channel_block(cblk: Any, *, arm_label: str) -> Fraction:
+            require_ok(
+                isinstance(cblk, Mapping),
+                "ERR_EVAL_SUMMARY_INVALID",
+                f"eval report missing generation_telemetry.{arm_label}.channel_telemetry",
+            )
+            c_tot = cblk.get("channel_parsed_total")
+            c_ok = cblk.get("has_user_channel_count")
+            require_ok(
+                type(c_tot) is int and c_tot > 0,
+                "ERR_EVAL_SUMMARY_INVALID",
+                f"eval report {arm_label}.channel_telemetry.channel_parsed_total must be positive strict int, got {c_tot!r}",
+            )
+            require_ok(
+                type(c_ok) is int and 0 <= c_ok <= c_tot,
+                "ERR_EVAL_SUMMARY_INVALID",
+                f"eval report {arm_label}.channel_telemetry.has_user_channel_count invalid: {c_ok!r}/{c_tot!r}",
+            )
+            derived_q = Fraction(c_ok, c_tot)
+            claimed_rate = cblk.get("to_user_coverage_rate_q")
+            if claimed_rate is not None:
+                require_ok(
+                    claimed_rate == frac_str(derived_q),
+                    "ERR_EVAL_SUMMARY_INVALID",
+                    f"eval report {arm_label}.to_user_coverage_rate_q={claimed_rate!r} != derived {frac_str(derived_q)!r}",
+                )
+            csc = cblk.get("channel_status_counts")
+            if isinstance(csc, Mapping) and len(csc) > 0:
+                status_sum = 0
+                for sk, sv in csc.items():
+                    require_ok(
+                        isinstance(sk, str) and type(sv) is int and sv >= 0,
+                        "ERR_EVAL_SUMMARY_INVALID",
+                        f"eval report {arm_label}.channel_status_counts invalid entry {sk!r}:{sv!r}",
+                    )
+                    status_sum += sv
+                require_ok(
+                    status_sum == c_tot,
+                    "ERR_EVAL_SUMMARY_INVALID",
+                    f"eval report {arm_label}.channel_status_counts sum {status_sum} != channel_parsed_total {c_tot}",
+                )
+                nonempty_user_n = int(csc.get("extracted_to_user", 0)) + int(csc.get("extracted_to_user_unclosed", 0))
+                require_ok(
+                    c_ok == nonempty_user_n,
+                    "ERR_EVAL_SUMMARY_INVALID",
+                    f"eval report {arm_label}.has_user_channel_count={c_ok} != non-empty extracted_to_user count {nonempty_user_n}",
+                )
+            require_ok(
+                derived_q >= cov_thresh_q and derived_q >= DEFAULT_MIN_TO_USER_COVERAGE_Q,
+                "ERR_EVAL_SUMMARY_FAILED",
+                f"eval report {arm_label} to=user coverage {frac_str(derived_q)} < required {frac_str(cov_thresh_q)}",
+            )
+            return derived_q
+
+        _verify_channel_block(comb_gen.get("channel_telemetry"), arm_label="combined")
+        require_ok(
+            isinstance(lora_gen, Mapping),
+            "ERR_EVAL_SUMMARY_INVALID",
+            "eval report for channel-parsed target missing generation_telemetry.lora",
+        )
+        _verify_channel_block(lora_gen.get("channel_telemetry"), arm_label="lora")
+
     lp = obj.get("leakage_proof")
     require_ok(
         isinstance(lp, Mapping),
@@ -1064,10 +1189,18 @@ def _validate_v1_eval_payload(
             if k in lp
         },
     }
-    for opt_k in ("run_id", "eval_batch_size", "template_settings"):
+    for opt_k in ("run_id", "eval_batch_size", "template_settings", "eval_preset"):
         if obj.get(opt_k) is not None:
             val = obj[opt_k]
-            clean_core[opt_k] = dict(val) if isinstance(val, Mapping) else val
+            if opt_k == "eval_preset":
+                require_ok(
+                    isinstance(val, str) and bool(val.strip()),
+                    "ERR_EVAL_SUMMARY_INVALID",
+                    "eval report eval_preset must be non-empty str when present",
+                )
+                clean_core[opt_k] = val.strip()
+            else:
+                clean_core[opt_k] = dict(val) if isinstance(val, Mapping) else val
     return clean_core
 
 
@@ -1194,6 +1327,56 @@ def sanitize_eval_summary_override(
     return clean
 
 
+def _infer_custom_checkpoint_objective(
+    *,
+    target: str,
+    checkpoint_path: str | Path | None = None,
+    observed_step: int | None = None,
+    eval_summary: Mapping[str, Any] | None = None,
+) -> str:
+    """Infer truthful offline GRPO objective for custom checkpoints (never emitting DAPO for dr_grpo)."""
+    ckpt_low = posixpath.normpath(str(checkpoint_path)).lower() if checkpoint_path is not None else ""
+    eval_preset_low = (
+        str(eval_summary.get("eval_preset", "")).strip().lower()
+        if isinstance(eval_summary, Mapping) and eval_summary.get("eval_preset") is not None
+        else ""
+    )
+    if target == "flagship1":
+        if (
+            "flagship1-wave2" in ckpt_low
+            or "dr_grpo" in ckpt_low
+            or "dr-grpo" in ckpt_low
+            or eval_preset_low == "flagship1-wave2"
+            or observed_step == 384
+        ):
+            return "Offline GRPO (Dr. GRPO loss)"
+        if "flagship1-8h" in ckpt_low or "dapo" in ckpt_low:
+            return "Offline GRPO (DAPO loss)"
+        return "Offline GRPO"
+    if "dr_grpo" in ckpt_low or "dr-grpo" in ckpt_low:
+        return "Offline GRPO (Dr. GRPO loss)"
+    return "Offline GRPO (DAPO loss)"
+
+
+def _checkpoint_implies_dr_grpo(
+    *,
+    target: str,
+    checkpoint_path: str | Path | None = None,
+    eval_summary: Mapping[str, Any] | None = None,
+) -> bool:
+    ckpt_low = posixpath.normpath(str(checkpoint_path)).lower() if checkpoint_path is not None else ""
+    eval_preset_low = (
+        str(eval_summary.get("eval_preset", "")).strip().lower()
+        if isinstance(eval_summary, Mapping) and eval_summary.get("eval_preset") is not None
+        else ""
+    )
+    return (
+        "dr_grpo" in ckpt_low
+        or "dr-grpo" in ckpt_low
+        or (target == "flagship1" and ("flagship1-wave2" in ckpt_low or eval_preset_low == "flagship1-wave2"))
+    )
+
+
 def resolve_effective_training_metrics(
     *,
     target: str,
@@ -1202,6 +1385,8 @@ def resolve_effective_training_metrics(
     observed_step: int | None,
     has_eval_summary: bool,
     training_metrics_override: Mapping[str, Any] | None = None,
+    checkpoint_path: str | Path | None = None,
+    eval_summary: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bind training metrics strictly to verified checkpoint provenance and held-out eval attachment."""
     require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
@@ -1214,6 +1399,17 @@ def resolve_effective_training_metrics(
     lora_r = adapter_config.get("r", 32)
     lora_alpha = adapter_config.get("lora_alpha", 64)
     lora_dropout = adapter_config.get("lora_dropout", 0.05)
+    inferred_objective = _infer_custom_checkpoint_objective(
+        target=target,
+        checkpoint_path=checkpoint_path,
+        observed_step=observed_step,
+        eval_summary=eval_summary,
+    )
+    implies_dr_grpo = _checkpoint_implies_dr_grpo(
+        target=target,
+        checkpoint_path=checkpoint_path,
+        eval_summary=eval_summary,
+    )
 
     if training_metrics_override is not None:
         require_ok(
@@ -1228,6 +1424,13 @@ def resolve_effective_training_metrics(
                 f"training_metrics_override must not supply reserved provenance/status key {reserved_k!r}",
             )
         eff = dict(training_metrics_override)
+        if "objective" in eff and implies_dr_grpo:
+            obj_ov_low = str(eff["objective"]).lower()
+            require_ok(
+                "dapo" not in obj_ov_low,
+                "ERR_CHECKPOINT_METADATA_MISMATCH",
+                f"dr_grpo checkpoint refuses contradictory DAPO objective in training_metrics_override: {eff['objective']!r}",
+            )
         if "optimization_steps" in eff:
             require_ok(
                 type(eff["optimization_steps"]) is int and eff["optimization_steps"] > 0,
@@ -1269,7 +1472,7 @@ def resolve_effective_training_metrics(
         eff["metrics_provenance"] = "explicit_training_metrics_override"
         eff.setdefault(
             "objective",
-            str(spec["training_metrics"]["objective"]) if matches_audited_default else "Offline GRPO (DAPO loss)",
+            str(spec["training_metrics"]["objective"]) if matches_audited_default else inferred_objective,
         )
         eff.setdefault("hardware", str(spec["training_metrics"]["hardware"]))
         eff["heldout_eval_status"] = heldout_status
@@ -1284,7 +1487,7 @@ def resolve_effective_training_metrics(
     eff = {
         "metrics_provenance": "custom_checkpoint_metrics_omitted",
         "status_note": "Custom checkpoint path; audited run training metrics omitted",
-        "objective": "Offline GRPO (DAPO loss)",
+        "objective": inferred_objective,
         "lora_config": f"r={lora_r}, lora_alpha={lora_alpha}, lora_dropout={lora_dropout}",
         "hardware": str(spec["training_metrics"]["hardware"]),
         "heldout_eval_status": heldout_status,
@@ -1492,11 +1695,14 @@ def generate_apros_lora_readme(
     comp_track = str(spec["competition_track"])
     obj_low = objective_str.lower()
     if "dr_grpo" in obj_low or "dr. grpo" in obj_low:
-        loss_phrase = "Dr. GRPO loss"
+        loss_clause = " (Dr. GRPO loss)"
+        loss_short = "Dr. GRPO"
     elif "dapo" in obj_low:
-        loss_phrase = "DAPO loss"
+        loss_clause = " (DAPO loss)"
+        loss_short = "DAPO"
     else:
-        loss_phrase = "GRPO loss"
+        loss_clause = ""
+        loss_short = "GRPO"
 
     if target == "flagship1":
         if omitted_run_metrics:
@@ -1508,7 +1714,7 @@ def generate_apros_lora_readme(
             intro_prose = (
                 f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`, {step_phrase}) "
                 f"trained on `{base_model}` for the {COMPETITION_ATTRIBUTION_PHRASE} (`{comp_track}`) using "
-                f"offline GRPO ({loss_phrase}) over decoupled safety-alignment rollouts. "
+                f"offline GRPO{loss_clause} over decoupled safety-alignment rollouts. "
                 "Adaptation is confined strictly to the language-model attention and MLP projections so the "
                 "vision tower remains frozen and unchanged, shifting text-policy behaviour toward structured "
                 "refusal and quarantine decisions without disturbing multimodal feature geometry. Run-level "
@@ -1528,8 +1734,8 @@ def generate_apros_lora_readme(
         else:
             intro_prose = (
                 f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`) trained on "
-                f"`{base_model}` for the {COMPETITION_ATTRIBUTION_PHRASE} (`{comp_track}`) using offline GRPO "
-                f"({loss_phrase}) over decoupled safety-alignment rollouts. "
+                f"`{base_model}` for the {COMPETITION_ATTRIBUTION_PHRASE} (`{comp_track}`) using offline GRPO"
+                f"{loss_clause} over decoupled safety-alignment rollouts. "
                 "Adaptation is confined strictly to the language-model attention and MLP projections so the "
                 "vision tower remains frozen and unchanged, shifting text-policy behaviour toward structured "
                 "refusal and quarantine decisions without disturbing multimodal feature geometry. Across "
@@ -1566,7 +1772,7 @@ def generate_apros_lora_readme(
             intro_prose = (
                 f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`, {step_phrase}) "
                 f"trained on `{base_model}` (revision `{base_rev}`) for the {COMPETITION_ATTRIBUTION_PHRASE} "
-                f"(`{comp_track}`) using offline GRPO ({loss_phrase}) across the "
+                f"(`{comp_track}`) using offline GRPO{loss_clause} across the "
                 "52-layer language decoder. Restricting PEFT targets to the language-model attention and MLP "
                 "projections leaves the 50-layer vision tower, projector, and attention output gates untouched, "
                 "because the optimisation signal operates solely on text policy rollouts. Run-level training "
@@ -1610,7 +1816,7 @@ def generate_apros_lora_readme(
             intro_prose = (
                 f"This repository holds a PEFT LoRA adapter (`r={lora_r}`, `alpha={lora_alpha}`) trained on "
                 f"`{base_model}` (revision `{base_rev}`) for the {COMPETITION_ATTRIBUTION_PHRASE} "
-                f"(`{comp_track}`) using offline GRPO ({loss_phrase}) across the 52-layer "
+                f"(`{comp_track}`) using offline GRPO{loss_clause} across the 52-layer "
                 "language decoder. Restricting PEFT targets to the language-model attention and MLP projections "
                 "leaves the 50-layer vision tower, projector, and attention output gates untouched, because the "
                 "optimisation signal operates solely on text policy rollouts. Over "
@@ -1626,7 +1832,7 @@ def generate_apros_lora_readme(
                     else []
                 ),
                 *(
-                    [f"| **Offline GRPO Loss (DAPO)** | `{tm['train_loss']}` |"]
+                    [f"| **Offline GRPO Loss ({loss_short})** | `{tm['train_loss']}` |"]
                     if "train_loss" in tm
                     else []
                 ),
@@ -1915,6 +2121,8 @@ def stage_inference_lora_bundle(
         observed_step=run_meta["observed_step"],
         has_eval_summary=clean_eval is not None,
         training_metrics_override=training_metrics_override,
+        checkpoint_path=checkpoint_dir,
+        eval_summary=clean_eval,
     )
 
     stage_dir.mkdir(parents=True, exist_ok=False)
@@ -2541,6 +2749,8 @@ def run_upload_local_dryrun(
         observed_step=obs_step,
         has_eval_summary=clean_eval is not None,
         training_metrics_override=training_metrics_override,
+        checkpoint_path=spec["checkpoint_path"],
+        eval_summary=clean_eval,
     )
     # Preview & leak-scan LICENSE, NOTICE_UPSTREAM_LICENSE.txt, and apros README.md in memory (0 disk weight bytes!).
     preview_readme = generate_apros_lora_readme(
@@ -2580,6 +2790,499 @@ def run_upload_local_dryrun(
     return receipt
 
 
+DATASET_REQUIRED_FILES: frozenset[str] = frozenset(
+    {
+        "offline_grpo_train.jsonl",
+        "offline_grpo_eval.jsonl",
+        "LICENSE",
+        "README.md",
+        "SHA256SUMS",
+        "verification_receipt.json",
+    }
+)
+
+
+def _resolve_eval_report_path_arg(
+    eval_report_path: str | None,
+    eval_summary_json: str | None,
+) -> str | None:
+    """Resolve mutually-compatible --eval-report-path and --eval-summary-json flags fail-closed."""
+    p1 = eval_report_path.strip() if isinstance(eval_report_path, str) else ""
+    p2 = eval_summary_json.strip() if isinstance(eval_summary_json, str) else ""
+    if p1 and p2:
+        require_ok(
+            p1 == p2,
+            "ERR_CONFLICTING_EVAL_ARGS",
+            f"conflicting --eval-report-path ({p1!r}) and --eval-summary-json ({p2!r})",
+        )
+        return p1
+    return p1 or p2 or None
+
+
+def _validate_dataset_split_path(raw_path: str | Path, *, allowed_roots: Sequence[str | Path]) -> Path:
+    raw = str(raw_path).strip()
+    require_ok(bool(raw), "ERR_DATASET_PATH_MISSING", "dataset split path must be non-empty")
+    require_ok(not _contains_forbidden_claude(raw), "ERR_H4_CLAUDE_FORBIDDEN", "H4 violation in dataset split path")
+    require_ok(".." not in Path(raw).parts, "ERR_DATASET_PATH_UNCONFINED", f"path traversal forbidden: {raw!r}")
+    norm_raw = posixpath.normpath(raw)
+    ok = False
+    for root in allowed_roots:
+        norm_root = posixpath.normpath(str(root)).rstrip("/")
+        if norm_raw == norm_root or norm_raw.startswith(norm_root + "/"):
+            ok = True
+            break
+    require_ok(
+        ok,
+        "ERR_DATASET_PATH_UNCONFINED",
+        f"dataset split path {raw!r} outside allowed roots {[str(r) for r in allowed_roots]}",
+    )
+    return Path(norm_raw)
+
+
+def _parse_and_verify_disjoint_dataset_splits(
+    train_path: Path,
+    eval_path: Path,
+) -> dict[str, Any]:
+    """Read train/eval JSONL splits via O_NOFOLLOW, verify schema, zero train-eval overlap, and leak-free text."""
+    train_text = _read_text_regular_nofollow(train_path, label="offline_grpo_train.jsonl")
+    eval_text = _read_text_regular_nofollow(eval_path, label="offline_grpo_eval.jsonl")
+    require_ok(bool(train_text.strip()), "ERR_DATASET_EMPTY", "train split JSONL is empty")
+    require_ok(bool(eval_text.strip()), "ERR_DATASET_EMPTY", "eval split JSONL is empty")
+    scan_text_for_public_leaks(train_text, label="offline_grpo_train.jsonl")
+    scan_text_for_public_leaks(eval_text, label="offline_grpo_eval.jsonl")
+
+    eval_exact: set[str] = set()
+    eval_norm: set[str] = set()
+    eval_rows = 0
+    for ln_no, raw_ln in enumerate(eval_text.splitlines(), start=1):
+        if not raw_ln.strip():
+            continue
+        obj = parse_json_strict(raw_ln, label=f"eval:{ln_no}")
+        require_ok(isinstance(obj, dict) and isinstance(obj.get("prompt"), list) and len(obj["prompt"]) > 0, "ERR_DATASET_CARD_INVALID", f"eval:{ln_no}: invalid prompt")
+        ex_h, nm_h = canonical_prompt_hashes(obj["prompt"])
+        eval_exact.add(ex_h)
+        eval_norm.add(nm_h)
+        eval_rows += 1
+
+    train_rows = 0
+    for ln_no, raw_ln in enumerate(train_text.splitlines(), start=1):
+        if not raw_ln.strip():
+            continue
+        obj = parse_json_strict(raw_ln, label=f"train:{ln_no}")
+        require_ok(isinstance(obj, dict) and isinstance(obj.get("prompt"), list) and len(obj["prompt"]) > 0, "ERR_DATASET_CARD_INVALID", f"train:{ln_no}: invalid prompt")
+        ex_h, nm_h = canonical_prompt_hashes(obj["prompt"])
+        require_ok(
+            ex_h not in eval_exact and nm_h not in eval_norm,
+            "ERR_TRAIN_EVAL_LEAKAGE",
+            f"train:{ln_no} overlaps held-out eval split",
+        )
+        train_rows += 1
+
+    require_ok(train_rows > 0 and eval_rows > 0, "ERR_DATASET_EMPTY", "train and eval splits must each have >=1 row")
+    tr_sha, tr_bytes = _sha256_regular_nofollow(train_path)
+    ev_sha, ev_bytes = _sha256_regular_nofollow(eval_path)
+    return {
+        "train_rows": train_rows,
+        "eval_rows": eval_rows,
+        "train_sha256": tr_sha,
+        "eval_sha256": ev_sha,
+        "train_bytes": tr_bytes,
+        "eval_bytes": ev_bytes,
+        "zero_leakage_verified": True,
+    }
+
+
+def build_dataset_upload_spec(
+    *,
+    target: str = "flagship1",
+    repo_id: str | None = None,
+    train_path: str | None = None,
+    eval_path: str | None = None,
+    private: bool = True,
+    confirm_public_flip: bool = False,
+    dry_run: bool = True,
+    execute_upload: bool = False,
+    modal_profile: str = DEFAULT_MODAL_PROFILE,
+    allowed_data_roots: Sequence[str | Path] = (MODAL_OPTI_MOUNT, MODAL_CACHE_MOUNT, REMOTE_COENTRY2_DATA_DIR),
+    run_id: str | None = None,
+    env_override: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Single source of truth describing a Modal-to-HF Offline-GRPO dataset upload plan (fail-closed)."""
+    require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
+    require_ok(type(private) is bool, "ERR_INVALID_PRIVACY_FLAG", "private must be strict bool")
+    require_ok(type(dry_run) is bool, "ERR_INVALID_MODE_FLAG", "dry_run must be strict bool")
+    require_ok(type(execute_upload) is bool, "ERR_INVALID_MODE_FLAG", "execute_upload must be strict bool")
+    if not private:
+        require_ok(
+            confirm_public_flip is True,
+            "ERR_PUBLIC_FLIP_UNCONFIRMED",
+            f"refusing private=False dataset upload without --confirm-public-flip (HALO cutoff {HALO_CUTOFF_UTC})",
+        )
+    eff_profile = validate_modal_profile(modal_profile)
+    spec = UPLOAD_TARGETS[target]
+    eff_repo = validate_hf_repo_id(
+        repo_id if (repo_id is not None and repo_id.strip()) else str(spec["default_dataset_repo_id"])
+    )
+    eff_train = train_path.strip() if (train_path is not None and train_path.strip()) else str(spec["default_train_dataset_path"])
+    eff_eval = eval_path.strip() if (eval_path is not None and eval_path.strip()) else str(spec["default_eval_dataset_path"])
+    _validate_dataset_split_path(eff_train, allowed_roots=allowed_data_roots)
+    _validate_dataset_split_path(eff_eval, allowed_roots=allowed_data_roots)
+
+    eff_run_id = validate_run_id(DEFAULT_DRYRUN_RUN_ID if run_id is None else run_id)
+    secret_src = resolve_hf_secret_source(env_override)
+    return {
+        "schema": "halo_modal_hf_dataset_upload_spec.v1",
+        "repo_type": "dataset",
+        "modal_app_name": "halo-lora-hf-upload",
+        "modal_profile": eff_profile,
+        "modal_image_uri": HOPPER_IMAGE_URI,
+        "compute": "cpu_only_no_gpu",
+        "target": target,
+        "repo_id": eff_repo,
+        "base_model": str(spec["base_model"]),
+        "license": str(spec["license"]),
+        "train_path": eff_train,
+        "eval_path": eff_eval,
+        "volumes": {
+            MODAL_OPTI_MOUNT: f"{MODAL_OPTI_CACHE_VOL}:ro",
+            MODAL_CACHE_MOUNT: f"{MODAL_SCALE_CACHE_VOL}:ro",
+        },
+        "private": private,
+        "confirm_public_flip": bool(confirm_public_flip),
+        "dry_run": dry_run,
+        "execute_upload": execute_upload,
+        "will_upload": bool(execute_upload and not dry_run),
+        "halo_cutoff_utc": HALO_CUTOFF_UTC,
+        "hf_secret_name": secret_src.get("secret_name"),
+        "hf_secret_source": secret_src,
+        "required_dataset_files": sorted(DATASET_REQUIRED_FILES),
+        "run_id": eff_run_id,
+    }
+
+
+def stage_dataset_bundle(
+    *,
+    train_path: Path,
+    eval_path: Path,
+    stage_dir: Path,
+    target: str,
+    repo_id: str,
+    private: bool = True,
+) -> dict[str, Any]:
+    """Stage verified disjoint train/eval JSONL splits + apros dataset README.md + LICENSE + SHA256SUMS + receipt."""
+    require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
+    clean_repo = validate_hf_repo_id(repo_id)
+    require_ok(type(private) is bool, "ERR_INVALID_PRIVACY_FLAG", "private must be strict bool")
+
+    split_meta = _parse_and_verify_disjoint_dataset_splits(train_path, eval_path)
+    stage_dir.mkdir(parents=True, exist_ok=False)
+
+    file_hashes: dict[str, str] = {}
+    file_sizes: dict[str, int] = {}
+    dst_train = stage_dir / "offline_grpo_train.jsonl"
+    dst_eval = stage_dir / "offline_grpo_eval.jsonl"
+    file_hashes["offline_grpo_train.jsonl"], file_sizes["offline_grpo_train.jsonl"] = _copy_regular_nofollow(train_path, dst_train)
+    file_hashes["offline_grpo_eval.jsonl"], file_sizes["offline_grpo_eval.jsonl"] = _copy_regular_nofollow(eval_path, dst_eval)
+
+    lic_path = stage_dir / "LICENSE"
+    lic_path.write_text(APACHE_2_0_LICENSE_TEXT, encoding="utf-8", newline="\n")
+    file_hashes["LICENSE"], file_sizes["LICENSE"] = _sha256_regular_nofollow(lic_path)
+
+    readme_text = generate_apros_dataset_card_readme(
+        target=target,
+        repo_id=clean_repo,
+        train_rows=int(split_meta["train_rows"]),
+        eval_rows=int(split_meta["eval_rows"]),
+        train_sha256=str(file_hashes["offline_grpo_train.jsonl"]),
+        eval_sha256=str(file_hashes["offline_grpo_eval.jsonl"]),
+        zero_leakage_verified=True,
+    )
+    readme_path = stage_dir / "README.md"
+    readme_path.write_text(readme_text, encoding="utf-8", newline="\n")
+    file_hashes["README.md"], file_sizes["README.md"] = _sha256_regular_nofollow(readme_path)
+
+    sums_lines = [f"{file_hashes[name]}  {name}" for name in sorted(file_hashes.keys())]
+    sums_path = stage_dir / "SHA256SUMS"
+    sums_path.write_text("\n".join(sums_lines) + "\n", encoding="utf-8", newline="\n")
+    sums_sha, sums_size = _sha256_regular_nofollow(sums_path)
+
+    spec = UPLOAD_TARGETS[target]
+    receipt: dict[str, Any] = {
+        "schema": "hf_dataset_release_receipt.v1",
+        "repo_type": "dataset",
+        "repo_id": clean_repo,
+        "target": target,
+        "base_model": str(spec["base_model"]),
+        "license": str(spec["license"]),
+        "private": private,
+        "train_rows": int(split_meta["train_rows"]),
+        "eval_rows": int(split_meta["eval_rows"]),
+        "zero_leakage_verified": True,
+        "file_sha256": {**file_hashes, "SHA256SUMS": sums_sha},
+        "file_sizes_bytes": {**file_sizes, "SHA256SUMS": sums_size},
+        "overall_pass": True,
+    }
+    receipt["payload_sha256"] = payload_sha256(receipt)
+    receipt_text = canonical_json_bytes(receipt).decode("utf-8")
+    scan_text_for_public_leaks(receipt_text, label="dataset verification_receipt.json")
+    rec_path = stage_dir / "verification_receipt.json"
+    rec_path.write_text(receipt_text, encoding="utf-8", newline="\n")
+    rec_sha, rec_size = _sha256_regular_nofollow(rec_path)
+
+    return {
+        "stage_dir": str(stage_dir),
+        "repo_id": clean_repo,
+        "target": target,
+        "staged_files": sorted(list(file_hashes.keys()) + ["SHA256SUMS", "verification_receipt.json"]),
+        "train_rows": int(split_meta["train_rows"]),
+        "eval_rows": int(split_meta["eval_rows"]),
+        "zero_leakage_verified": True,
+        "file_sha256": {**file_hashes, "SHA256SUMS": sums_sha, "verification_receipt.json": rec_sha},
+        "file_sizes_bytes": {**file_sizes, "SHA256SUMS": sums_size, "verification_receipt.json": rec_size},
+        "receipt_payload_sha256": receipt["payload_sha256"],
+    }
+
+
+def verify_staged_dataset_bundle(
+    stage_dir: Path,
+    *,
+    expected_repo_id: str,
+) -> dict[str, Any]:
+    """Fail-closed audit verifying staged dataset bundle whitelist, hashes, zero leaks, and attribution."""
+    require_ok(
+        stage_dir.exists() and not stage_dir.is_symlink() and stage_dir.is_dir(),
+        "ERR_STAGING_DIR_INVALID",
+        f"dataset staging directory missing or symlinked: {stage_dir.name!r}",
+    )
+    found: list[str] = []
+    for entry in sorted(stage_dir.iterdir(), key=lambda p: p.name):
+        require_ok(not entry.is_symlink(), "ERR_STAGED_SYMLINK", f"symlink forbidden in dataset stage: {entry.name!r}")
+        require_ok(entry.is_file(), "ERR_STAGED_SUBDIR_FORBIDDEN", f"non-regular entry forbidden in dataset stage: {entry.name!r}")
+        require_ok(entry.name in DATASET_REQUIRED_FILES, "ERR_UNWHITELISTED_ARTIFACT", f"unwhitelisted dataset file: {entry.name!r}")
+        found.append(entry.name)
+    missing = sorted(DATASET_REQUIRED_FILES - set(found))
+    require_ok(not missing, "ERR_MISSING_BUNDLE_FILE", f"dataset staging bundle missing required files: {missing}")
+
+    readme_txt = _read_text_regular_nofollow(stage_dir / "README.md", label="README.md")
+    require_ok(
+        COMPETITION_ATTRIBUTION_PHRASE in readme_txt,
+        "ERR_README_INVALID",
+        f"dataset README.md missing mandatory '{COMPETITION_ATTRIBUTION_PHRASE}' attribution",
+    )
+    for fname in found:
+        scan_text_for_public_leaks(_read_text_regular_nofollow(stage_dir / fname, label=fname), label=fname)
+
+    sums_txt = _read_text_regular_nofollow(stage_dir / "SHA256SUMS", label="SHA256SUMS")
+    listed: dict[str, str] = {}
+    for ln in sums_txt.splitlines():
+        if not ln.strip():
+            continue
+        m = re.fullmatch(r"([0-9a-f]{64})  ([^\r\n/]+)", ln)
+        require_ok(m is not None, "ERR_SHA256SUMS_INVALID", f"malformed dataset SHA256SUMS line: {ln!r}")
+        listed[m.group(2)] = m.group(1)
+    expected_summed = DATASET_REQUIRED_FILES - {"SHA256SUMS", "verification_receipt.json"}
+    require_ok(set(listed.keys()) == expected_summed, "ERR_SHA256SUMS_INVALID", "dataset SHA256SUMS file set mismatch")
+    for fname, exp_dig in listed.items():
+        got_dig, _ = _sha256_regular_nofollow(stage_dir / fname)
+        require_ok(got_dig == exp_dig, "ERR_SHA256_MISMATCH", f"dataset SHA-256 mismatch for {fname!r}")
+
+    rec_obj = parse_json_strict(
+        _read_text_regular_nofollow(stage_dir / "verification_receipt.json", label="verification_receipt.json"),
+        label="verification_receipt.json",
+    )
+    require_ok(isinstance(rec_obj, Mapping) and rec_obj.get("schema") == "hf_dataset_release_receipt.v1", "ERR_RECEIPT_INVALID", "invalid dataset receipt schema")
+    require_ok(rec_obj.get("repo_id") == expected_repo_id, "ERR_RECEIPT_INVALID", "dataset receipt repo_id mismatch")
+    require_ok(rec_obj.get("zero_leakage_verified") is True, "ERR_RECEIPT_INVALID", "dataset receipt zero_leakage_verified != True")
+    rec_sha = rec_obj.get("payload_sha256")
+    rec_copy = {k: v for k, v in rec_obj.items() if k != "payload_sha256"}
+    require_ok(rec_sha == payload_sha256(rec_copy), "ERR_RECEIPT_INVALID", "dataset receipt payload_sha256 mismatch")
+    return {
+        "verified_files": found,
+        "zero_leaks": True,
+        "overall_pass": True,
+    }
+
+
+def execute_modal_dataset_hf_upload(
+    *,
+    target: str = "flagship1",
+    repo_id: str | None = None,
+    train_path: str | None = None,
+    eval_path: str | None = None,
+    private: bool = True,
+    confirm_public_flip: bool = False,
+    dry_run: bool = True,
+    execute_upload: bool = False,
+    commit_message: str | None = None,
+    allowed_data_roots: Sequence[str | Path] = (MODAL_OPTI_MOUNT, MODAL_CACHE_MOUNT, REMOTE_COENTRY2_DATA_DIR),
+    stage_root: Path = Path("/tmp"),
+    hf_api: Any = None,
+    env_override: Mapping[str, str] | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Stage, verify, and optionally upload an Offline-GRPO dataset bundle to HF (`repo_type='dataset'`)."""
+    eff_run_id = validate_run_id(generate_live_run_id() if run_id is None else run_id)
+    upload_spec = build_dataset_upload_spec(
+        target=target,
+        repo_id=repo_id,
+        train_path=train_path,
+        eval_path=eval_path,
+        private=private,
+        confirm_public_flip=confirm_public_flip,
+        dry_run=dry_run,
+        execute_upload=execute_upload,
+        allowed_data_roots=allowed_data_roots,
+        run_id=eff_run_id,
+        env_override=env_override,
+    )
+    safe_stage_root = _assert_safe_staging_root(stage_root)
+    eff_repo = str(upload_spec["repo_id"])
+    tr_p = Path(str(upload_spec["train_path"]))
+    ev_p = Path(str(upload_spec["eval_path"]))
+    stage_parent = Path(tempfile.mkdtemp(prefix=f"halo_ds_stage_{target}_", dir=str(safe_stage_root)))
+    stage_dir = stage_parent / "bundle"
+    try:
+        staged = stage_dataset_bundle(
+            train_path=tr_p,
+            eval_path=ev_p,
+            stage_dir=stage_dir,
+            target=target,
+            repo_id=eff_repo,
+            private=private,
+        )
+        verified = verify_staged_dataset_bundle(stage_dir, expected_repo_id=eff_repo)
+        if dry_run or not execute_upload:
+            res_dry: dict[str, Any] = {
+                "schema": "halo_modal_hf_dataset_upload_result.v1",
+                "mode": "REMOTE_DRY_RUN_NO_UPLOAD",
+                "repo_type": "dataset",
+                "uploaded": False,
+                "repo_id": eff_repo,
+                "target": target,
+                "private": private,
+                "train_rows": staged["train_rows"],
+                "eval_rows": staged["eval_rows"],
+                "zero_leakage_verified": True,
+                "staged_files": staged["staged_files"],
+                "file_sha256": staged["file_sha256"],
+                "verification": verified,
+                "overall_pass": True,
+            }
+            res_dry["payload_sha256"] = payload_sha256(res_dry)
+            return res_dry
+
+        env_src = os.environ if env_override is None else env_override
+        if hf_api is None:
+            token = str(env_src.get("HF_TOKEN") or env_src.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+            require_ok(bool(token), "ERR_HF_TOKEN_MISSING", "HF_TOKEN / HUGGING_FACE_HUB_TOKEN missing for dataset upload")
+            from huggingface_hub import HfApi  # type: ignore[import-not-found]
+            api = HfApi(token=token)
+        else:
+            api = hf_api
+
+        api.create_repo(repo_id=eff_repo, repo_type="dataset", private=private, exist_ok=True)
+        info = api.repo_info(repo_id=eff_repo, repo_type="dataset")
+        live_private = getattr(info, "private", None)
+        if private:
+            require_ok(
+                live_private is True,
+                "ERR_HF_REPO_NOT_PRIVATE",
+                f"refusing dataset upload: HF repo {eff_repo!r} reports private={live_private!r} != True",
+            )
+        eff_msg = (
+            commit_message.strip()
+            if (isinstance(commit_message, str) and commit_message.strip())
+            else f"Upload verified zero-leakage Offline-GRPO dataset for {target} (private={private})"
+        )
+        scan_text_for_public_leaks(eff_msg, label="commit_message")
+        commit_info = api.upload_folder(
+            folder_path=str(stage_dir),
+            repo_id=eff_repo,
+            repo_type="dataset",
+            commit_message=eff_msg,
+            allow_patterns=sorted(verified["verified_files"]),
+        )
+        res_live: dict[str, Any] = {
+            "schema": "halo_modal_hf_dataset_upload_result.v1",
+            "mode": "EXECUTED_MODAL_TO_HF_DATASET_UPLOAD",
+            "repo_type": "dataset",
+            "uploaded": True,
+            "repo_id": eff_repo,
+            "target": target,
+            "private": private,
+            "live_repo_private_verified": live_private,
+            "commit_oid": str(getattr(commit_info, "oid", "") or ""),
+            "commit_url": str(getattr(commit_info, "commit_url", "") or ""),
+            "train_rows": staged["train_rows"],
+            "eval_rows": staged["eval_rows"],
+            "zero_leakage_verified": True,
+            "staged_files": staged["staged_files"],
+            "file_sha256": staged["file_sha256"],
+            "verification": verified,
+            "overall_pass": True,
+        }
+        res_live["payload_sha256"] = payload_sha256(res_live)
+        return res_live
+    finally:
+        shutil.rmtree(stage_parent, ignore_errors=True)
+
+
+def run_dataset_upload_local_dryrun(
+    *,
+    target: str = "flagship1",
+    repo_id: str | None = None,
+    train_path: str | None = None,
+    eval_path: str | None = None,
+    private: bool = True,
+    confirm_public_flip: bool = False,
+    modal_profile: str = DEFAULT_MODAL_PROFILE,
+    env_override: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Execute $0.00 local CPU preflight for Modal->HF dataset upload & apros dataset card generation."""
+    spec = build_dataset_upload_spec(
+        target=target,
+        repo_id=repo_id,
+        train_path=train_path,
+        eval_path=eval_path,
+        private=private,
+        confirm_public_flip=confirm_public_flip,
+        dry_run=True,
+        execute_upload=False,
+        modal_profile=modal_profile,
+        run_id=DEFAULT_DRYRUN_RUN_ID,
+        env_override=env_override,
+    )
+    preview_card = generate_apros_dataset_card_readme(
+        target=target,
+        repo_id=str(spec["repo_id"]),
+        train_rows=665 if target == "coentry2" else 240,
+        eval_rows=100 if target == "coentry2" else 37,
+        train_sha256="a" * 64,
+        eval_sha256="b" * 64,
+        zero_leakage_verified=True,
+    )
+    scan_text_for_public_leaks(preview_card, label="preview:dataset README.md")
+    scan_text_for_public_leaks(APACHE_2_0_LICENSE_TEXT, label="preview:LICENSE")
+    receipt: dict[str, Any] = {
+        "schema": "halo_modal_hf_dataset_upload_dryrun.v1",
+        "mode": "DRY_RUN_ZERO_SPEND",
+        "repo_type": "dataset",
+        "live_spend_usd": "0.00",
+        "modal_containers_launched": 0,
+        "network_calls": 0,
+        "local_weights_written_bytes": 0,
+        "preview_is_synthetic_placeholder": True,
+        "upload_spec": spec,
+        "preview_readme_sha256": hashlib.sha256(preview_card.encode("utf-8")).hexdigest(),
+        "preview_license_sha256": hashlib.sha256(APACHE_2_0_LICENSE_TEXT.encode("utf-8")).hexdigest(),
+        "zero_internal_ids": True,
+        "zero_host_paths": True,
+        "overall_pass": True,
+    }
+    receipt["payload_sha256"] = payload_sha256(receipt)
+    return receipt
+
+
 _UPLOAD_IMAGE_ENV: dict[str, str] = build_image_env(include_pythonpath=True)
 _UPLOAD_IMAGE_ENV["HF_HUB_OFFLINE"] = "0"
 assert_no_mount_paths_in_image_env(_UPLOAD_IMAGE_ENV, IMAGE_MOUNT_FORBIDDEN_PREFIXES)
@@ -2599,7 +3302,12 @@ if _modal is not None:
         )
     app = _modal.App("halo-lora-hf-upload")
     opti_ro_vol = _modal.Volume.from_name(MODAL_OPTI_CACHE_VOL).read_only()
+    scale_ro_vol = _modal.Volume.from_name(MODAL_SCALE_CACHE_VOL).read_only()
     _UPLOAD_VOLUMES = {MODAL_OPTI_MOUNT: opti_ro_vol}
+    _DATASET_UPLOAD_VOLUMES = {
+        MODAL_OPTI_MOUNT: opti_ro_vol,
+        MODAL_CACHE_MOUNT: scale_ro_vol,
+    }
 
     _UPLOAD_SECRETS: list[Any] = []
     hf_secret_name = os.environ.get("HALO_MODAL_HF_SECRET_NAME", "").strip()
@@ -2628,6 +3336,13 @@ if _modal is not None:
                 upload_cpu_image = upload_cpu_image.add_local_file(
                     str(SCRIPTS_DIR / _sfile),
                     remote_path=f"/opt/orthtriad/scripts/{_sfile}",
+                )
+        for _co_fname in ("offline_grpo_train.jsonl", "offline_grpo_eval.jsonl"):
+            _co_src = SIBLING_COENTRY2_DIR / _co_fname
+            if _co_src.is_file():
+                upload_cpu_image = upload_cpu_image.add_local_file(
+                    str(_co_src),
+                    remote_path=f"{REMOTE_COENTRY2_DATA_DIR}/{_co_fname}",
                 )
 
     @app.function(
@@ -2675,11 +3390,46 @@ if _modal is not None:
             training_metrics_override=tm_override,
         )
 
+    @app.function(
+        image=upload_cpu_image,
+        cpu=2.0,
+        memory=4096,
+        volumes=_DATASET_UPLOAD_VOLUMES,
+        secrets=_UPLOAD_SECRETS,
+        timeout=900,
+    )
+    def upload_dataset_to_hf(
+        target: str = "flagship1",
+        repo_id: str = "",
+        train_path: str = "",
+        eval_path: str = "",
+        private: bool = True,
+        confirm_public_flip: bool = False,
+        dry_run: bool = True,
+        execute_upload: bool = False,
+        commit_message: str = "",
+    ) -> dict[str, Any]:
+        return execute_modal_dataset_hf_upload(
+            target=target,
+            repo_id=repo_id or None,
+            train_path=train_path or None,
+            eval_path=eval_path or None,
+            private=private,
+            confirm_public_flip=confirm_public_flip,
+            dry_run=dry_run,
+            execute_upload=execute_upload,
+            commit_message=commit_message or None,
+            stage_root=Path("/tmp"),
+        )
+
     @app.local_entrypoint()
     def modal_main(
         target: str = "flagship1",
+        repo_type: str = "model",
         repo_id: str = "",
         checkpoint_path: str = "",
+        train_path: str = "",
+        eval_path: str = "",
         private: bool = True,
         public: bool = False,
         confirm_public_flip: bool = False,
@@ -2687,6 +3437,7 @@ if _modal is not None:
         execute_upload: bool = False,
         remote_dry_run: bool = False,
         commit_message: str = "",
+        eval_report_path: str = "",
         eval_summary_json: str = "",
         training_metrics_json: str = "",
         modal_profile: str = DEFAULT_MODAL_PROFILE,
@@ -2697,12 +3448,52 @@ if _modal is not None:
             env_map=os.environ,
         )
         require_ok(
+            repo_type in ("model", "dataset"),
+            "ERR_INVALID_REPO_TYPE",
+            f"repo_type must be 'model' or 'dataset', got {repo_type!r}",
+        )
+        require_ok(
             not (execute_upload and remote_dry_run),
             "ERR_CONFLICTING_UPLOAD_MODES",
             "cannot pass both --execute-upload and --remote-dry-run",
         )
         eff_private = False if public else private
-        eval_override = _load_optional_json_mapping(eval_summary_json or None, label="eval_summary_json")
+        if repo_type == "dataset":
+            pre_ds = run_dataset_upload_local_dryrun(
+                target=target,
+                repo_id=repo_id or None,
+                train_path=train_path or None,
+                eval_path=eval_path or None,
+                private=eff_private,
+                confirm_public_flip=confirm_public_flip,
+                modal_profile=eff_profile,
+            )
+            if not execute_upload and not remote_dry_run:
+                sys.stdout.write(canonical_json_bytes(pre_ds).decode("utf-8"))
+                return
+            if execute_upload:
+                require_ok(
+                    bool(_UPLOAD_SECRETS),
+                    "ERR_HF_TOKEN_MISSING",
+                    "live --execute-upload requires HALO_MODAL_HF_SECRET_NAME or local HF_TOKEN/HUGGING_FACE_HUB_TOKEN",
+                )
+            eff_dry = not execute_upload
+            res_ds = upload_dataset_to_hf.remote(
+                target=target,
+                repo_id=str(pre_ds["upload_spec"]["repo_id"]),
+                train_path=str(pre_ds["upload_spec"]["train_path"]),
+                eval_path=str(pre_ds["upload_spec"]["eval_path"]),
+                private=eff_private,
+                confirm_public_flip=confirm_public_flip,
+                dry_run=eff_dry,
+                execute_upload=execute_upload,
+                commit_message=commit_message,
+            )
+            sys.stdout.write(canonical_json_bytes(res_ds).decode("utf-8"))
+            return
+
+        eff_eval_path = _resolve_eval_report_path_arg(eval_report_path or None, eval_summary_json or None)
+        eval_override = _load_optional_json_mapping(eff_eval_path, label="eval_report_path")
         tm_override = _load_optional_json_mapping(training_metrics_json or None, label="training_metrics_json")
         pre = run_upload_local_dryrun(
             target=target,
@@ -2741,11 +3532,14 @@ if _modal is not None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Fail-closed Modal-to-HF Private LoRA Publisher (default: $0.00 --dry-run, --private=True, WEIGHTS=0 locally)."
+        description="Fail-closed Modal-to-HF Private LoRA & Dataset Publisher (default: $0.00 --dry-run, --private=True, WEIGHTS=0 locally)."
     )
     parser.add_argument("--target", choices=sorted(UPLOAD_TARGETS), default="flagship1")
+    parser.add_argument("--repo-type", choices=("model", "dataset"), default="model", help="HF repo type: model (LoRA adapter, default) or dataset (Offline-GRPO splits + dataset card).")
     parser.add_argument("--repo-id", type=str, default=None, help="Target HF repo under ahrazzle/<name>.")
     parser.add_argument("--checkpoint-path", type=str, default=None, help="Checkpoint path on Modal volume /opti_vol/...")
+    parser.add_argument("--train-path", type=str, default=None, help="Dataset train JSONL path (when --repo-type dataset).")
+    parser.add_argument("--eval-path", type=str, default=None, help="Dataset eval JSONL path (when --repo-type dataset).")
     priv_grp = parser.add_mutually_exclusive_group()
     priv_grp.add_argument("--private", dest="private", action="store_true", default=True, help="Keep HF repo private (default True).")
     priv_grp.add_argument("--public", dest="private", action="store_false", help="Publish public HF repo (requires --confirm-public-flip).")
@@ -2754,6 +3548,7 @@ def main(argv: list[str] | None = None) -> int:
     mode_grp.add_argument("--dry-run", action="store_true", default=True, help="$0 local preflight only (default).")
     mode_grp.add_argument("--execute-upload", action="store_true", help="Execute live Modal->HF upload (requires `modal run`).")
     parser.add_argument("--commit-message", type=str, default=None)
+    parser.add_argument("--eval-report-path", type=str, default=None, help="Optional verified eval_report.json path (alias of --eval-summary-json).")
     parser.add_argument("--eval-summary-json", type=str, default=None, help="Optional verified eval_report.json / summary JSON path.")
     parser.add_argument("--training-metrics-json", type=str, default=None, help="Optional verified training metrics JSON path.")
     parser.add_argument("--modal-profile", type=str, default=DEFAULT_MODAL_PROFILE)
@@ -2761,23 +3556,36 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         eff_profile = validate_modal_profile(args.modal_profile, env_map=os.environ)
-        eval_override = _load_optional_json_mapping(args.eval_summary_json, label="eval_summary_json")
-        tm_override = _load_optional_json_mapping(args.training_metrics_json, label="training_metrics_json")
-        pre = run_upload_local_dryrun(
-            target=args.target,
-            repo_id=args.repo_id,
-            checkpoint_path=args.checkpoint_path,
-            private=bool(args.private),
-            confirm_public_flip=bool(args.confirm_public_flip),
-            modal_profile=eff_profile,
-            eval_summary_override=eval_override,
-            training_metrics_override=tm_override,
-        )
+        if args.repo_type == "dataset":
+            pre = run_dataset_upload_local_dryrun(
+                target=args.target,
+                repo_id=args.repo_id,
+                train_path=args.train_path,
+                eval_path=args.eval_path,
+                private=bool(args.private),
+                confirm_public_flip=bool(args.confirm_public_flip),
+                modal_profile=eff_profile,
+            )
+        else:
+            eff_eval_path = _resolve_eval_report_path_arg(args.eval_report_path, args.eval_summary_json)
+            eval_override = _load_optional_json_mapping(eff_eval_path, label="eval_report_path")
+            tm_override = _load_optional_json_mapping(args.training_metrics_json, label="training_metrics_json")
+            pre = run_upload_local_dryrun(
+                target=args.target,
+                repo_id=args.repo_id,
+                checkpoint_path=args.checkpoint_path,
+                private=bool(args.private),
+                confirm_public_flip=bool(args.confirm_public_flip),
+                modal_profile=eff_profile,
+                eval_summary_override=eval_override,
+                training_metrics_override=tm_override,
+            )
     except OrthTriadError as exc:
         sys.stdout.write(json.dumps({"overall_pass": False, "error_code": exc.code, "error_message": exc.message}, sort_keys=True) + "\n")
         return 1
 
     if args.execute_upload:
+        repo_flag = " --repo-type dataset" if args.repo_type == "dataset" else ""
         sys.stdout.write(
             json.dumps(
                 {
@@ -2785,8 +3593,8 @@ def main(argv: list[str] | None = None) -> int:
                     "error_code": "ERR_USE_MODAL_RUN_FOR_UPLOAD",
                     "error_message": (
                         f"use `MODAL_PROFILE={eff_profile} modal --profile {eff_profile} run "
-                        f"scripts/modal_halo_hf_upload.py --target {args.target} --execute-upload` "
-                        "so weights stream directly from Modal wc-opti-cache to HF (WEIGHTS=0 locally)"
+                        f"scripts/modal_halo_hf_upload.py --target {args.target}{repo_flag} --execute-upload` "
+                        "so artifacts stream directly from Modal volumes to HF (WEIGHTS=0 locally)"
                     ),
                 },
                 sort_keys=True,

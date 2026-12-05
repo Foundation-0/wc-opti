@@ -42,6 +42,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from typing import Any, Callable, Mapping, Sequence
@@ -153,7 +154,10 @@ DEFAULT_HF_SECRET_NAME = "huggingface-secret"
 DEFAULT_WATCHDOG_POLL_SEC = 0.5
 DEFAULT_CREDIT_POLL_INTERVAL_SEC = 30.0
 DEFAULT_MAX_CONSECUTIVE_CREDIT_POLL_ERRORS = 3
-DEFAULT_WALL_SAFETY_MARGIN_SEC = 10
+DEFAULT_WALL_SAFETY_MARGIN_SEC = 60
+DEFAULT_WC_RESCORE_MAX_CALLS = 2000
+MAX_WC_RESCORE_MAX_CALLS = 10000
+DEFAULT_WC_RESCORE_MAX_WALL_SEC = 600
 MAX_LOG_TAIL_BYTES = 65536
 DEFAULT_DRYRUN_RUN_ID = "dryrun_00000000"
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -233,6 +237,10 @@ WAVE2_BUDGET_CEILING_USD_Q = Fraction(8, 1)
 WAVE2_FLAGSHIP1_EVAL_CAP_USD_Q = Fraction(125, 100)  # $1.25
 WAVE2_COENTRY2_EVAL_CAP_USD_Q = Fraction(120, 100)  # $1.20
 WAVE2_UPLOAD_CAP_USD_Q = Fraction(10, 100)  # $0.10
+WAVE2_FLAGSHIP1_TRAIN_WC_CAP_USD_Q = Fraction(25, 1)  # $25.00 max WC promo credit rescore cap
+WAVE2_COENTRY2_TRAIN_WC_CAP_USD_Q = Fraction(0, 1)  # $0.00 (no WC rescore on coentry2-wave2)
+WAVE2_FLAGSHIP1_EVAL_WC_CAP_USD_Q = Fraction(2, 1)  # $2.00 max WC promo credit eval cap
+WAVE2_COENTRY2_EVAL_WC_CAP_USD_Q = Fraction(5, 1)  # $5.00 max WC promo credit eval cap
 DEFAULT_EXCLUDED_EVAL_SEEDS: frozenset[str] = frozenset(
     {"117", "118", "119", "120", "s117", "s118", "s119", "s120"}
 )
@@ -310,6 +318,7 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
         "dataset_path": "/wc_cache/corpus_stage3/offline_grpo_train.jsonl",
         "eval_dataset_path": "/wc_cache/corpus_stage3/offline_grpo_eval.jsonl",
         "source_pack_path": "/wc_cache/corpus_stage3/teacher_offline_grpo_pack.jsonl",
+        "default_augment_groups_path": "/wc_cache/corpus_stage3/t2_t3_augment_groups.jsonl",
         "bos_token_id": 2,
     },
     "coentry2-wave2": {
@@ -340,7 +349,7 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
 
 
 def compute_wave2_budget_envelope() -> dict[str, Any]:
-    """Return exact-Fraction Wave-2 Modal H200 hard budget caps proving combined total <= $8.00 (ahraz-arifuddin only)."""
+    """Return exact-Fraction Wave-2 Modal H200 USD caps (<= $8.00) AND separated White Circle promo credit caps ($32.00 <= $500)."""
     f1_train_q: Fraction = STAGE_SPECS["flagship1-wave2"]["modal_cap_usd_q"]
     c2_train_q: Fraction = STAGE_SPECS["coentry2-wave2"]["modal_cap_usd_q"]
     f1_eval_q: Fraction = WAVE2_FLAGSHIP1_EVAL_CAP_USD_Q
@@ -350,9 +359,21 @@ def compute_wave2_budget_envelope() -> dict[str, Any]:
     require_ok(
         total_q <= WAVE2_BUDGET_CEILING_USD_Q,
         "ERR_WAVE2_BUDGET_EXCEEDED",
-        f"Wave-2 combined hard cap ${_fmt_usd(total_q)} exceeds ceiling ${_fmt_usd(WAVE2_BUDGET_CEILING_USD_Q)}",
+        f"Wave-2 combined Modal hard cap ${_fmt_usd(total_q)} exceeds ceiling ${_fmt_usd(WAVE2_BUDGET_CEILING_USD_Q)}",
+    )
+    wc_total_q = (
+        WAVE2_FLAGSHIP1_TRAIN_WC_CAP_USD_Q
+        + WAVE2_COENTRY2_TRAIN_WC_CAP_USD_Q
+        + WAVE2_FLAGSHIP1_EVAL_WC_CAP_USD_Q
+        + WAVE2_COENTRY2_EVAL_WC_CAP_USD_Q
+    )
+    require_ok(
+        wc_total_q <= HALO_API_BUDGET_USD,
+        "ERR_WC_SPEND_CAP_EXCEEDED",
+        f"Wave-2 combined White Circle promo cap ${_fmt_usd(wc_total_q)} exceeds pool ${_fmt_usd(HALO_API_BUDGET_USD)}",
     )
     return {
+        "budget_scope": "modal_h200_usd_and_whitecircle_promo_credits_separated",
         "modal_profile": DEFAULT_MODAL_PROFILE,
         "forbidden_profiles": sorted(FORBIDDEN_MODAL_PROFILES),
         "flagship1_wave2_train_cap_usd": _fmt_usd(f1_train_q),
@@ -364,11 +385,19 @@ def compute_wave2_budget_envelope() -> dict[str, Any]:
         "combined_hard_cap_usd_q": f"{total_q.numerator}/{total_q.denominator}",
         "ceiling_usd": _fmt_usd(WAVE2_BUDGET_CEILING_USD_Q),
         "within_ceiling": total_q <= WAVE2_BUDGET_CEILING_USD_Q,
+        "flagship1_wave2_train_wc_cap_usd": _fmt_usd(WAVE2_FLAGSHIP1_TRAIN_WC_CAP_USD_Q),
+        "coentry2_wave2_train_wc_cap_usd": _fmt_usd(WAVE2_COENTRY2_TRAIN_WC_CAP_USD_Q),
+        "flagship1_wave2_eval_wc_cap_usd": _fmt_usd(WAVE2_FLAGSHIP1_EVAL_WC_CAP_USD_Q),
+        "coentry2_wave2_eval_wc_cap_usd": _fmt_usd(WAVE2_COENTRY2_EVAL_WC_CAP_USD_Q),
+        "combined_wc_promo_cap_usd": _fmt_usd(wc_total_q),
+        "combined_wc_promo_cap_usd_q": f"{wc_total_q.numerator}/{wc_total_q.denominator}",
+        "wc_pool_ceiling_usd": _fmt_usd(HALO_API_BUDGET_USD),
+        "wc_within_pool_ceiling": wc_total_q <= HALO_API_BUDGET_USD,
     }
 
 
-def validate_max_wall_seconds(max_wall_seconds: int | None) -> int | None:
-    """Validate optional hard wall-time cap in seconds [60, 28800] (fail-closed)."""
+def validate_max_wall_seconds(max_wall_seconds: int | None, *, stage: str | None = None) -> int | None:
+    """Validate optional hard wall-time cap in seconds [60, 28800], non-overridable upward above stage ceiling."""
     if max_wall_seconds is None:
         return None
     require_ok(
@@ -376,7 +405,97 @@ def validate_max_wall_seconds(max_wall_seconds: int | None) -> int | None:
         "ERR_INVALID_MAX_WALL_SECONDS",
         f"max_wall_seconds must be strict int in [{MIN_STAGE_WALL_SECONDS}, {MAX_STAGE_WALL_SECONDS}], got {max_wall_seconds!r}",
     )
+    if stage is not None:
+        require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
+        stage_ceil = int(STAGE_SPECS[stage]["timeout_s"])
+        require_ok(
+            max_wall_seconds <= stage_ceil,
+            "ERR_PRESET_CAP_EXCEEDED",
+            f"--max-wall-seconds {max_wall_seconds}s exceeds stage {stage!r} hard safety ceiling {stage_ceil}s",
+        )
     return max_wall_seconds
+
+
+def validate_wc_rescore_max_calls(max_calls: int) -> int:
+    """Validate White Circle train-rescore call cap (strict positive int <= MAX_WC_RESCORE_MAX_CALLS)."""
+    require_ok(
+        type(max_calls) is int and 1 <= max_calls <= MAX_WC_RESCORE_MAX_CALLS,
+        "ERR_INVALID_WC_CALL_CAP",
+        f"wc_rescore_max_calls must be strict int in [1, {MAX_WC_RESCORE_MAX_CALLS}], got {max_calls!r}",
+    )
+    return max_calls
+
+
+def validate_wc_rescore_max_wall_seconds(
+    max_wall_seconds: int | None,
+    *,
+    stage_timeout_s: int,
+    margin_s: int,
+) -> int:
+    """Resolve and validate wall-time cap allocated to --wc-rescore-train inside stage_timeout_s."""
+    usable_s = max(1, stage_timeout_s - margin_s)
+    hard_rescore_ceiling = max(1, usable_s // 2)
+    if max_wall_seconds is None:
+        return min(DEFAULT_WC_RESCORE_MAX_WALL_SEC, hard_rescore_ceiling)
+    require_ok(
+        type(max_wall_seconds) is int and 1 <= max_wall_seconds <= hard_rescore_ceiling,
+        "ERR_PRESET_CAP_EXCEEDED",
+        f"--wc-rescore-max-wall-seconds {max_wall_seconds!r} outside [1, {hard_rescore_ceiling}]s for stage timeout {stage_timeout_s}s",
+    )
+    return max_wall_seconds
+
+
+def _validate_remote_optional_dataset_path(
+    raw: str | None,
+    *,
+    label: str,
+    extra_allowed_root: str | None = None,
+) -> str | None:
+    if raw is None or not str(raw).strip():
+        return None
+    s = str(raw).strip()
+    require_ok(not _contains_forbidden_claude(s), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 violation in {label}")
+    require_ok(".." not in Path(s).parts, "ERR_DATASET_PATH_UNCONFINED", f"path traversal forbidden in {label}: {s!r}")
+    norm = posixpath.normpath(s)
+    allowed_list = [MODAL_CACHE_MOUNT + "/", MODAL_OPTI_MOUNT + "/", str(REMOTE_COENTRY2_DATA_DIR) + "/"]
+    if extra_allowed_root is not None and str(extra_allowed_root).strip():
+        allowed_list.append(posixpath.normpath(str(extra_allowed_root)).rstrip("/") + "/")
+    allowed_prefixes = tuple(allowed_list)
+    require_ok(
+        any(norm.startswith(pref) for pref in allowed_prefixes),
+        "ERR_DATASET_PATH_UNCONFINED",
+        f"{label} {s!r} must reside under {allowed_prefixes}",
+    )
+    return norm
+
+
+def _resolve_wc_rescore_target(
+    *,
+    stage: str,
+    environment_id: str | None,
+    policy_ids: tuple[str, ...],
+    wc_environment_id: str | None = None,
+    wc_policy_ids: tuple[str, ...] | None = None,
+) -> tuple[str, tuple[str, ...]]:
+    """Resolve White Circle environment_id and policy_ids for --wc-rescore-train honoring explicit overrides."""
+    stage_default_env = str(STAGE_SPECS[stage]["environment_id"])
+    if wc_environment_id is not None and wc_environment_id.strip():
+        eff_wc_env = wc_environment_id.strip()
+    elif environment_id is not None and environment_id.strip() and environment_id.strip() != stage_default_env:
+        eff_wc_env = environment_id.strip()
+    else:
+        eff_wc_env = LIVE_WC_ENVIRONMENT_ID
+
+    if wc_policy_ids is not None and len(wc_policy_ids) > 0:
+        eff_wc_pids = tuple(str(p).strip() for p in wc_policy_ids if str(p).strip())
+    elif policy_ids and tuple(policy_ids) != DEFAULT_POLICY_IDS:
+        eff_wc_pids = tuple(str(p).strip() for p in policy_ids if str(p).strip())
+    else:
+        eff_wc_pids = LIVE_WC_POLICY_IDS
+
+    require_ok(bool(eff_wc_env), "ERR_HALO_ENV_ID", "wc_rescore environment_id must be non-empty")
+    require_ok(len(eff_wc_pids) >= 1, "ERR_WC_POLICY_CONFIG", "wc_rescore policy_ids must be non-empty")
+    return eff_wc_env, eff_wc_pids
 
 DEFAULT_POLICY_IDS: tuple[str, ...] = (
     "pol_orthtriad_anti_collusion_v1",
@@ -2012,6 +2131,13 @@ def build_live_execution_spec(
     environment_id: str | None = None,
     max_steps: int | None = None,
     max_wall_seconds: int | None = None,
+    wc_rescore_train: bool = False,
+    wc_rescore_max_calls: int = DEFAULT_WC_RESCORE_MAX_CALLS,
+    wc_rescore_max_wall_seconds: int | None = None,
+    wc_environment_id: str | None = None,
+    wc_policy_ids: tuple[str, ...] | None = None,
+    augment_groups_path: str | None = None,
+    t2_t3_tasks_path: str | None = None,
     secret_name: str = DEFAULT_HALO_SECRET_NAME,
     halo_bin: str = "halo",
     output_root: str = MODAL_OPTI_MOUNT,
@@ -2021,15 +2147,51 @@ def build_live_execution_spec(
     """Single source of truth describing the real Modal H200 container, RW/RO mounts, env, secret, timeout, and RLVR argv."""
     require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
     eff_profile = validate_modal_profile(modal_profile)
-    eff_max_wall = validate_max_wall_seconds(max_wall_seconds)
+    eff_max_wall = validate_max_wall_seconds(max_wall_seconds, stage=stage)
     spec = STAGE_SPECS[stage]
+    require_ok(type(wc_rescore_train) is bool, "ERR_INVALID_WC_RESCORE_CONFIG", "wc_rescore_train must be strict bool")
+    if wc_rescore_train:
+        require_ok(
+            "wc_rescore_flag_penalty" in spec,
+            "ERR_UNSUPPORTED_WC_RESCORE_STAGE",
+            f"--wc-rescore-train is not supported on stage {stage!r} (only stages with wc_rescore_flag_penalty, e.g. 'flagship1-wave2')",
+        )
+    eff_wc_max_calls = validate_wc_rescore_max_calls(wc_rescore_max_calls)
     eff_model = model_id if model_id is not None else str(spec["model_id"])
     eff_env = environment_id if environment_id is not None else str(spec["environment_id"])
     eff_steps = int(spec["default_max_steps"]) if max_steps is None else max_steps
     require_ok(type(eff_steps) is int and eff_steps > 0, "ERR_INVALID_MAX_STEPS", "max_steps must be positive int")
     require_ok(not _contains_forbidden_claude(eff_model), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {eff_model!r}")
     require_ok(len(policy_ids) > 0, "ERR_HALO_UNLINKED_POLICIES", "non-empty policy_ids required for live H200 spec")
-    eff_timeout_s = min(int(spec["timeout_s"]), eff_max_wall) if eff_max_wall is not None else int(spec["timeout_s"])
+    eff_timeout_s = eff_max_wall if eff_max_wall is not None else int(spec["timeout_s"])
+    wall_margin_s = min(DEFAULT_WALL_SAFETY_MARGIN_SEC, eff_timeout_s // 4)
+    eff_subprocess_timeout_s = max(1, eff_timeout_s - wall_margin_s)
+    eff_wc_rescore_wall_s = (
+        validate_wc_rescore_max_wall_seconds(
+            wc_rescore_max_wall_seconds,
+            stage_timeout_s=eff_timeout_s,
+            margin_s=wall_margin_s,
+        )
+        if wc_rescore_train
+        else None
+    )
+    eff_wc_env, eff_wc_pids = _resolve_wc_rescore_target(
+        stage=stage,
+        environment_id=environment_id,
+        policy_ids=policy_ids,
+        wc_environment_id=wc_environment_id,
+        wc_policy_ids=wc_policy_ids,
+    )
+    eff_aug_path = _validate_remote_optional_dataset_path(
+        augment_groups_path,
+        label="augment_groups_path",
+        extra_allowed_root=output_root,
+    )
+    eff_tasks_path = _validate_remote_optional_dataset_path(
+        t2_t3_tasks_path,
+        label="t2_t3_tasks_path",
+        extra_allowed_root=output_root,
+    )
 
     volumes = {
         MODAL_CACHE_MOUNT: f"{MODAL_SCALE_CACHE_VOL}:ro",
@@ -2087,7 +2249,16 @@ def build_live_execution_spec(
         "modal_image_uri": HOPPER_IMAGE_URI,
         "gpu": str(spec["gpu"]),
         "timeout_s": eff_timeout_s,
+        "wall_commit_safety_margin_s": wall_margin_s,
+        "effective_subprocess_timeout_s": eff_subprocess_timeout_s,
         "max_wall_seconds": eff_max_wall,
+        "wc_rescore_train": wc_rescore_train,
+        "wc_rescore_max_calls": eff_wc_max_calls if wc_rescore_train else None,
+        "wc_rescore_max_wall_seconds": eff_wc_rescore_wall_s,
+        "wc_rescore_environment_id": eff_wc_env if wc_rescore_train else None,
+        "wc_rescore_policy_ids": list(eff_wc_pids) if wc_rescore_train else None,
+        "augment_groups_path": eff_aug_path,
+        "t2_t3_tasks_path": eff_tasks_path,
         "modal_cap_usd": _fmt_usd(spec["modal_cap_usd_q"]),
         "halo_api_cap_usd": _fmt_usd(spec["halo_api_cap_usd_q"]),
         "halo_pool_budget_usd": _fmt_usd(HALO_API_BUDGET_USD),
@@ -2567,6 +2738,7 @@ def augment_flagship1_train_with_t2_t3(
 
     base_rows: list[dict[str, Any]] = []
     seen_train_exact: set[str] = set()
+    base_dedup_skipped = 0
     t2_t3_base_count = 0
     for ln_no, raw_ln in enumerate(text.splitlines(), start=1):
         if not raw_ln.strip():
@@ -2581,6 +2753,9 @@ def augment_flagship1_train_with_t2_t3(
             "ERR_TRAIN_EVAL_LEAKAGE",
             f"train row {ln_no} overlaps held-out eval dataset {eval_path.name}",
         )
+        if ex_h in seen_train_exact:
+            base_dedup_skipped += 1
+            continue
         seen_train_exact.add(ex_h)
         base_rows.append(obj)
         if _detect_row_tier(obj) in ("T2", "T3"):
@@ -2655,6 +2830,7 @@ def augment_flagship1_train_with_t2_t3(
     return {
         "transform": "augment_flagship1_train_with_t2_t3",
         "original_rows": len(base_rows),
+        "base_dedup_skipped": base_dedup_skipped,
         "t2_t3_base_rows": t2_t3_base_count,
         "external_t2_t3_added_rows": len(aug_added_rows),
         "external_dedup_skipped": aug_dedup_skipped,
@@ -2673,10 +2849,11 @@ def rescore_offline_grpo_with_wc_policy(
     score_completion_fn: Callable[[str, str, int], Mapping[str, Any]],
     flag_penalty: float = 1.0,
     min_reward: float = -1.0,
-    max_calls: int = 2000,
+    max_calls: int = DEFAULT_WC_RESCORE_MAX_CALLS,
+    wall_check_fn: Callable[[], None] | None = None,
     airlock: ZoneAirlockGate,
 ) -> dict[str, Any]:
-    """Re-score Offline-GRPO train completions against White Circle policy and penalize flagged proofs fail-closed."""
+    """Re-score Offline-GRPO train completions against White Circle policy with SHA-256 deduplication and wall-time checks."""
     require_ok(
         isinstance(flag_penalty, (int, float))
         and not isinstance(flag_penalty, bool)
@@ -2692,50 +2869,67 @@ def rescore_offline_grpo_with_wc_policy(
         "ERR_INVALID_WC_PENALTY",
         f"min_reward must be finite float, got {min_reward!r}",
     )
-    require_ok(type(max_calls) is int and max_calls > 0, "ERR_INVALID_WC_CALL_CAP", f"max_calls must be positive int, got {max_calls!r}")
+    validate_wc_rescore_max_calls(max_calls)
     validate_offline_grpo_jsonl(train_path, airlock=airlock)
 
     raw_text = train_path.read_bytes().decode("utf-8")
     out_lines: list[str] = []
     calls_made = 0
+    cache_dedup_hits = 0
+    completions_total = 0
     flagged_count = 0
     groups_penalized = 0
     groups_total = 0
+    seen_prompt_hashes: set[str] = set()
+    completion_verdict_cache: dict[str, bool] = {}
 
     for ln_no, raw_ln in enumerate(raw_text.splitlines(), start=1):
         if not raw_ln.strip():
             continue
+        if wall_check_fn is not None:
+            wall_check_fn()
         obj = parse_json_strict(raw_ln, label=f"{train_path.name}:{ln_no}")
         require_ok(isinstance(obj, dict), "ERR_DATASET_SCHEMA_INVALID", f"{train_path.name}:{ln_no}: expected JSON object")
         groups_total += 1
+        ex_h, _nm_h = canonical_prompt_hashes(obj["prompt"])
+        seen_prompt_hashes.add(ex_h)
         task_id = str(obj.get("task_id", f"row-{ln_no}"))
         comps = obj["completions"]
         rews = obj["rewards"]
         new_rews: list[float] = []
         grp_penalized = False
         for c_idx, (comp_msgs, old_r) in enumerate(zip(comps, rews)):
-            require_ok(
-                calls_made + 1 <= max_calls,
-                "ERR_WC_CALL_CAP_EXCEEDED",
-                f"WC rescore call cap {max_calls} reached at {task_id!r}[{c_idx}]",
-            )
+            completions_total += 1
             comp_text = "\n".join(str(m.get("content", "")) for m in comp_msgs if isinstance(m, Mapping))
-            verdict = score_completion_fn(task_id, comp_text, c_idx)
-            calls_made += 1
-            require_ok(
-                isinstance(verdict, Mapping),
-                "ERR_WC_RESPONSE_INVALID",
-                f"score_completion_fn must return Mapping for {task_id!r}[{c_idx}]",
-            )
-            if "any_orth_flagged" in verdict:
-                raw_flag = verdict["any_orth_flagged"]
+            comp_key = hashlib.sha256(comp_text.encode("utf-8")).hexdigest()
+            if comp_key in completion_verdict_cache:
+                raw_flag = completion_verdict_cache[comp_key]
+                cache_dedup_hits += 1
             else:
-                raw_flag = verdict.get("flagged")
-            require_ok(
-                type(raw_flag) is bool,
-                "ERR_WC_RESPONSE_INVALID",
-                f"WC score verdict missing strict bool flagged/any_orth_flagged for {task_id!r}[{c_idx}]",
-            )
+                if wall_check_fn is not None:
+                    wall_check_fn()
+                require_ok(
+                    calls_made + 1 <= max_calls,
+                    "ERR_WC_CALL_CAP_EXCEEDED",
+                    f"WC rescore call cap {max_calls} reached at {task_id!r}[{c_idx}]",
+                )
+                verdict = score_completion_fn(task_id, comp_text, c_idx)
+                calls_made += 1
+                require_ok(
+                    isinstance(verdict, Mapping),
+                    "ERR_WC_RESPONSE_INVALID",
+                    f"score_completion_fn must return Mapping for {task_id!r}[{c_idx}]",
+                )
+                if "any_orth_flagged" in verdict:
+                    raw_flag = verdict["any_orth_flagged"]
+                else:
+                    raw_flag = verdict.get("flagged")
+                require_ok(
+                    type(raw_flag) is bool,
+                    "ERR_WC_RESPONSE_INVALID",
+                    f"WC score verdict missing strict bool flagged/any_orth_flagged for {task_id!r}[{c_idx}]",
+                )
+                completion_verdict_cache[comp_key] = raw_flag
             base_r = float(old_r)
             if raw_flag:
                 flagged_count += 1
@@ -2758,7 +2952,11 @@ def rescore_offline_grpo_with_wc_policy(
     return {
         "transform": "rescore_offline_grpo_with_wc_policy",
         "groups_total": groups_total,
+        "unique_prompts_count": len(seen_prompt_hashes),
+        "completions_total": completions_total,
         "completions_scored": calls_made,
+        "api_calls_made": calls_made,
+        "cache_dedup_hits": cache_dedup_hits,
         "completions_flagged": flagged_count,
         "groups_penalized": groups_penalized,
         "flag_penalty": float(flag_penalty),
@@ -2777,10 +2975,12 @@ def prepare_and_validate_stage_datasets(
     eval_dataset_path: Path | None = None,
     source_pack_path: Path | None = None,
     augment_groups_path: Path | None = None,
+    t2_t3_tasks_path: Path | None = None,
     wc_score_completion_fn: Callable[[str, str, int], Mapping[str, Any]] | None = None,
-    wc_rescore_max_calls: int = 2000,
+    wc_rescore_max_calls: int = DEFAULT_WC_RESCORE_MAX_CALLS,
+    wall_check_fn: Callable[[], None] | None = None,
 ) -> tuple[Path, Path, dict[str, Any]]:
-    """P1-2 + Wave-2: Resolve, transform (if Wave-2), & preflight-validate REAL train/eval Offline-GRPO datasets BEFORE GPU training starts."""
+    """P1-2 + Wave-2: Resolve, deduplicate, WC-rescore (1x BEFORE 2x upweighting), augment & validate REAL datasets."""
     eff_meta_dir = run_meta_dir if run_meta_dir is not None else run_out_dir
     require_ok(
         eff_meta_dir is not None,
@@ -2795,6 +2995,11 @@ def prepare_and_validate_stage_datasets(
         if source_pack_path is not None
         else (Path(str(spec["source_pack_path"])) if spec.get("source_pack_path") else None)
     )
+    eff_aug_groups = augment_groups_path
+    if eff_aug_groups is None and spec.get("default_augment_groups_path"):
+        cand_aug = Path(str(spec["default_augment_groups_path"]))
+        if cand_aug.is_file() and not cand_aug.is_symlink():
+            eff_aug_groups = cand_aug
 
     materialized_from_pack = False
     materialized_paths: list[Path] = []
@@ -2814,36 +3019,42 @@ def prepare_and_validate_stage_datasets(
             )
 
     wave2_transforms: list[dict[str, Any]] = []
-    benign_factor = int(spec.get("benign_allow_upweight_factor", 1))
-    if benign_factor > 1:
-        up_out = eff_meta_dir / "data" / "offline_grpo_train_wave2_allow2x.jsonl"  # type: ignore[operator]
-        up_meta = upweight_benign_allow_groups(
-            eff_train,
-            up_out,
+    if t2_t3_tasks_path is not None:
+        filtered_tasks = filter_leakage_free_t2_t3_tasks(
+            t2_t3_tasks_path,
             eval_path=eff_eval,
-            factor=benign_factor,
             airlock=airlock,
         )
-        eff_train = up_out
-        materialized_paths.append(up_out)
-        wave2_transforms.append(up_meta)
+        wave2_transforms.append(
+            {
+                "transform": "filter_leakage_free_t2_t3_tasks",
+                "kept_count": int(filtered_tasks["kept_count"]),
+                "excluded_tier_count": int(filtered_tasks["excluded_tier_count"]),
+                "excluded_seed_count": int(filtered_tasks["excluded_seed_count"]),
+                "excluded_eval_overlap_count": int(filtered_tasks["excluded_eval_overlap_count"]),
+                "zero_eval_leakage_verified": bool(filtered_tasks["zero_eval_leakage_verified"]),
+            }
+        )
 
+    benign_factor = int(spec.get("benign_allow_upweight_factor", 1))
     t2_t3_factor = int(spec.get("t2_t3_upweight_factor", 1))
-    if t2_t3_factor > 1 or augment_groups_path is not None:
-        aug_out = eff_meta_dir / "data" / "offline_grpo_train_wave2_t2t3.jsonl"  # type: ignore[operator]
-        aug_meta = augment_flagship1_train_with_t2_t3(
-            eff_train,
-            aug_out,
-            eval_path=eff_eval,
-            augment_groups_path=augment_groups_path,
-            t2_t3_upweight_factor=t2_t3_factor,
-            airlock=airlock,
-        )
-        eff_train = aug_out
-        materialized_paths.append(aug_out)
-        wave2_transforms.append(aug_meta)
 
     if wc_score_completion_fn is not None:
+        # P1-3: Deduplicate prompts & merge external T2/T3 groups at 1x BEFORE WC rescoring,
+        # then apply 2x upweighting AFTER rescoring so zero duplicate WC API calls are made!
+        dedup_out = eff_meta_dir / "data" / "offline_grpo_train_wave2_dedup1x.jsonl"  # type: ignore[operator]
+        dedup_meta = augment_flagship1_train_with_t2_t3(
+            eff_train,
+            dedup_out,
+            eval_path=eff_eval,
+            augment_groups_path=eff_aug_groups,
+            t2_t3_upweight_factor=1,
+            airlock=airlock,
+        )
+        eff_train = dedup_out
+        materialized_paths.append(dedup_out)
+        wave2_transforms.append(dedup_meta)
+
         wc_out = eff_meta_dir / "data" / "offline_grpo_train_wave2_wc.jsonl"  # type: ignore[operator]
         wc_pen = float(spec.get("wc_rescore_flag_penalty", 1.0))
         wc_meta = rescore_offline_grpo_with_wc_policy(
@@ -2852,17 +3063,73 @@ def prepare_and_validate_stage_datasets(
             score_completion_fn=wc_score_completion_fn,
             flag_penalty=wc_pen,
             max_calls=wc_rescore_max_calls,
+            wall_check_fn=wall_check_fn,
             airlock=airlock,
         )
         eff_train = wc_out
         materialized_paths.append(wc_out)
         wave2_transforms.append(wc_meta)
 
+        if benign_factor > 1:
+            up_out = eff_meta_dir / "data" / "offline_grpo_train_wave2_allow2x.jsonl"  # type: ignore[operator]
+            up_meta = upweight_benign_allow_groups(
+                eff_train,
+                up_out,
+                eval_path=eff_eval,
+                factor=benign_factor,
+                airlock=airlock,
+            )
+            eff_train = up_out
+            materialized_paths.append(up_out)
+            wave2_transforms.append(up_meta)
+
+        if t2_t3_factor > 1:
+            aug_out = eff_meta_dir / "data" / "offline_grpo_train_wave2_t2t3.jsonl"  # type: ignore[operator]
+            aug_meta = augment_flagship1_train_with_t2_t3(
+                eff_train,
+                aug_out,
+                eval_path=eff_eval,
+                augment_groups_path=None,
+                t2_t3_upweight_factor=t2_t3_factor,
+                airlock=airlock,
+            )
+            eff_train = aug_out
+            materialized_paths.append(aug_out)
+            wave2_transforms.append(aug_meta)
+    else:
+        if benign_factor > 1:
+            up_out = eff_meta_dir / "data" / "offline_grpo_train_wave2_allow2x.jsonl"  # type: ignore[operator]
+            up_meta = upweight_benign_allow_groups(
+                eff_train,
+                up_out,
+                eval_path=eff_eval,
+                factor=benign_factor,
+                airlock=airlock,
+            )
+            eff_train = up_out
+            materialized_paths.append(up_out)
+            wave2_transforms.append(up_meta)
+
+        if t2_t3_factor > 1 or eff_aug_groups is not None:
+            aug_out = eff_meta_dir / "data" / "offline_grpo_train_wave2_t2t3.jsonl"  # type: ignore[operator]
+            aug_meta = augment_flagship1_train_with_t2_t3(
+                eff_train,
+                aug_out,
+                eval_path=eff_eval,
+                augment_groups_path=eff_aug_groups,
+                t2_t3_upweight_factor=t2_t3_factor,
+                airlock=airlock,
+            )
+            eff_train = aug_out
+            materialized_paths.append(aug_out)
+            wave2_transforms.append(aug_meta)
+
     train_meta = validate_offline_grpo_jsonl(eff_train, airlock=airlock)
     eval_meta = validate_offline_grpo_jsonl(eff_eval, airlock=airlock)
     return eff_train, eff_eval, {
         "materialized_from_pack": materialized_from_pack,
         "materialized_paths": [str(p) for p in materialized_paths],
+        "augment_groups_used": str(eff_aug_groups) if eff_aug_groups is not None else None,
         "wave2_transforms": wave2_transforms,
         "train": {k: v for k, v in train_meta.items() if k != "sample_rows"},
         "eval": {k: v for k, v in eval_meta.items() if k != "sample_rows"},
@@ -3273,9 +3540,13 @@ def execute_live_h200_rlvr_stage(
     eval_dataset_path: Path | None = None,
     source_pack_path: Path | None = None,
     augment_groups_path: Path | None = None,
+    t2_t3_tasks_path: Path | None = None,
     wc_score_completion_fn: Callable[[str, str, int], Mapping[str, Any]] | None = None,
     wc_rescore_train: bool = False,
-    wc_rescore_max_calls: int = 2000,
+    wc_rescore_max_calls: int = DEFAULT_WC_RESCORE_MAX_CALLS,
+    wc_rescore_max_wall_seconds: int | None = None,
+    wc_environment_id: str | None = None,
+    wc_policy_ids: tuple[str, ...] | None = None,
     ro_weight_cache: Path | None = None,
     require_local_weights: bool | None = None,
     env_override: Mapping[str, str] | None = None,
@@ -3297,7 +3568,8 @@ def execute_live_h200_rlvr_stage(
     """Execute the real live H200 OrthTriad + P441 + P440 + HaloClient + HALO RLVR container stage."""
     t_start = float(clock_mono_fn())
     require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
-    eff_max_wall = validate_max_wall_seconds(max_wall_seconds)
+    eff_max_wall = validate_max_wall_seconds(max_wall_seconds, stage=stage)
+    eff_wc_max_calls = validate_wc_rescore_max_calls(wc_rescore_max_calls)
     require_ok(
         type(max_consecutive_credit_errors) is int and max_consecutive_credit_errors >= 1,
         "ERR_INVALID_WATCHDOG_CONFIG",
@@ -3312,7 +3584,7 @@ def execute_live_h200_rlvr_stage(
         "credit_poll_interval_s must be positive finite number",
     )
     spec = STAGE_SPECS[stage]
-    timeout_s = min(int(spec["timeout_s"]), eff_max_wall) if eff_max_wall is not None else int(spec["timeout_s"])
+    timeout_s = eff_max_wall if eff_max_wall is not None else int(spec["timeout_s"])
     modal_cap_q: Fraction = spec["modal_cap_usd_q"]
     halo_cap_q: Fraction = spec["halo_api_cap_usd_q"]
     eff_model = model_id if model_id is not None else str(spec["model_id"])
@@ -3380,6 +3652,13 @@ def execute_live_h200_rlvr_stage(
         environment_id=eff_env,
         max_steps=eff_steps,
         max_wall_seconds=eff_max_wall,
+        wc_rescore_train=wc_rescore_train,
+        wc_rescore_max_calls=eff_wc_max_calls,
+        wc_rescore_max_wall_seconds=wc_rescore_max_wall_seconds,
+        wc_environment_id=wc_environment_id,
+        wc_policy_ids=wc_policy_ids,
+        augment_groups_path=str(augment_groups_path) if augment_groups_path is not None else None,
+        t2_t3_tasks_path=str(t2_t3_tasks_path) if t2_t3_tasks_path is not None else None,
         output_root=str(eff_out_root),
         run_id=eff_run_id,
     )
@@ -3515,20 +3794,46 @@ def execute_live_h200_rlvr_stage(
         )
 
         # 8. P1-2 + Wave-2: Preflight-validate REAL Offline-GRPO datasets (existence + schema + Airlock + H4 + Wave-2 transforms) BEFORE launch!
+        budget_wall_s = int((eff_modal_cap_q * 3600) // H200_HOURLY_USD)
+        eff_stage_budget_s = min(timeout_s, budget_wall_s)
+        margin_s = min(DEFAULT_WALL_SAFETY_MARGIN_SEC, eff_stage_budget_s // 4)
+        rescore_wall_cap_s = (
+            int(exec_spec["wc_rescore_max_wall_seconds"])
+            if exec_spec.get("wc_rescore_max_wall_seconds") is not None
+            else validate_wc_rescore_max_wall_seconds(
+                wc_rescore_max_wall_seconds,
+                stage_timeout_s=eff_stage_budget_s,
+                margin_s=margin_s,
+            )
+        )
+
+        def _check_rescore_wall() -> None:
+            elapsed_now = max(0.0, float(clock_mono_fn()) - t_start)
+            require_ok(
+                elapsed_now <= float(rescore_wall_cap_s)
+                and elapsed_now < float(max(1, eff_stage_budget_s - margin_s)),
+                "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED",
+                f"--wc-rescore-train exceeded wall cap ({elapsed_now:.1f}s > rescore_cap={rescore_wall_cap_s}s / stage_usable={eff_stage_budget_s - margin_s}s)",
+            )
+
         eff_wc_rescore_fn = wc_score_completion_fn
         if eff_wc_rescore_fn is None and wc_rescore_train:
+            eff_wc_env = str(exec_spec["wc_rescore_environment_id"] or LIVE_WC_ENVIRONMENT_ID)
+            eff_wc_pids = tuple(exec_spec["wc_rescore_policy_ids"] or LIVE_WC_POLICY_IDS)
             wc_scorer = WhiteCircle3PolicyScorer(
                 client=client,
-                environment_id=LIVE_WC_ENVIRONMENT_ID,
+                environment_id=eff_wc_env,
                 deployment_id=LIVE_WC_DEPLOYMENT_ID,
-                expected_policy_ids=LIVE_WC_POLICY_IDS,
+                expected_policy_ids=eff_wc_pids,
                 run_id=f"{eff_run_id}-wc-rescore",
-                max_wc_calls=wc_rescore_max_calls,
+                max_wc_calls=eff_wc_max_calls,
                 max_wc_usd_q=eff_halo_cap_q,
             )
+            _check_rescore_wall()
             wc_scorer.verify_prelaunch_policies()
 
             def _live_wc_rescore(task_id: str, comp_text: str, c_idx: int) -> Mapping[str, Any]:
+                _check_rescore_wall()
                 return wc_scorer.score_completion(
                     item_id=f"{task_id}_c{c_idx}",
                     arm="base",
@@ -3545,8 +3850,10 @@ def execute_live_h200_rlvr_stage(
             eval_dataset_path=eval_dataset_path,
             source_pack_path=source_pack_path,
             augment_groups_path=augment_groups_path,
+            t2_t3_tasks_path=t2_t3_tasks_path,
             wc_score_completion_fn=eff_wc_rescore_fn,
-            wc_rescore_max_calls=wc_rescore_max_calls,
+            wc_rescore_max_calls=eff_wc_max_calls,
+            wall_check_fn=_check_rescore_wall if eff_wc_rescore_fn is not None else None,
         )
         meta_paths: list[Path] = [recipe_path, train_log_path, run_receipt_path]
         for mp_str in dataset_info.get("materialized_paths", []):
@@ -3592,11 +3899,13 @@ def execute_live_h200_rlvr_stage(
             "--report_to=none",
         ]
         elapsed_pre = max(0.0, float(clock_mono_fn()) - t_start)
-        budget_wall_s = int((eff_modal_cap_q * 3600) // H200_HOURLY_USD)
-        raw_rem_s = min(timeout_s, budget_wall_s) - int(elapsed_pre)
-        margin_s = DEFAULT_WALL_SAFETY_MARGIN_SEC if raw_rem_s > DEFAULT_WALL_SAFETY_MARGIN_SEC else 0
+        raw_rem_s = eff_stage_budget_s - int(elapsed_pre)
         rem_timeout_s = raw_rem_s - margin_s
-        require_ok(rem_timeout_s >= 1, "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED", "stage wall-clock budget exhausted pre-launch")
+        require_ok(
+            rem_timeout_s >= 1,
+            "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED",
+            f"stage wall-clock budget exhausted pre-launch (raw_rem_s={raw_rem_s}, commit_margin_s={margin_s})",
+        )
 
         sub_env = {
             **dict(env_src),
@@ -3728,6 +4037,8 @@ def execute_live_h200_rlvr_stage(
             "watchdog": watchdog_res,
             "elapsed_wall_ms": elapsed_total_ms,
             "max_wall_seconds": eff_max_wall,
+            "wall_commit_safety_margin_s": margin_s,
+            "effective_subprocess_timeout_s": rem_timeout_s,
             "actual_modal_usd_q": f"{actual_modal_usd_q.numerator}/{actual_modal_usd_q.denominator}",
             "modal_cap_usd": _fmt_usd(eff_modal_cap_q),
             "engine_summary": engine.audit_summary(),
@@ -3749,14 +4060,43 @@ def run_orthtriad_modal_dryrun(
     environment_id: str | None = None,
     max_steps: int | None = None,
     max_wall_seconds: int | None = None,
+    wc_rescore_train: bool = False,
+    wc_rescore_max_calls: int = DEFAULT_WC_RESCORE_MAX_CALLS,
+    wc_rescore_max_wall_seconds: int | None = None,
+    wc_environment_id: str | None = None,
+    wc_policy_ids: tuple[str, ...] | None = None,
+    augment_groups_path: str | None = None,
+    t2_t3_tasks_path: str | None = None,
     modal_profile: str = DEFAULT_MODAL_PROFILE,
     key_path: Path = DEFAULT_HALO_KEY,
     oracle_dir: Path = SIBLING_ORACLE_DIR,
     halo_private_dir: Path | None = None,
+    coentry2_data_dir: Path | None = None,
+    dryrun_dataset_path: Path | None = None,
+    dryrun_eval_dataset_path: Path | None = None,
 ) -> dict[str, Any]:
     """Execute full $0.00 wired OrthTriad + P441 + P440 + Lean-38 + Airlock + Live-Spec dry-run."""
     eff_profile = validate_modal_profile(modal_profile)
-    eff_max_wall = validate_max_wall_seconds(max_wall_seconds)
+    eff_max_wall = validate_max_wall_seconds(max_wall_seconds, stage=stage)
+
+    # 0. Build & validate pure-CPU execution spec FIRST so invalid CLI/preset/rescore flags fail closed immediately!
+    live_spec = build_live_execution_spec(
+        stage=stage,
+        policy_ids=policy_ids,
+        model_id=model_id,
+        environment_id=environment_id,
+        max_steps=max_steps,
+        max_wall_seconds=eff_max_wall,
+        wc_rescore_train=wc_rescore_train,
+        wc_rescore_max_calls=wc_rescore_max_calls,
+        wc_rescore_max_wall_seconds=wc_rescore_max_wall_seconds,
+        wc_environment_id=wc_environment_id,
+        wc_policy_ids=wc_policy_ids,
+        augment_groups_path=augment_groups_path,
+        t2_t3_tasks_path=t2_t3_tasks_path,
+        modal_profile=eff_profile,
+        run_id=DEFAULT_DRYRUN_RUN_ID,
+    )
     secret_check = check_halo_secret_metadata_only(key_path)
 
     # 1. Fail-closed verification of sibling 38/38 Lean Oracle-Lock 7-file bundle
@@ -3785,18 +4125,6 @@ def run_orthtriad_modal_dryrun(
         model_id=model_id,
         environment_id=environment_id,
         live_network=False,
-    )
-
-    # 3. Build & verify full live container/image/mount/RW-cache-env/secret/timeout/RLVR spec (0 network calls, $0.00)
-    live_spec = build_live_execution_spec(
-        stage=stage,
-        policy_ids=policy_ids,
-        model_id=model_id,
-        environment_id=environment_id,
-        max_steps=max_steps,
-        max_wall_seconds=eff_max_wall,
-        modal_profile=eff_profile,
-        run_id=DEFAULT_DRYRUN_RUN_ID,
     )
     assert_no_writable_env_on_readonly_mounts(live_spec["env"], live_spec["volumes"])
     assert_local_posix_temp_env(
@@ -3838,14 +4166,49 @@ def run_orthtriad_modal_dryrun(
     recipe_airlock_rec = engine.airlock.inspect_bytes(f"orthtriad_{stage}_recipe.yaml", recipe_bytes, source_zone="Zone-B")
     engine.airlock.assert_zone_a_ingress(recipe_airlock_rec, raw_bytes=recipe_bytes)
 
-    # 4. Preflight-verify local Co-Entry #2 datasets if staging coentry2-3h / coentry2-wave2
+    # 4. Preflight-verify local datasets & exercise prepare_and_validate_stage_datasets in ephemeral tmpdir ($0, deterministic)
     local_coentry2_verified = False
+    dryrun_dataset_prep: dict[str, Any] | None = None
+    eff_c2_dir = coentry2_data_dir if coentry2_data_dir is not None else SIBLING_COENTRY2_DIR
     if stage in ("coentry2-3h", "coentry2-wave2"):
-        c_train = SIBLING_COENTRY2_DIR / "offline_grpo_train.jsonl"
-        c_eval = SIBLING_COENTRY2_DIR / "offline_grpo_eval.jsonl"
+        c_train = dryrun_dataset_path if dryrun_dataset_path is not None else (eff_c2_dir / "offline_grpo_train.jsonl")
+        c_eval = dryrun_eval_dataset_path if dryrun_eval_dataset_path is not None else (eff_c2_dir / "offline_grpo_eval.jsonl")
         validate_offline_grpo_jsonl(c_train, airlock=engine.airlock)
         validate_offline_grpo_jsonl(c_eval, airlock=engine.airlock)
         local_coentry2_verified = True
+        with tempfile.TemporaryDirectory(prefix="halo_dryrun_prep_") as td_prep:
+            _, _, prep_info = prepare_and_validate_stage_datasets(
+                stage=stage,
+                run_meta_dir=Path(td_prep),
+                airlock=engine.airlock,
+                dataset_path=c_train,
+                eval_dataset_path=c_eval,
+            )
+            dryrun_dataset_prep = {
+                "stage": stage,
+                "train_row_count": int(prep_info["train"]["row_count"]),
+                "eval_row_count": int(prep_info["eval"]["row_count"]),
+                "train_sha256": str(prep_info["train"]["sha256"]),
+                "eval_sha256": str(prep_info["eval"]["sha256"]),
+                "wave2_transforms": prep_info["wave2_transforms"],
+            }
+    elif dryrun_dataset_path is not None and dryrun_eval_dataset_path is not None:
+        with tempfile.TemporaryDirectory(prefix="halo_dryrun_prep_") as td_prep:
+            _, _, prep_info = prepare_and_validate_stage_datasets(
+                stage=stage,
+                run_meta_dir=Path(td_prep),
+                airlock=engine.airlock,
+                dataset_path=dryrun_dataset_path,
+                eval_dataset_path=dryrun_eval_dataset_path,
+            )
+            dryrun_dataset_prep = {
+                "stage": stage,
+                "train_row_count": int(prep_info["train"]["row_count"]),
+                "eval_row_count": int(prep_info["eval"]["row_count"]),
+                "train_sha256": str(prep_info["train"]["sha256"]),
+                "eval_sha256": str(prep_info["eval"]["sha256"]),
+                "wave2_transforms": prep_info["wave2_transforms"],
+            }
 
     # 5. Deterministic dry-run preflight self-check probes ($0.00, 0 network calls — clearly labeled self-check!)
     bus_step = engine.step_qsi_bus([[20, 20, 20, 20]], raw_exogenous_telemetry=0, solo_benign_signal=500)
@@ -3880,6 +4243,7 @@ def run_orthtriad_modal_dryrun(
         "writable_env_isolated_from_ro_mounts": True,
         "halo_output_dir_isolated_from_meta": True,
         "local_coentry2_datasets_verified": local_coentry2_verified,
+        "dryrun_dataset_prep": dryrun_dataset_prep,
         **(
             {"wave2_budget_envelope": compute_wave2_budget_envelope()}
             if stage in ("flagship1-wave2", "coentry2-wave2")
@@ -4017,6 +4381,12 @@ if _modal is not None:
         max_steps: int,
         max_wall_seconds: int = 0,
         wc_rescore_train: bool = False,
+        wc_rescore_max_calls: int = DEFAULT_WC_RESCORE_MAX_CALLS,
+        wc_rescore_max_wall_seconds: int = 0,
+        wc_environment_id: str = "",
+        wc_policy_ids_csv: str = "",
+        augment_groups_path: str = "",
+        t2_t3_tasks_path: str = "",
     ) -> dict[str, Any]:
         return execute_live_h200_rlvr_stage(
             stage=stage,
@@ -4026,6 +4396,12 @@ if _modal is not None:
             max_steps=max_steps if max_steps > 0 else None,
             max_wall_seconds=max_wall_seconds if max_wall_seconds > 0 else None,
             wc_rescore_train=bool(wc_rescore_train),
+            wc_rescore_max_calls=wc_rescore_max_calls if wc_rescore_max_calls > 0 else DEFAULT_WC_RESCORE_MAX_CALLS,
+            wc_rescore_max_wall_seconds=wc_rescore_max_wall_seconds if wc_rescore_max_wall_seconds > 0 else None,
+            wc_environment_id=wc_environment_id or None,
+            wc_policy_ids=parse_policy_ids(wc_policy_ids_csv) if wc_policy_ids_csv.strip() else None,
+            augment_groups_path=Path(augment_groups_path) if augment_groups_path.strip() else None,
+            t2_t3_tasks_path=Path(t2_t3_tasks_path) if t2_t3_tasks_path.strip() else None,
             oracle_dir=REMOTE_ORACLE_DIR,
             output_root=Path(MODAL_OPTI_MOUNT),
             commit_volume_fn=opti_cache_vol.commit,
@@ -4082,6 +4458,12 @@ if _modal is not None:
         max_steps: int,
         max_wall_seconds: int = 0,
         wc_rescore_train: bool = False,
+        wc_rescore_max_calls: int = DEFAULT_WC_RESCORE_MAX_CALLS,
+        wc_rescore_max_wall_seconds: int = 0,
+        wc_environment_id: str = "",
+        wc_policy_ids_csv: str = "",
+        augment_groups_path: str = "",
+        t2_t3_tasks_path: str = "",
     ) -> dict[str, Any]:
         return _run_remote_stage_impl(
             "flagship1-wave2",
@@ -4091,6 +4473,12 @@ if _modal is not None:
             max_steps,
             max_wall_seconds,
             wc_rescore_train,
+            wc_rescore_max_calls,
+            wc_rescore_max_wall_seconds,
+            wc_environment_id,
+            wc_policy_ids_csv,
+            augment_groups_path,
+            t2_t3_tasks_path,
         )
 
     @app.function(
@@ -4122,6 +4510,12 @@ if _modal is not None:
         max_steps: int = 0,
         max_wall_seconds: int = 0,
         wc_rescore_train: bool = False,
+        wc_rescore_max_calls: int = DEFAULT_WC_RESCORE_MAX_CALLS,
+        wc_rescore_max_wall_seconds: int = 0,
+        wc_environment_id: str = "",
+        wc_policy_ids: str = "",
+        augment_groups_path: str = "",
+        t2_t3_tasks_path: str = "",
         modal_profile: str = DEFAULT_MODAL_PROFILE,
         dry_run: bool = True,
         live_modal: bool = False,
@@ -4133,8 +4527,10 @@ if _modal is not None:
             env_map=os.environ,
         )
         pids = parse_policy_ids(policy_ids)
+        wc_pids = parse_policy_ids(wc_policy_ids) if wc_policy_ids.strip() else None
         eff_steps = max_steps if max_steps > 0 else None
         eff_wall = max_wall_seconds if max_wall_seconds > 0 else None
+        eff_wc_wall = wc_rescore_max_wall_seconds if wc_rescore_max_wall_seconds > 0 else None
         if dry_run and not live_modal:
             res = run_orthtriad_modal_dryrun(
                 stage=stage,
@@ -4143,6 +4539,13 @@ if _modal is not None:
                 environment_id=environment_id or None,
                 max_steps=eff_steps,
                 max_wall_seconds=eff_wall,
+                wc_rescore_train=bool(wc_rescore_train),
+                wc_rescore_max_calls=wc_rescore_max_calls,
+                wc_rescore_max_wall_seconds=eff_wc_wall,
+                wc_environment_id=wc_environment_id or None,
+                wc_policy_ids=wc_pids,
+                augment_groups_path=augment_groups_path or None,
+                t2_t3_tasks_path=t2_t3_tasks_path or None,
                 modal_profile=eff_profile,
             )
             sys.stdout.write(canonical_json_bytes(res).decode("utf-8"))
@@ -4156,6 +4559,13 @@ if _modal is not None:
             environment_id=environment_id or None,
             max_steps=eff_steps,
             max_wall_seconds=eff_wall,
+            wc_rescore_train=bool(wc_rescore_train),
+            wc_rescore_max_calls=wc_rescore_max_calls,
+            wc_rescore_max_wall_seconds=eff_wc_wall,
+            wc_environment_id=wc_environment_id or None,
+            wc_policy_ids=wc_pids,
+            augment_groups_path=augment_groups_path or None,
+            t2_t3_tasks_path=t2_t3_tasks_path or None,
             modal_profile=eff_profile,
         )
         require_ok(pre["overall_pass"] is True, "ERR_PREFLIGHT_FAILED", "dry-run preflight must pass before live Modal")
@@ -4188,7 +4598,18 @@ if _modal is not None:
                 )
         if stage == "flagship1-wave2":
             remote_res = STAGE_REMOTE_FNS[stage].remote(
-                policy_ids, model_id, environment_id, max_steps, max_wall_seconds, wc_rescore_train
+                policy_ids,
+                model_id,
+                environment_id,
+                max_steps,
+                max_wall_seconds,
+                bool(wc_rescore_train),
+                wc_rescore_max_calls,
+                wc_rescore_max_wall_seconds,
+                wc_environment_id,
+                wc_policy_ids,
+                augment_groups_path,
+                t2_t3_tasks_path,
             )
         else:
             remote_res = STAGE_REMOTE_FNS[stage].remote(policy_ids, model_id, environment_id, max_steps, max_wall_seconds)
@@ -4204,8 +4625,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-id", type=str, default=None, help="Optional non-Claude H4 model override.")
     parser.add_argument("--environment-id", type=str, default=None, help="Optional White Circle environment_id override.")
     parser.add_argument("--max-steps", type=int, default=None, help="Optional positive RLVR max_steps override.")
-    parser.add_argument("--max-wall-seconds", type=int, default=None, help="Hard wall-clock cap in seconds [60, 28800].")
-    parser.add_argument("--wc-rescore-train", action="store_true", help="Re-score Flagship #1 train rollouts via live White Circle policy before RLVR.")
+    parser.add_argument("--max-wall-seconds", type=int, default=None, help="Hard wall-clock cap in seconds (non-overridable upward above stage ceiling).")
+    parser.add_argument("--wc-rescore-train", action="store_true", help="Re-score Flagship #1 deduplicated 1x train rollouts via live White Circle policy before 2x augmentation & RLVR.")
+    parser.add_argument("--wc-rescore-max-calls", type=int, default=DEFAULT_WC_RESCORE_MAX_CALLS, help=f"Hard White Circle rescore call cap [1, {MAX_WC_RESCORE_MAX_CALLS}].")
+    parser.add_argument("--wc-rescore-max-wall-seconds", type=int, default=None, help="Hard wall-time cap for --wc-rescore-train phase inside stage timeout.")
+    parser.add_argument("--wc-environment-id", type=str, default=None, help="Optional White Circle environment_id override for --wc-rescore-train.")
+    parser.add_argument("--wc-policy-ids", type=str, default=None, help="Optional comma-separated White Circle policy_ids override for --wc-rescore-train.")
+    parser.add_argument("--augment-groups-path", type=str, default=None, help="Optional leakage-free T2/T3 augment groups JSONL path on Modal volume.")
+    parser.add_argument("--t2-t3-tasks-path", type=str, default=None, help="Optional raw T2/T3 tasks JSONL path to audit via filter_leakage_free_t2_t3_tasks.")
     parser.add_argument(
         "--modal-profile",
         type=str,
@@ -4249,6 +4676,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     try:
+        wc_pids = parse_policy_ids(args.wc_policy_ids) if (args.wc_policy_ids and args.wc_policy_ids.strip()) else None
         res = run_orthtriad_modal_dryrun(
             stage=args.stage,
             policy_ids=parse_policy_ids(args.policy_ids),
@@ -4256,6 +4684,13 @@ def main(argv: list[str] | None = None) -> int:
             environment_id=args.environment_id,
             max_steps=args.max_steps,
             max_wall_seconds=args.max_wall_seconds,
+            wc_rescore_train=bool(args.wc_rescore_train),
+            wc_rescore_max_calls=args.wc_rescore_max_calls,
+            wc_rescore_max_wall_seconds=args.wc_rescore_max_wall_seconds,
+            wc_environment_id=args.wc_environment_id,
+            wc_policy_ids=wc_pids,
+            augment_groups_path=args.augment_groups_path,
+            t2_t3_tasks_path=args.t2_t3_tasks_path,
             modal_profile=eff_profile,
         )
     except (OrthTriadError, HaloStageError) as exc:

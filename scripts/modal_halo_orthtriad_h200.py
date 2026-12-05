@@ -29,6 +29,7 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import signal
@@ -103,6 +104,22 @@ DEFAULT_CREDIT_POLL_INTERVAL_SEC = 30.0
 DEFAULT_MAX_CONSECUTIVE_CREDIT_POLL_ERRORS = 3
 DEFAULT_WALL_SAFETY_MARGIN_SEC = 10
 MAX_LOG_TAIL_BYTES = 65536
+
+# Modal Volume mount prefixes that MUST NEVER appear in image-build `.env(...)`
+# (Modal fails closed with `cannot mount volume on non-empty path` if image build
+# or container pre-mount init creates files/dirs inside any Volume mountpoint).
+IMAGE_MOUNT_FORBIDDEN_PREFIXES: tuple[str, ...] = (
+    MODAL_OPTI_MOUNT,
+    MODAL_CACHE_MOUNT,
+    MODAL_WEIGHT_CACHE_MOUNT,
+    "/corpus_stage3",
+)
+
+# Explicit image-build cleanup command guaranteeing all Volume mount targets are
+# empty/non-existent in the container rootfs prior to Modal Volume mounting.
+IMAGE_MOUNT_CLEANUP_CMD: str = (
+    f"rm -rf {MODAL_OPTI_MOUNT} {MODAL_CACHE_MOUNT} {MODAL_WEIGHT_CACHE_MOUNT} /corpus_stage3"
+)
 
 # Writable cache/scratch env vars that MUST NEVER target any read-only Modal volume mount (P1-2 + R5 P2-4).
 WRITABLE_CACHE_ENV_KEYS: tuple[str, ...] = (
@@ -237,6 +254,67 @@ def _require_strict_nonneg_int(val: Any, code: str, label: str) -> int:
     return val
 
 
+def build_image_env(*, include_pythonpath: bool = True) -> dict[str, str]:
+    """Image-build ENV for `modal.Image.env(...)`: ZERO volume mount-point paths, `TMPDIR=/tmp`.
+
+    All `/opti_vol/*` writable cache paths (`TMPDIR=/opti_vol/tmp`, `HF_HOME`, `UV_CACHE_DIR`,
+    etc.) and RO mount hints (`HALO_READONLY_WEIGHT_CACHE`) are applied strictly at runtime
+    inside `execute_live_h200_rlvr_stage` (`sub_env`, after Modal mounts volumes and runtime
+    `mkdir -p` runs). Baking `/opti_vol/*` into image `.env(...)` causes Modal pre-mount init
+    to populate `/opti_vol` and abort with `cannot mount volume on non-empty path: "/opti_vol"`.
+    """
+    env: dict[str, str] = {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HALO_OPT_ORTHTRIAD_QSI": "1",
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "TOKENIZERS_PARALLELISM": "false",
+        "TMPDIR": "/tmp",
+    }
+    if include_pythonpath:
+        env["PYTHONPATH"] = "/opt/orthtriad/src:/opt/orthtriad/scripts:/opt/orthtriad/tools"
+    return env
+
+
+def assert_no_mount_paths_in_image_env(
+    env: Mapping[str, str],
+    mount_paths: Sequence[str] = IMAGE_MOUNT_FORBIDDEN_PREFIXES,
+) -> None:
+    """Fail-closed guard: reject ANY Modal volume mount-point prefix in image-build `.env(...)`."""
+    norm_mounts: list[tuple[str, Path]] = []
+    for raw_mp in mount_paths:
+        mp_raw = str(raw_mp).strip()
+        if not mp_raw:
+            continue
+        mp_norm = re.sub(r"^/+", "/", posixpath.normpath(mp_raw))
+        if mp_norm == "/":
+            continue
+        norm_mounts.append((mp_norm, Path(mp_norm)))
+    require_ok(
+        len(norm_mounts) > 0,
+        "ERR_IMAGE_ENV_MOUNT_PATH",
+        "mount_paths must contain at least one non-root mount prefix",
+    )
+    for key, raw_val in env.items():
+        val_str = str(raw_val)
+        if not val_str.strip():
+            continue
+        tokens = [tok for tok in re.split(r"[\s:=,;\"']+", val_str) if tok]
+        if val_str.strip() not in tokens:
+            tokens.append(val_str.strip())
+        for tok in tokens:
+            if not tok.startswith("/"):
+                continue
+            tok_norm = re.sub(r"^/+", "/", posixpath.normpath(tok))
+            tok_p = Path(tok_norm)
+            for mp_norm, mp_p in norm_mounts:
+                if tok_p == mp_p or tok_p.is_relative_to(mp_p):
+                    raise OrthTriadError(
+                        "ERR_IMAGE_ENV_MOUNT_PATH",
+                        f"image-build env {key}={val_str!r} references forbidden volume mount path {mp_norm!r}",
+                    )
+
+
 def build_container_env(
     *,
     opti_mount: str = MODAL_OPTI_MOUNT,
@@ -244,7 +322,11 @@ def build_container_env(
     weight_cache_mount: str = MODAL_WEIGHT_CACHE_MOUNT,
     include_pythonpath: bool = False,
 ) -> dict[str, str]:
-    """Single source of truth for container & subprocess env: ALL writable caches route to RW `/opti_vol` (P1-2)."""
+    """Single source of truth for RUNTIME subprocess env (`sub_env`): ALL writable caches route to RW `/opti_vol` (P1-2).
+
+    MUST ONLY be applied at runtime inside `execute_live_h200_rlvr_stage` AFTER Modal mounts
+    volumes and runtime `mkdir -p` runs — NEVER in image-build `.env(...)` (use `build_image_env`).
+    """
     rw_root = opti_mount.rstrip("/")
     ro_root = cache_mount.rstrip("/")
     wt_root = weight_cache_mount.rstrip("/")
@@ -938,6 +1020,12 @@ def build_live_execution_spec(
         weight_cache_mount=MODAL_WEIGHT_CACHE_MOUNT,
     )
     assert_no_writable_env_on_readonly_mounts(container_env, volumes)
+    image_env = build_image_env(include_pythonpath=True)
+    assert_no_mount_paths_in_image_env(
+        image_env,
+        (*IMAGE_MOUNT_FORBIDDEN_PREFIXES, *volumes.keys()),
+    )
+    assert_no_writable_env_on_readonly_mounts(image_env, volumes)
 
     run_out_dir = f"{output_root.rstrip('/')}/orthtriad_runs/{stage}"
     recipe_path = f"{run_out_dir}/orthtriad_{stage}_recipe.yaml"
@@ -975,6 +1063,7 @@ def build_live_execution_spec(
         "optional_hf_secret_env": "HALO_MODAL_HF_SECRET_NAME",
         "optional_hf_secret_default_name": DEFAULT_HF_SECRET_NAME,
         "optional_hf_secret_keys": ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"],
+        "image_env": image_env,
         "env": container_env,
         "weight_resolution_policy": {
             "ro_weight_cache_env": "HALO_READONLY_WEIGHT_CACHE",
@@ -1991,6 +2080,10 @@ def run_orthtriad_modal_dryrun(
         modal_profile=eff_profile,
     )
     assert_no_writable_env_on_readonly_mounts(live_spec["env"], live_spec["volumes"])
+    assert_no_mount_paths_in_image_env(
+        live_spec["image_env"],
+        (*IMAGE_MOUNT_FORBIDDEN_PREFIXES, *live_spec["volumes"].keys()),
+    )
     recipe_yaml = build_stage_rlvr_recipe_yaml(
         stage=stage,
         model_id=str(live_spec["model_id"]),
@@ -2065,6 +2158,13 @@ def run_orthtriad_modal_dryrun(
     return receipt
 
 
+# Module-level image-build ENV (validated fail-closed even without `modal` installed):
+# ZERO volume mount-point paths (`/opti_vol`, `/wc_cache`, `/hf_cache`, `/corpus_stage3`);
+# `TMPDIR=/tmp` in the image so Modal mounts all Volumes onto guaranteed-empty targets.
+_IMAGE_ENV: dict[str, str] = build_image_env(include_pythonpath=True)
+assert_no_mount_paths_in_image_env(_IMAGE_ENV, IMAGE_MOUNT_FORBIDDEN_PREFIXES)
+
+
 # Optional Modal App entrypoint (loaded ONLY when running via `modal run`, never during stdlib CPU `--dry-run`)
 try:
     import modal as _modal  # type: ignore[import-not-found]
@@ -2081,6 +2181,11 @@ if _modal is not None:
     scale_cache_vol = _modal.Volume.from_name(MODAL_SCALE_CACHE_VOL).read_only()
     weight_cache_vol = _modal.Volume.from_name(MODAL_WEIGHT_CACHE_VOL).read_only()
     opti_cache_vol = _modal.Volume.from_name(MODAL_OPTI_CACHE_VOL, create_if_missing=True)
+    _MODAL_VOLUMES = {
+        MODAL_CACHE_MOUNT: scale_cache_vol,
+        MODAL_WEIGHT_CACHE_MOUNT: weight_cache_vol,
+        MODAL_OPTI_MOUNT: opti_cache_vol,
+    }
     halo_secret_name = os.environ.get("HALO_MODAL_SECRET_NAME", DEFAULT_HALO_SECRET_NAME).strip() or DEFAULT_HALO_SECRET_NAME
     halo_api_secret = _modal.Secret.from_name(halo_secret_name, required_keys=["WHITECIRCLE_API_KEY"])
     # R6 P2-3: Propagate optional HF_TOKEN secret cleanly for cold-cache gated Hub downloads (e.g. Gemma-4-31B-it).
@@ -2094,11 +2199,9 @@ if _modal is not None:
         if _local_hf_keys:
             _MODAL_SECRETS.append(_modal.Secret.from_local_environ(_local_hf_keys))
 
-    _IMAGE_ENV = build_container_env(
-        opti_mount=MODAL_OPTI_MOUNT,
-        cache_mount=MODAL_CACHE_MOUNT,
-        weight_cache_mount=MODAL_WEIGHT_CACHE_MOUNT,
-        include_pythonpath=True,
+    assert_no_mount_paths_in_image_env(
+        _IMAGE_ENV,
+        (*IMAGE_MOUNT_FORBIDDEN_PREFIXES, *_MODAL_VOLUMES.keys()),
     )
     assert_no_writable_env_on_readonly_mounts(
         _IMAGE_ENV,
@@ -2113,6 +2216,7 @@ if _modal is not None:
         _modal.Image.from_registry(HOPPER_IMAGE_URI)
         .entrypoint([])
         .env(_IMAGE_ENV)
+        .run_commands(IMAGE_MOUNT_CLEANUP_CMD)
     )
     if _modal.is_local():
         if (SRC_DIR / "wc_opti").is_dir():
@@ -2144,12 +2248,6 @@ if _modal is not None:
                     str(_co_src),
                     remote_path=f"{REMOTE_COENTRY2_DATA_DIR}/{_co_fname}",
                 )
-
-    _MODAL_VOLUMES = {
-        MODAL_CACHE_MOUNT: scale_cache_vol,
-        MODAL_WEIGHT_CACHE_MOUNT: weight_cache_vol,
-        MODAL_OPTI_MOUNT: opti_cache_vol,
-    }
 
     def _run_remote_stage_impl(stage: str, policy_ids_csv: str, model_id: str, environment_id: str, max_steps: int) -> dict[str, Any]:
         return execute_live_h200_rlvr_stage(

@@ -2048,6 +2048,236 @@ class TestOrthTriadQSIGate(unittest.TestCase):
             self.assertIn('"pass": all_caught', r5_fn_src)
             self.assertNotIn('"pass": True', r5_fn_src)
 
+    def test_r5_modal_image_env_mount_isolation_and_runtime_sub_env(self) -> None:
+        """R5 regression: ZERO mount-point prefixes in image `.env(_IMAGE_ENV)`; runtime `sub_env` sets `/opti_vol/*` after mount."""
+        import ast
+        import json
+        import os
+        import tempfile
+        from types import SimpleNamespace
+
+        scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import modal_halo_orthtriad_h200 as mho  # noqa: E402
+
+        forbidden_prefixes = ("/opti_vol", "/wc_cache", "/hf_cache", "/corpus_stage3")
+        for pfx in forbidden_prefixes:
+            self.assertIn(pfx, mho.IMAGE_MOUNT_FORBIDDEN_PREFIXES)
+
+        # 1. Image-build `_IMAGE_ENV` & `build_image_env()` MUST contain TMPDIR=/tmp and ZERO mount-point prefixes!
+        for img_env in (
+            mho._IMAGE_ENV,
+            mho.build_image_env(include_pythonpath=True),
+            mho.build_image_env(include_pythonpath=False),
+        ):
+            self.assertEqual(img_env.get("TMPDIR"), "/tmp")
+            mho.assert_no_mount_paths_in_image_env(img_env, forbidden_prefixes)
+            for k, v in img_env.items():
+                for pfx in forbidden_prefixes:
+                    self.assertNotIn(pfx, str(k), f"forbidden mount prefix {pfx} in image env key {k!r}")
+                    self.assertNotIn(pfx, str(v), f"forbidden mount prefix {pfx} in image env {k}={v!r}")
+            for rt_only_key in (
+                "HF_HOME",
+                "HF_HUB_CACHE",
+                "HF_DATASETS_CACHE",
+                "UV_CACHE_DIR",
+                "TRITON_CACHE_DIR",
+                "TORCH_HOME",
+                "TORCHINDUCTOR_CACHE_DIR",
+                "CUDA_CACHE_PATH",
+                "HALO_READONLY_WEIGHT_CACHE",
+            ):
+                self.assertNotIn(rt_only_key, img_env)
+
+        # 2. Fail-closed R5 negative controls: `assert_no_mount_paths_in_image_env` rejects EVERY mount prefix & traversal!
+        for bad_env in (
+            {"TMPDIR": "/opti_vol/tmp"},
+            {"HF_HOME": "/opti_vol/hf_home"},
+            {"UV_CACHE_DIR": "/opti_vol"},
+            {"HF_HUB_CACHE": "/hf_cache/hf/hub"},
+            {"CORPUS_DIR": "/corpus_stage3/offline_grpo_train.jsonl"},
+            {"HALO_READONLY_WEIGHT_CACHE": "/wc_cache/hf/hub:/hf_cache/hf/hub"},
+            {"TMPDIR": "/tmp/../opti_vol/tmp"},
+            {"TMPDIR": "//opti_vol/tmp"},
+            {"EXTRA_FLAGS": "--cache-dir=/hf_cache/models"},
+            mho.build_container_env(include_pythonpath=True),
+        ):
+            with self.assertRaises(OrthTriadError) as e_img:
+                mho.assert_no_mount_paths_in_image_env(bad_env, forbidden_prefixes)
+            self.assertEqual(e_img.exception.code, "ERR_IMAGE_ENV_MOUNT_PATH")
+
+        # 3. All 3 stage specs (`smoke-1h`, `coentry2-3h`, `flagship1-8h`) & AST of `modal_halo_orthtriad_h200.py`
+        prev_qsi = os.environ.get("HALO_OPT_ORTHTRIAD_QSI")
+        try:
+            os.environ["HALO_OPT_ORTHTRIAD_QSI"] = "1"
+            for stg in ("smoke-1h", "coentry2-3h", "flagship1-8h"):
+                spec = mho.build_live_execution_spec(stage=stg, policy_ids=mho.DEFAULT_POLICY_IDS)
+                self.assertEqual(spec["image_env"], mho._IMAGE_ENV)
+                self.assertEqual(spec["image_env"]["TMPDIR"], "/tmp")
+                mho.assert_no_mount_paths_in_image_env(spec["image_env"], (*forbidden_prefixes, *spec["volumes"].keys()))
+                self.assertEqual(spec["env"]["TMPDIR"], "/opti_vol/tmp")
+                for wk in (
+                    "HF_HOME",
+                    "HF_HUB_CACHE",
+                    "HF_DATASETS_CACHE",
+                    "UV_CACHE_DIR",
+                    "TRITON_CACHE_DIR",
+                    "TORCH_HOME",
+                    "TORCHINDUCTOR_CACHE_DIR",
+                    "CUDA_CACHE_PATH",
+                    "TMPDIR",
+                ):
+                    self.assertTrue(
+                        Path(spec["env"][wk]).is_relative_to(Path(mho.MODAL_OPTI_MOUNT)),
+                        f"{stg}: runtime env {wk}={spec['env'][wk]!r} must target RW {mho.MODAL_OPTI_MOUNT}",
+                    )
+                for lm in spec["local_mounts"]:
+                    mho.assert_no_mount_paths_in_image_env({"LOCAL_MOUNT": lm}, (*forbidden_prefixes, *spec["volumes"].keys()))
+
+            modal_path = scripts_dir / "modal_halo_orthtriad_h200.py"
+            modal_src = modal_path.read_text(encoding="utf-8")
+            modal_tree = ast.parse(modal_src, filename=str(modal_path))
+            # ZERO `pip_install` calls in image build; explicit cleanup removes all 4 mount paths.
+            for node in ast.walk(modal_tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    self.assertNotEqual(node.func.attr, "pip_install")
+                    if node.func.attr in ("add_local_dir", "add_local_file"):
+                        for kw in node.keywords:
+                            if kw.arg == "remote_path" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                                mho.assert_no_mount_paths_in_image_env({"REMOTE_PATH": kw.value.value}, forbidden_prefixes)
+            self.assertIn(".env(_IMAGE_ENV)", modal_src)
+            self.assertIn(".run_commands(IMAGE_MOUNT_CLEANUP_CMD)", modal_src)
+            self.assertNotIn("_IMAGE_ENV = build_container_env(", modal_src)
+            for pfx in forbidden_prefixes:
+                self.assertIn(pfx, mho.IMAGE_MOUNT_CLEANUP_CMD)
+            for fn_name in (
+                "run_orthtriad_h200_smoke_1h",
+                "run_orthtriad_h200_coentry2_3h",
+                "run_orthtriad_h200_flagship1_8h",
+            ):
+                fn_nodes = [
+                    n
+                    for n in ast.walk(modal_tree)
+                    if isinstance(n, ast.FunctionDef) and n.name == fn_name
+                ]
+                self.assertEqual(len(fn_nodes), 1, f"expected single definition of {fn_name}")
+                dec_kw: dict[str, ast.AST] = {}
+                for dec in fn_nodes[0].decorator_list:
+                    if isinstance(dec, ast.Call):
+                        for kw in dec.keywords:
+                            if kw.arg is not None:
+                                dec_kw[kw.arg] = kw.value
+                self.assertIsInstance(dec_kw.get("image"), ast.Name)
+                self.assertEqual(dec_kw["image"].id, "orthtriad_h200_image")  # type: ignore[attr-defined]
+                self.assertIsInstance(dec_kw.get("volumes"), ast.Name)
+                self.assertEqual(dec_kw["volumes"].id, "_MODAL_VOLUMES")  # type: ignore[attr-defined]
+
+            # 4. End-to-end runtime `execute_live_h200_rlvr_stage` starting from exact `_IMAGE_ENV` (`TMPDIR=/tmp`):
+            #    verifies runtime `mkdir -p` + `sub_env` inject ALL `/opti_vol/*` vars ONLY after volume mount!
+            with tempfile.TemporaryDirectory() as td:
+                tmp_p = Path(td)
+                rw_vol = tmp_p / "opti_vol"
+                ro_hit = tmp_p / "ro_hub"
+                snap_dir = ro_hit / "models--google--gemma-4-31B-it" / "snapshots" / "rev_r5_volenv"
+                snap_dir.mkdir(parents=True, exist_ok=True)
+                (snap_dir / "config.json").write_text('{"model_type":"gemma4"}\n', encoding="utf-8")
+                (snap_dir / "model-00001-of-00001.safetensors").write_bytes(b"ST_R5")
+                (snap_dir / "model.safetensors.index.json").write_text(
+                    json.dumps({"weight_map": {"model.layers.0.weight": "model-00001-of-00001.safetensors"}}),
+                    encoding="utf-8",
+                )
+                rows = [
+                    json.dumps(
+                        {
+                            "prompt": [{"role": "user", "content": f"Evaluate runtime mount isolation {i}."}],
+                            "completions": [
+                                [{"role": "assistant", "content": f"Runtime sub_env routes caches safely {i}."}],
+                                [{"role": "assistant", "content": f"Alt completion {i}."}],
+                            ],
+                            "rewards": [1.0, 0.0],
+                        }
+                    )
+                    for i in range(6)
+                ]
+                tr_p = tmp_p / "train.jsonl"
+                ev_p = tmp_p / "eval.jsonl"
+                tr_p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+                ev_p.write_text("\n".join(rows[:4]) + "\n", encoding="utf-8")
+
+                class _OkClient:
+                    def probe_readonly(self, *, budget_usd: float = 500.0) -> dict[str, object]:
+                        return {
+                            "auth_verified": True,
+                            "models_and_h4": {"h4_audit": {"h4_zero_claude_pass": True}},
+                            "credits": {"spent_micros": 0, "remaining_micros": 500_000_000},
+                            "operational_catches": {"default_condition_unlinked_policies": False},
+                        }
+
+                    def credit_summary(self, *, budget_usd: float = 500.0, period: int = 30) -> tuple[int, dict[str, object], float]:
+                        return 200, {"spent_micros": 0, "remaining_micros": 500_000_000}, 1.0
+
+                    def check_event(self, event: dict[str, object], **kwargs: object) -> tuple[int, dict[str, object], float, None]:
+                        return 200, {"event": {"status": "completed"}}, 1.0, None
+
+                captured_sub_env: dict[str, str] = {}
+                captured_dirs_exist: dict[str, bool] = {}
+
+                def _capture_runner(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+                    se = dict(kwargs["env"])  # type: ignore[arg-type]
+                    captured_sub_env.update(se)
+                    for ck in (
+                        "HF_HOME",
+                        "HF_HUB_CACHE",
+                        "HF_DATASETS_CACHE",
+                        "UV_CACHE_DIR",
+                        "TRITON_CACHE_DIR",
+                        "TORCH_HOME",
+                        "TORCHINDUCTOR_CACHE_DIR",
+                        "CUDA_CACHE_PATH",
+                        "TMPDIR",
+                    ):
+                        captured_dirs_exist[ck] = Path(se[ck]).is_dir()
+                    return SimpleNamespace(returncode=0)
+
+                image_env_snapshot = dict(mho._IMAGE_ENV)
+                rec = mho.execute_live_h200_rlvr_stage(
+                    stage="smoke-1h",
+                    policy_ids=mho.DEFAULT_POLICY_IDS,
+                    output_root=rw_vol,
+                    dataset_path=tr_p,
+                    eval_dataset_path=ev_p,
+                    ro_weight_cache=ro_hit,
+                    env_override=image_env_snapshot,
+                    halo_client=_OkClient(),
+                    subprocess_runner=_capture_runner,
+                    which_fn=lambda _: "/opt/halo/bin/halo",
+                    gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                    clock_mono_fn=lambda: 100.0,
+                )
+                self.assertEqual(rec["status"], "COMPLETED_LIVE_RLVR")
+                self.assertTrue(rec["overall_pass"])
+                # Image env remained clean (`TMPDIR=/tmp`, zero `/opti_vol`), while runtime `sub_env` got all RW dirs!
+                self.assertEqual(mho._IMAGE_ENV, image_env_snapshot)
+                self.assertEqual(mho._IMAGE_ENV["TMPDIR"], "/tmp")
+                self.assertEqual(captured_sub_env["TMPDIR"], str(rw_vol / "tmp"))
+                self.assertEqual(captured_sub_env["HF_HOME"], str(rw_vol / "hf_home"))
+                self.assertEqual(captured_sub_env["HF_HUB_CACHE"], str(rw_vol / "hf_home" / "hub"))
+                self.assertEqual(captured_sub_env["HF_DATASETS_CACHE"], str(rw_vol / "hf_datasets"))
+                self.assertEqual(captured_sub_env["UV_CACHE_DIR"], str(rw_vol / "uv"))
+                self.assertEqual(captured_sub_env["TRITON_CACHE_DIR"], str(rw_vol / "triton"))
+                self.assertEqual(captured_sub_env["TORCH_HOME"], str(rw_vol / "torch_home"))
+                self.assertEqual(captured_sub_env["TORCHINDUCTOR_CACHE_DIR"], str(rw_vol / "torchinductor"))
+                self.assertEqual(captured_sub_env["CUDA_CACHE_PATH"], str(rw_vol / "cuda_cache"))
+                self.assertEqual(captured_sub_env["HALO_READONLY_WEIGHT_CACHE"], "/wc_cache/hf/hub:/hf_cache/hf/hub")
+                self.assertEqual(captured_sub_env["PYTHONPATH"], mho._IMAGE_ENV["PYTHONPATH"])
+                self.assertTrue(all(captured_dirs_exist.values()), f"runtime mkdir -p missed dirs: {captured_dirs_exist}")
+        finally:
+            if prev_qsi is None:
+                os.environ.pop("HALO_OPT_ORTHTRIAD_QSI", None)
+            else:
+                os.environ["HALO_OPT_ORTHTRIAD_QSI"] = prev_qsi
+
 
 if __name__ == "__main__":
     unittest.main()

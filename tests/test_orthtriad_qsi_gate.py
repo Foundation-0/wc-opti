@@ -42,8 +42,8 @@ class TestOrthTriadQSIGate(unittest.TestCase):
         verdict = run_all()
         self.assertTrue(verdict["overall_pass"])
         self.assertEqual(len(verdict["suites"]), 9)
-        self.assertEqual(verdict["r5_negative_controls"]["total_controls"], 94)
-        self.assertGreaterEqual(verdict["r5_negative_controls"]["total_controls"], 94)
+        self.assertEqual(verdict["r5_negative_controls"]["total_controls"], 103)
+        self.assertGreaterEqual(verdict["r5_negative_controls"]["total_controls"], 103)
         self.assertTrue(verdict["r5_negative_controls"]["all_caught"])
 
     def test_opti_flags_default_enabled(self) -> None:
@@ -1180,6 +1180,222 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                 os.environ.pop("HALO_OPT_ORTHTRIAD_QSI", None)
             else:
                 os.environ["HALO_OPT_ORTHTRIAD_QSI"] = prev
+
+    def test_r6_p1_1_pdf_percent_stream_comment_splice_and_linear_perf(self) -> None:
+        """R6 P1-1: ALL 7 R5 repro payloads spliced via `% stream` comment MUST be rejected fail-closed."""
+        import time
+
+        airlock = ZoneAirlockGate()
+        r5_repros = (
+            ("rlo", b"\\342\\200\\256EVIL", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("ansi_esc", b"\\033[31mFAKE_OK", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("utf16be_bom_rlo", b"\\376\\377\\040\\056\\000a\\000b", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("nul", b"SAFE\\000EVIL", "ERR_ZONE_B_NUL_BYTE"),
+            ("octal_js", b"\\057JavaScript", "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD"),
+            ("soft_hyphen_ad", b"\\255HIDDEN", "ERR_ZONE_B_INVALID_UTF8"),
+            ("nonutf8_rlo", b"\\377\\342\\200\\256EVIL", "ERR_ZONE_B_INVALID_UTF8"),
+        )
+        for lbl, payload, exp_code in r5_repros:
+            pdf = (
+                b"%PDF-1.7\n"
+                b"1 0 obj << /A (x) % stream\n"
+                b"/B 1 >> endobj\n"
+                b"2 0 obj << /Length 0 >>\n"
+                b"stream\n"
+                b"endstream 3 0 obj << /Title (" + payload + b") >> endobj\n"
+                b"%%EOF\n"
+            )
+            with self.assertRaises(OrthTriadError, msg=f"R6 P1-1 bypass on {lbl}") as cm:
+                airlock.inspect_bytes(f"r6_p1_1_{lbl}.pdf", pdf)
+            self.assertEqual(cm.exception.code, exp_code, msg=f"{lbl}: {cm.exception}")
+
+        # CR-only `% stream\r` comment splice variant
+        pdf_cr = (
+            b"%PDF-1.7\r"
+            b"1 0 obj << /A (x) % stream\r"
+            b"/B 1 >> endobj\r"
+            b"2 0 obj << /Length 0 >>\r"
+            b"stream\r"
+            b"endstream 3 0 obj << /Title (\\057JavaScript) >> endobj\r"
+            b"%%EOF\r"
+        )
+        with self.assertRaises(OrthTriadError) as e_cr:
+            airlock.inspect_bytes("r6_p1_1_cr.pdf", pdf_cr)
+        self.assertEqual(e_cr.exception.code, "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD")
+
+        # Literal-string `%` before a real stream MUST NOT mask the real stream!
+        pdf_lit_pct = (
+            b"%PDF-1.7\n"
+            b"1 0 obj << /Note (50% off) /Length 28 >> stream\n"
+            b"BT (\\057JavaScript) Tj ET\n"
+            b"endstream\nendobj\n%%EOF\n"
+        )
+        with self.assertRaises(OrthTriadError) as e_lit:
+            airlock.inspect_bytes("r6_p1_1_lit_pct.pdf", pdf_lit_pct)
+        self.assertEqual(e_lit.exception.code, "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD")
+
+        # Clean valid ISO 32000-1 PDF with `% stream\n` comment + empty stream MUST still clear cleanly!
+        clean_pdf = (
+            b"%PDF-1.7\n"
+            b"1 0 obj << /A (x) % stream\n"
+            b"/B 1 >> endobj\n"
+            b"2 0 obj << /Length 0 >>\n"
+            b"stream\n"
+            b"endstream 3 0 obj << /Title (CLEAN_REPORT_R6) >> endobj\n"
+            b"%%EOF\n"
+        )
+        rec_clean = airlock.inspect_bytes("r6_p1_1_clean.pdf", clean_pdf)
+        self.assertTrue(rec_clean.cleared)
+
+        # Linear O(N) performance on 144 KB `% stream\n` comment flood (< 50 ms)
+        comment_flood = b"%PDF-1.7\n" + b"% stream\n" * 16_000 + b"%%EOF\n"
+        t0 = time.perf_counter()
+        rec_flood = airlock.inspect_bytes("r6_p1_1_comment_flood.pdf", comment_flood)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertTrue(rec_flood.cleared)
+        self.assertLess(dt_ms, 50.0, f"% stream comment flood took {dt_ms:.2f} ms (>50ms)")
+
+    def test_r6_p2_1_p2_2_p2_3_p2_4_modal_local_rev_shard_traversal_hf_token_and_halo_client(self) -> None:
+        """R6 P2-1..4: Verify local model_revision omission, pytorch_model.bin.index/refs/main traversal guards,
+        cold HF_TOKEN propagation, and HaloClient.credit_summary fail-closed on malformed payloads."""
+        import json
+        import os
+        import tempfile
+
+        scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import modal_halo_orthtriad_h200 as mho  # noqa: E402
+
+        # P2-1: Muse-Glimmer emits model_revision for Hub ID, omits cleanly for local snapshot dir
+        yml_hub = mho.build_stage_rlvr_recipe_yaml(
+            stage="coentry2-3h",
+            model_id="meta-models/Muse-Glimmer-30B",
+            resolved_model_path="meta-models/Muse-Glimmer-30B",
+            max_steps=16,
+            output_dir="/opti_vol/run_hub",
+        )
+        self.assertIn(f"model_revision: {mho.MUSE_GLIMMER_PINNED_REV}", yml_hub)
+
+        yml_local = mho.build_stage_rlvr_recipe_yaml(
+            stage="coentry2-3h",
+            model_id="meta-models/Muse-Glimmer-30B",
+            resolved_model_path=f"/wc_cache/hf/hub/models--meta-models--Muse-Glimmer-30B/snapshots/{mho.MUSE_GLIMMER_PINNED_REV}",
+            max_steps=16,
+            output_dir="/opti_vol/run_local",
+        )
+        self.assertNotIn("model_revision:", yml_local)
+        self.assertIn(f"model_name_or_path: /wc_cache/hf/hub/models--meta-models--Muse-Glimmer-30B/snapshots/{mho.MUSE_GLIMMER_PINNED_REV}", yml_local)
+
+        # P2-2: Strict traversal / symlink-escape guards on pytorch_model.bin.index.json, safetensors, and refs/main
+        with tempfile.TemporaryDirectory(prefix="orthtriad_r6_p2_") as tmp:
+            tmp_p = Path(tmp)
+            outside_bin = tmp_p / "outside_secret.bin"
+            outside_bin.write_bytes(b"OUTSIDE")
+
+            # (a) pytorch_model.bin.index.json with `..` traversal -> rejected
+            snap_pt_rel = tmp_p / "snap_pt_rel"
+            snap_pt_rel.mkdir()
+            (snap_pt_rel / "config.json").write_text('{"model_type":"m"}\n', encoding="utf-8")
+            (snap_pt_rel / "pytorch_model.bin.index.json").write_text(
+                json.dumps({"weight_map": {"w": "../outside_secret.bin"}}), encoding="utf-8"
+            )
+            self.assertEqual(mho._is_complete_model_snapshot_dir(snap_pt_rel), (False, []))
+
+            # (b) pytorch_model.bin.index.json with absolute path -> rejected
+            snap_pt_abs = tmp_p / "snap_pt_abs"
+            snap_pt_abs.mkdir()
+            (snap_pt_abs / "config.json").write_text('{"model_type":"m"}\n', encoding="utf-8")
+            (snap_pt_abs / "pytorch_model.bin.index.json").write_text(
+                json.dumps({"weight_map": {"w": str(outside_bin)}}), encoding="utf-8"
+            )
+            self.assertEqual(mho._is_complete_model_snapshot_dir(snap_pt_abs), (False, []))
+
+            # (c) model.safetensors.index.json with symlink escaping outside snap_dir -> rejected
+            snap_st_sym = tmp_p / "snap_st_sym"
+            snap_st_sym.mkdir()
+            (snap_st_sym / "config.json").write_text('{"model_type":"m"}\n', encoding="utf-8")
+            (snap_st_sym / "shard_001.safetensors").symlink_to(outside_bin)
+            (snap_st_sym / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"w": "shard_001.safetensors"}}), encoding="utf-8"
+            )
+            self.assertEqual(mho._is_complete_model_snapshot_dir(snap_st_sym), (False, []))
+
+            # (d) refs/main traversal `../../evil_dir` -> rejected
+            hub_bad_ref = tmp_p / "hub_bad_ref"
+            evil_dir = hub_bad_ref / "evil_dir"
+            evil_dir.mkdir(parents=True)
+            (evil_dir / "config.json").write_text('{"model_type":"m"}\n', encoding="utf-8")
+            (evil_dir / "model.safetensors").write_bytes(b"EVIL")
+            repo_dir = hub_bad_ref / "models--google--gemma-4-31B-it"
+            (repo_dir / "snapshots").mkdir(parents=True)
+            (repo_dir / "refs").mkdir(parents=True)
+            (repo_dir / "refs" / "main").write_text("../../evil_dir\n", encoding="utf-8")
+            self.assertEqual(mho._find_verified_hub_snapshot(hub_bad_ref, "google/gemma-4-31B-it"), (None, []))
+            self.assertEqual(
+                mho._find_verified_hub_snapshot(hub_bad_ref, "google/gemma-4-31B-it", pinned_revision="../../evil_dir"),
+                (None, []),
+            )
+
+            # (e) Real HuggingFace Hub layout (`snapshots/<rev>/shard -> ../../blobs/<hash>`) -> ACCEPTED!
+            hub_hf = tmp_p / "hub_hf_real"
+            hf_repo = hub_hf / "models--google--gemma-4-31B-it"
+            hf_blobs = hf_repo / "blobs"
+            hf_snap = hf_repo / "snapshots" / "abc123def"
+            hf_blobs.mkdir(parents=True)
+            hf_snap.mkdir(parents=True)
+            (hf_repo / "refs").mkdir(parents=True)
+            (hf_repo / "refs" / "main").write_text("abc123def\n", encoding="utf-8")
+            blob_cfg = hf_blobs / "blob_cfg"
+            blob_w = hf_blobs / "blob_w"
+            blob_cfg.write_text('{"model_type":"gemma4"}\n', encoding="utf-8")
+            blob_w.write_bytes(b"SAFETENSORS_BLOB")
+            (hf_snap / "config.json").symlink_to(Path("../../blobs/blob_cfg"))
+            (hf_snap / "model-00001-of-00001.safetensors").symlink_to(Path("../../blobs/blob_w"))
+            (hf_snap / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"w": "model-00001-of-00001.safetensors"}}), encoding="utf-8"
+            )
+            found_snap, found_files = mho._find_verified_hub_snapshot(hub_hf, "google/gemma-4-31B-it")
+            self.assertEqual(found_snap, hf_snap)
+            self.assertIn("model-00001-of-00001.safetensors", found_files)
+
+            # P2-3: Cold-cache HF_TOKEN propagation without leaking secret value into weight_res telemetry
+            ro_empty = tmp_p / "ro_empty"
+            rw_hub = tmp_p / "rw_opti" / "hf_home" / "hub"
+            ro_empty.mkdir()
+            c_env = mho.build_container_env(opti_mount=str(tmp_p / "rw_opti"), cache_mount=str(tmp_p / "ro_empty"))
+            vols = {str(tmp_p / "ro_empty"): "wc-spec-scale-cache:ro", str(tmp_p / "rw_opti"): "wc-opti-cache:rw"}
+            syn_tok = "hf_synthetic_test_token_0000"
+            m_path, upd_env, w_res = mho.resolve_model_weights_and_offline_env(
+                model_id="google/gemma-4-31B-it",
+                ro_weight_cache=ro_empty / "hf" / "hub",
+                rw_hub_cache=rw_hub,
+                container_env=c_env,
+                volumes=vols,
+                source_env={"HF_TOKEN": syn_tok},
+            )
+            self.assertEqual(m_path, "google/gemma-4-31B-it")
+            self.assertEqual(upd_env["HF_HUB_OFFLINE"], "0")
+            self.assertEqual(upd_env["HF_TOKEN"], syn_tok)
+            self.assertEqual(upd_env["HUGGING_FACE_HUB_TOKEN"], syn_tok)
+            self.assertTrue(w_res["hf_token_present"])
+            self.assertNotIn(syn_tok, json.dumps(w_res))
+
+            spec = mho.build_live_execution_spec(stage="smoke-1h", policy_ids=mho.DEFAULT_POLICY_IDS)
+            self.assertEqual(spec["optional_hf_secret_env"], "HALO_MODAL_HF_SECRET_NAME")
+            self.assertIn("HF_TOKEN", spec["optional_hf_secret_keys"])
+
+        # P2-4: HaloClient.credit_summary fails closed on malformed 200 payload missing total_micros
+        tools_dir = Path(__file__).resolve().parents[2] / "expedition" / "tools"
+        if (tools_dir / "halo_client.py").is_file():
+            if str(tools_dir) not in sys.path:
+                sys.path.insert(0, str(tools_dir))
+            import halo_client as hc  # type: ignore[import-not-found]
+
+            c_test = hc.HaloClient(api_key="wc-synthetic-test-key-0009", key_source="env:WHITECIRCLE_API_KEY")
+            c_test.usage = lambda *, period=30, from_date=None, to_date=None: (200, {"unexpected": 1}, 1.0)  # type: ignore[method-assign]
+            with self.assertRaises(hc.HaloAPIError):
+                c_test.credit_summary()
 
 
 if __name__ == "__main__":

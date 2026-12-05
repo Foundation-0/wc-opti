@@ -775,6 +775,8 @@ class ZoneAirlockGate:
         Returns `(True, inflated_bytes, unused_tail)` if valid zlib/gzip, `(False, b"", b"")` if not zlib/gzip.
         Raises `ERR_ZONE_B_PDF_STREAM_BOMB` fail-closed if inflated size exceeds `max_inflate_bytes`.
         """
+        if len(stream_body) < 2:
+            return False, b"", b""
         for wbits in (15, 31):
             decomp = zlib.decompressobj(wbits)
             try:
@@ -909,14 +911,77 @@ class ZoneAirlockGate:
         budget: _AirlockScanBudget,
         *,
         fail_on_unmatched: bool = False,
+        skip_pdf_comments: bool = False,
     ) -> tuple[list[tuple[int, int, bytes]], bool]:
-        """R5 P1-4: Strict O(N) linear bytes.find scanner for PDF stream...endstream blocks (0 regex backtracking)."""
+        """R5 P1-4 + R6 P1-1: Strict O(N) linear bytes.find scanner for PDF stream...endstream blocks (ISO 32000-1 % comment-aware, 0 regex backtracking)."""
         n = len(raw_low)
         blocks: list[tuple[int, int, bytes]] = []
         has_unmatched_stream = False
         pos = 0
         end_search_from = 0
         next_end_idx = -2  # -2 = uninitialized, -1 = no more valid endstream in buffer
+        lex_pos = 0
+        paren_depth = 0
+        in_comment = False
+
+        def _advance_lex_to(target: int) -> None:
+            nonlocal lex_pos, paren_depth, in_comment
+            while lex_pos < target:
+                if in_comment:
+                    nl_n = raw_low.find(b"\n", lex_pos, target)
+                    nl_r = raw_low.find(b"\r", lex_pos, target)
+                    if nl_n < 0 and nl_r < 0:
+                        lex_pos = target
+                        return
+                    if nl_n < 0:
+                        eol = nl_r
+                    elif nl_r < 0:
+                        eol = nl_n
+                    else:
+                        eol = nl_n if nl_n < nl_r else nl_r
+                    if raw_low[eol] == 0x0D and eol + 1 < target and raw_low[eol + 1] == 0x0A:
+                        lex_pos = eol + 2
+                    else:
+                        lex_pos = eol + 1
+                    in_comment = False
+                elif paren_depth == 0:
+                    p_pct = raw_low.find(b"%", lex_pos, target)
+                    p_lp = raw_low.find(b"(", lex_pos, target)
+                    if p_pct < 0 and p_lp < 0:
+                        lex_pos = target
+                        return
+                    if p_pct >= 0 and (p_lp < 0 or p_pct < p_lp):
+                        in_comment = True
+                        lex_pos = p_pct + 1
+                    else:
+                        paren_depth = 1
+                        lex_pos = p_lp + 1
+                else:
+                    p_bs = raw_low.find(b"\\", lex_pos, target)
+                    p_lp = raw_low.find(b"(", lex_pos, target)
+                    p_rp = raw_low.find(b")", lex_pos, target)
+                    best = target
+                    kind = 0
+                    if 0 <= p_bs < best:
+                        best = p_bs
+                        kind = 1
+                    if 0 <= p_lp < best:
+                        best = p_lp
+                        kind = 2
+                    if 0 <= p_rp < best:
+                        best = p_rp
+                        kind = 3
+                    if kind == 0:
+                        lex_pos = target
+                        return
+                    if kind == 1:
+                        lex_pos = best + 2 if best + 2 <= target else target
+                    elif kind == 2:
+                        paren_depth += 1
+                        lex_pos = best + 1
+                    else:
+                        paren_depth -= 1
+                        lex_pos = best + 1
 
         def _find_valid_endstream(start_at: int) -> int:
             nonlocal end_search_from, next_end_idx
@@ -961,6 +1026,14 @@ class ZoneAirlockGate:
                 pos = p
                 continue
 
+            if skip_pdf_comments:
+                _advance_lex_to(s_idx)
+                if in_comment:
+                    pos = body_start
+                    lex_pos = body_start
+                    in_comment = False
+                    continue
+
             # Charge aggregate stream-count budget on EVERY valid stream header (closes unmatched flood DoS!)
             budget.consume_stream()
             e_idx = _find_valid_endstream(body_start)
@@ -981,6 +1054,10 @@ class ZoneAirlockGate:
             block_end = e_idx + 9
             blocks.append((s_idx, block_end, raw[body_start:body_end]))
             pos = block_end
+            if skip_pdf_comments:
+                lex_pos = block_end
+                in_comment = False
+                paren_depth = 0
             next_end_idx = -2
 
         return blocks, has_unmatched_stream
@@ -1160,7 +1237,7 @@ class ZoneAirlockGate:
             outer_raw = raw
         else:
             stream_blocks, has_unmatched_stream = ZoneAirlockGate._scan_pdf_stream_blocks_linear(
-                raw, raw_low, eff_budget, fail_on_unmatched=eff_in_pdf
+                raw, raw_low, eff_budget, fail_on_unmatched=eff_in_pdf, skip_pdf_comments=eff_in_pdf
             )
             if not stream_blocks:
                 outer_raw = raw
@@ -1280,7 +1357,7 @@ class ZoneAirlockGate:
                             _already_raw_scanned_ascii=plain_outer.isascii(),
                         )
                 outer_chunks.append(raw[last_end:])
-                outer_raw = b"".join(outer_chunks)
+                outer_raw = b"\n".join(outer_chunks)
 
         if eff_in_pdf and has_unmatched_stream:
             raise OrthTriadError(

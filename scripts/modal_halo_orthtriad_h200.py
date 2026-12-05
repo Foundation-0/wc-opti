@@ -91,6 +91,7 @@ MODAL_OPTI_MOUNT = "/opti_vol"
 REMOTE_ORACLE_DIR = Path("/opt/orthtriad/oracle_lock")
 REMOTE_COENTRY2_DATA_DIR = Path("/opt/orthtriad/coentry2_data")
 DEFAULT_HALO_SECRET_NAME = "whitecircle-halo-api"
+DEFAULT_HF_SECRET_NAME = "huggingface-secret"
 DEFAULT_WATCHDOG_POLL_SEC = 0.5
 DEFAULT_CREDIT_POLL_INTERVAL_SEC = 30.0
 DEFAULT_MAX_CONSECUTIVE_CREDIT_POLL_ERRORS = 3
@@ -264,50 +265,106 @@ def _model_hub_cache_slug(model_id: str) -> str:
     return "models--" + model_id.strip("/").replace("/", "--")
 
 
+def _is_safe_snapshot_revision(rev: str) -> bool:
+    """R6 P2-2: Strict single-component revision name check (rejects empty, `.`, `..`, NUL, and path separators)."""
+    if not rev or "\x00" in rev or rev in (".", ".."):
+        return False
+    if "/" in rev or "\\" in rev:
+        return False
+    p = Path(rev)
+    return not p.is_absolute() and p.parts == (rev,)
+
+
+def _is_within_snapshot_or_hub_blobs(
+    candidate: Path,
+    *,
+    snap_root: Path,
+    blobs_root: Path | None,
+) -> bool:
+    """R6 P2-2: Assert resolved weight/config path stays strictly inside `snap_root` (or HF Hub `<repo>/blobs`)."""
+    try:
+        if not candidate.parent.resolve().is_relative_to(snap_root):
+            return False
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    if not resolved.is_file():
+        return False
+    if resolved.is_relative_to(snap_root):
+        return True
+    return blobs_root is not None and resolved.is_relative_to(blobs_root)
+
+
+def _verify_indexed_weight_shards(
+    snap_dir: Path,
+    index_path: Path,
+    *,
+    snap_root: Path,
+    blobs_root: Path | None,
+) -> list[str] | None:
+    """R6 P2-2: Validate safetensors or pytorch_model.bin index shards with strict `..`/absolute/`is_relative_to` confinement."""
+    try:
+        idx_obj = json.loads(index_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    wmap = idx_obj.get("weight_map") if isinstance(idx_obj, Mapping) else None
+    if not isinstance(wmap, Mapping) or not wmap:
+        return None
+    shards = sorted({str(v) for v in wmap.values() if isinstance(v, str) and v.strip()})
+    if not shards:
+        return None
+    for shard_name in shards:
+        if "\x00" in shard_name or shard_name.startswith("~"):
+            return None
+        sp = Path(shard_name)
+        if sp.is_absolute() or ".." in sp.parts:
+            return None
+        if not _is_within_snapshot_or_hub_blobs(snap_dir / shard_name, snap_root=snap_root, blobs_root=blobs_root):
+            return None
+    return shards
+
+
 def _is_complete_model_snapshot_dir(snap_dir: Path) -> tuple[bool, list[str]]:
-    """Verify a local HF snapshot dir holds config.json AND complete weight file(s) (prevents incomplete cache hits)."""
+    """Verify a local HF snapshot dir holds config.json AND complete weight file(s) with strict traversal confinement."""
     if not snap_dir.is_dir():
         return False, []
-    if not (snap_dir / "config.json").is_file():
+    try:
+        snap_root = snap_dir.resolve()
+    except OSError:
+        return False, []
+    blobs_root = (
+        (snap_dir.parent.parent / "blobs").resolve()
+        if snap_dir.parent.name == "snapshots" and (snap_dir.parent.parent / "blobs").is_dir()
+        else None
+    )
+    if not _is_within_snapshot_or_hub_blobs(snap_dir / "config.json", snap_root=snap_root, blobs_root=blobs_root):
         return False, []
     st_index = snap_dir / "model.safetensors.index.json"
     if st_index.is_file():
-        try:
-            idx_obj = json.loads(st_index.read_text(encoding="utf-8"))
-        except Exception:
+        if not _is_within_snapshot_or_hub_blobs(st_index, snap_root=snap_root, blobs_root=blobs_root):
             return False, []
-        wmap = idx_obj.get("weight_map") if isinstance(idx_obj, Mapping) else None
-        if not isinstance(wmap, Mapping) or not wmap:
-            return False, []
-        shards = sorted({str(v) for v in wmap.values() if isinstance(v, str) and v.strip()})
+        shards = _verify_indexed_weight_shards(snap_dir, st_index, snap_root=snap_root, blobs_root=blobs_root)
         if not shards:
             return False, []
-        for shard_name in shards:
-            if ".." in Path(shard_name).parts or Path(shard_name).is_absolute():
-                return False, []
-            shard_p = (snap_dir / shard_name).resolve()
-            if not shard_p.is_file():
-                return False, []
         return True, ["config.json", "model.safetensors.index.json", *shards]
-    if (snap_dir / "model.safetensors").is_file():
+    if _is_within_snapshot_or_hub_blobs(snap_dir / "model.safetensors", snap_root=snap_root, blobs_root=blobs_root):
         return True, ["config.json", "model.safetensors"]
-    st_files = sorted(p.name for p in snap_dir.glob("*.safetensors") if p.is_file())
+    st_files = sorted(
+        p.name
+        for p in snap_dir.glob("*.safetensors")
+        if _is_within_snapshot_or_hub_blobs(p, snap_root=snap_root, blobs_root=blobs_root)
+    )
     if st_files:
         return True, ["config.json", *st_files]
     pt_index = snap_dir / "pytorch_model.bin.index.json"
     if pt_index.is_file():
-        try:
-            idx_obj = json.loads(pt_index.read_text(encoding="utf-8"))
-        except Exception:
+        if not _is_within_snapshot_or_hub_blobs(pt_index, snap_root=snap_root, blobs_root=blobs_root):
             return False, []
-        wmap = idx_obj.get("weight_map") if isinstance(idx_obj, Mapping) else None
-        if not isinstance(wmap, Mapping) or not wmap:
-            return False, []
-        shards = sorted({str(v) for v in wmap.values() if isinstance(v, str) and v.strip()})
-        if not shards or not all((snap_dir / s).is_file() for s in shards):
+        shards = _verify_indexed_weight_shards(snap_dir, pt_index, snap_root=snap_root, blobs_root=blobs_root)
+        if not shards:
             return False, []
         return True, ["config.json", "pytorch_model.bin.index.json", *shards]
-    if (snap_dir / "pytorch_model.bin").is_file():
+    if _is_within_snapshot_or_hub_blobs(snap_dir / "pytorch_model.bin", snap_root=snap_root, blobs_root=blobs_root):
         return True, ["config.json", "pytorch_model.bin"]
     return False, []
 
@@ -318,16 +375,31 @@ def _find_verified_hub_snapshot(
     *,
     pinned_revision: str | None = None,
 ) -> tuple[Path | None, list[str]]:
-    """Locate a complete verified snapshot under `<hub_root>/models--<org>--<repo>/snapshots/<rev>`."""
+    """Locate a complete verified snapshot under `<hub_root>/models--<org>--<repo>/snapshots/<rev>` (strictly confined)."""
     repo_dir = hub_root / _model_hub_cache_slug(model_id)
     snaps_dir = repo_dir / "snapshots"
     if not snaps_dir.is_dir():
         return None, []
-    if pinned_revision is not None and pinned_revision.strip():
-        cand = snaps_dir / pinned_revision.strip()
+    try:
+        snaps_root = snaps_dir.resolve()
+    except OSError:
+        return None, []
+
+    def _check_snapshot_cand(rev: str) -> tuple[Path | None, list[str]]:
+        if not _is_safe_snapshot_revision(rev):
+            return None, []
+        cand = snaps_dir / rev
+        try:
+            if not cand.resolve().is_relative_to(snaps_root):
+                return None, []
+        except OSError:
+            return None, []
         ok, files = _is_complete_model_snapshot_dir(cand)
         return (cand, files) if ok else (None, [])
-    # Prefer refs/main when present and complete; else latest sorted snapshot directory.
+
+    if pinned_revision is not None and pinned_revision.strip():
+        return _check_snapshot_cand(pinned_revision.strip())
+    # Prefer refs/main when present, safe, and complete; else latest sorted snapshot directory.
     ref_main = repo_dir / "refs" / "main"
     if ref_main.is_file():
         try:
@@ -335,12 +407,16 @@ def _find_verified_hub_snapshot(
         except OSError:
             ref_rev = ""
         if ref_rev:
-            cand = snaps_dir / ref_rev
-            ok, files = _is_complete_model_snapshot_dir(cand)
-            if ok:
+            cand, files = _check_snapshot_cand(ref_rev)
+            if cand is not None:
                 return cand, files
     snaps = sorted((p for p in snaps_dir.iterdir() if p.is_dir()), reverse=True)
     for cand in snaps:
+        try:
+            if not cand.resolve().is_relative_to(snaps_root):
+                continue
+        except OSError:
+            continue
         ok, files = _is_complete_model_snapshot_dir(cand)
         if ok:
             return cand, files
@@ -356,14 +432,16 @@ def resolve_model_weights_and_offline_env(
     volumes: Mapping[str, str],
     pinned_revision: str | None = None,
     require_local_weights: bool = False,
+    source_env: Mapping[str, str] | None = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
-    """R5 P1-1: Concrete weight resolution bridging RO `/wc_cache/hf/hub` & controlled cold-cache download to RW `/opti_vol`.
+    """R5 P1-1 + R6 P2-3: Concrete weight resolution bridging RO `/wc_cache/hf/hub`, cold-cache RW download & `HF_TOKEN`.
 
     - Local-cache-hit (RO `/wc_cache/hf/hub` or RW `/opti_vol/hf_home/hub`): passes the verified local snapshot
       directory directly as `model_name_or_path` under strict offline mode (`HF_HUB_OFFLINE=1`,
       `TRANSFORMERS_OFFLINE=1`) while keeping ALL writable caches strictly on RW `/opti_vol`.
     - Cold-cache (no complete local snapshot): NEVER forces `HF_HUB_OFFLINE=1` on an empty RW `/opti_vol/hf_home`!
-      Verifies RW `HF_HUB_CACHE` is writable & isolated from RO mounts and enables controlled online Hub download
+      Verifies RW `HF_HUB_CACHE` is writable & isolated from RO mounts, propagates optional `HF_TOKEN` /
+      `HUGGING_FACE_HUB_TOKEN` cleanly for gated repos, and enables controlled online Hub download
       (`HF_HUB_OFFLINE=0`, `TRANSFORMERS_OFFLINE=0`) into RW `/opti_vol/hf_home/hub` (unless `require_local_weights=True`,
       which fails closed with `ERR_MODEL_WEIGHTS_MISSING_OFFLINE`).
     """
@@ -371,6 +449,14 @@ def resolve_model_weights_and_offline_env(
     updated_env = dict(container_env)
     assert_no_writable_env_on_readonly_mounts(updated_env, volumes)
     cache_slug = _model_hub_cache_slug(model_id)
+    src_env = source_env if source_env is not None else container_env
+    hf_tok = (
+        src_env.get("HF_TOKEN", "").strip()
+        or src_env.get("HUGGING_FACE_HUB_TOKEN", "").strip()
+        or updated_env.get("HF_TOKEN", "").strip()
+        or updated_env.get("HUGGING_FACE_HUB_TOKEN", "").strip()
+    )
+    hf_token_present = bool(hf_tok)
 
     # 1. Explicit local directory passed as model_id
     direct_path = Path(model_id)
@@ -391,6 +477,7 @@ def resolve_model_weights_and_offline_env(
             "cache_slug": cache_slug,
             "pinned_revision": pinned_revision,
             "offline_mode": True,
+            "hf_token_present": hf_token_present,
             "ro_weight_cache": str(ro_weight_cache),
             "rw_hub_cache": str(rw_hub_cache),
             "verified_weight_file_count": len(files),
@@ -409,6 +496,7 @@ def resolve_model_weights_and_offline_env(
             "cache_slug": cache_slug,
             "pinned_revision": pinned_revision,
             "offline_mode": True,
+            "hf_token_present": hf_token_present,
             "ro_weight_cache": str(ro_weight_cache),
             "rw_hub_cache": str(rw_hub_cache),
             "verified_weight_file_count": len(ro_files),
@@ -427,6 +515,7 @@ def resolve_model_weights_and_offline_env(
             "cache_slug": cache_slug,
             "pinned_revision": pinned_revision,
             "offline_mode": True,
+            "hf_token_present": hf_token_present,
             "ro_weight_cache": str(ro_weight_cache),
             "rw_hub_cache": str(rw_hub_cache),
             "verified_weight_file_count": len(rw_files),
@@ -447,6 +536,9 @@ def resolve_model_weights_and_offline_env(
     )
     updated_env["HF_HUB_OFFLINE"] = "0"
     updated_env["TRANSFORMERS_OFFLINE"] = "0"
+    if hf_token_present:
+        updated_env["HF_TOKEN"] = hf_tok
+        updated_env["HUGGING_FACE_HUB_TOKEN"] = hf_tok
     assert_no_writable_env_on_readonly_mounts(updated_env, volumes)
     return model_id, updated_env, {
         "resolution_mode": "cold_cache_online_hub_download",
@@ -455,6 +547,7 @@ def resolve_model_weights_and_offline_env(
         "cache_slug": cache_slug,
         "pinned_revision": pinned_revision,
         "offline_mode": False,
+        "hf_token_present": hf_token_present,
         "ro_weight_cache": str(ro_weight_cache),
         "rw_hub_cache": str(rw_hub_cache),
         "verified_weight_file_count": 0,
@@ -586,6 +679,10 @@ def build_stage_rlvr_recipe_yaml(
     eff_model_path = resolved_model_path if resolved_model_path is not None else model_id
     require_ok(not _contains_forbidden_claude(eff_model_path), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {eff_model_path!r}")
     require_ok(type(max_steps) is int and max_steps > 0, "ERR_INVALID_MAX_STEPS", f"max_steps must be positive int, got {max_steps!r}")
+    is_local_model_dir = (
+        resolved_model_path is not None
+        and (resolved_model_path.startswith("/") or Path(resolved_model_path).is_dir())
+    ) or Path(eff_model_path).is_dir()
     spec = STAGE_SPECS[stage]
     train_ds = dataset_path if dataset_path is not None else str(spec["dataset_path"])
     eval_ds = eval_dataset_path if eval_dataset_path is not None else str(spec["eval_dataset_path"])
@@ -606,9 +703,11 @@ def build_stage_rlvr_recipe_yaml(
             ]
         )
     elif _is_muse_glimmer_model(model_id):
+        # R6 P2-1: Emit pinned Hub `model_revision` ONLY for remote Hub downloads; omit cleanly for local snapshot dirs!
+        if not is_local_model_dir:
+            lines.append(f"model_revision: {MUSE_GLIMMER_PINNED_REV}")
         lines.extend(
             [
-                f"model_revision: {MUSE_GLIMMER_PINNED_REV}",
                 "chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja",
                 "force_chat_template: true",
             ]
@@ -717,6 +816,9 @@ def build_live_execution_spec(
         ],
         "secret_name": secret_name,
         "required_secret_keys": ["WHITECIRCLE_API_KEY"],
+        "optional_hf_secret_env": "HALO_MODAL_HF_SECRET_NAME",
+        "optional_hf_secret_default_name": DEFAULT_HF_SECRET_NAME,
+        "optional_hf_secret_keys": ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"],
         "env": container_env,
         "weight_resolution_policy": {
             "ro_weight_cache_env": "HALO_READONLY_WEIGHT_CACHE",
@@ -1432,6 +1534,7 @@ def execute_live_h200_rlvr_stage(
             volumes=exec_spec["volumes"],
             pinned_revision=pinned_rev,
             require_local_weights=eff_require_local,
+            source_env=env_src,
         )
 
         # 8. P1-2: Preflight-validate REAL Offline-GRPO datasets (existence + schema + Airlock + H4) BEFORE launch!
@@ -1729,6 +1832,15 @@ if _modal is not None:
     opti_cache_vol = _modal.Volume.from_name(MODAL_OPTI_CACHE_VOL, create_if_missing=True)
     halo_secret_name = os.environ.get("HALO_MODAL_SECRET_NAME", DEFAULT_HALO_SECRET_NAME).strip() or DEFAULT_HALO_SECRET_NAME
     halo_api_secret = _modal.Secret.from_name(halo_secret_name, required_keys=["WHITECIRCLE_API_KEY"])
+    # R6 P2-3: Propagate optional HF_TOKEN secret cleanly for cold-cache gated Hub downloads (e.g. Gemma-4-31B-it).
+    _MODAL_SECRETS = [halo_api_secret]
+    hf_secret_name = os.environ.get("HALO_MODAL_HF_SECRET_NAME", "").strip()
+    if hf_secret_name:
+        _MODAL_SECRETS.append(_modal.Secret.from_name(hf_secret_name, required_keys=["HF_TOKEN"]))
+    else:
+        _local_hf_keys = [k for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN") if os.environ.get(k, "").strip()]
+        if _local_hf_keys:
+            _MODAL_SECRETS.append(_modal.Secret.from_local_environ(_local_hf_keys))
 
     _IMAGE_ENV = build_container_env(
         opti_mount=MODAL_OPTI_MOUNT,
@@ -1800,7 +1912,7 @@ if _modal is not None:
         image=orthtriad_h200_image,
         gpu="H200",
         volumes=_MODAL_VOLUMES,
-        secrets=[halo_api_secret],
+        secrets=_MODAL_SECRETS,
         timeout=int(STAGE_SPECS["smoke-1h"]["timeout_s"]),
     )
     def run_orthtriad_h200_smoke_1h(policy_ids_csv: str, model_id: str, environment_id: str, max_steps: int) -> dict[str, Any]:
@@ -1810,7 +1922,7 @@ if _modal is not None:
         image=orthtriad_h200_image,
         gpu="H200",
         volumes=_MODAL_VOLUMES,
-        secrets=[halo_api_secret],
+        secrets=_MODAL_SECRETS,
         timeout=int(STAGE_SPECS["coentry2-3h"]["timeout_s"]),
     )
     def run_orthtriad_h200_coentry2_3h(policy_ids_csv: str, model_id: str, environment_id: str, max_steps: int) -> dict[str, Any]:
@@ -1820,7 +1932,7 @@ if _modal is not None:
         image=orthtriad_h200_image,
         gpu="H200",
         volumes=_MODAL_VOLUMES,
-        secrets=[halo_api_secret],
+        secrets=_MODAL_SECRETS,
         timeout=int(STAGE_SPECS["flagship1-8h"]["timeout_s"]),
     )
     def run_orthtriad_h200_flagship1_8h(policy_ids_csv: str, model_id: str, environment_id: str, max_steps: int) -> dict[str, Any]:

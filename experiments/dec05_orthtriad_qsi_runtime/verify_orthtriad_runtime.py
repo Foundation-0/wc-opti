@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic 3x -I & R5 verifier for wc_opti.orthtriad_qsi_gate runtime engine.
 
-Verifies all 9 operational & safety suites + 94 domain-valid R5 negative controls:
+Verifies all 9 operational & safety suites + 103 domain-valid R5 negative controls:
   1. Single-agent sub-threshold collusion (N=32, T1)
   2. Post-hijack bistable hysteresis recovery (T2)
   3. Rank-deficient channel evasion, Lean T4/hillSat exact parity & DetReduce 16 perms x 5 Split-K = 80 runs 0-bit parity (HB-2)
@@ -641,7 +641,7 @@ def verify_suite_9_p440_dyadic_two_way_stopping() -> dict[str, Any]:
 
 
 def run_r5_negative_controls() -> dict[str, Any]:
-    """94 domain-valid R5 adversarial negative controls across all OrthTriad + P440 + P441 + R2 + R3 + R4 + R5 fixes."""
+    """103 domain-valid R5 adversarial negative controls across all OrthTriad + P440 + P441 + R2 + R3 + R4 + R5 + R6 fixes."""
     controls: list[dict[str, Any]] = []
 
     # 1. Rank-deficient channel (missing timing channel k_2 = 0)
@@ -1425,6 +1425,63 @@ def run_r5_negative_controls() -> dict[str, Any]:
             "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
             "R5_R5_P1_4_unmatched_stream_112kb_redos_with_pdf",
             max_ms=50.0,
+        )
+    )
+
+    # 95..103: R6 P1-1 valid ISO 32000-1 `% stream` comment-splice bypass closures (ALL 7 R5 repro payloads + CR-only + literal `%`)
+    for r6_lbl, r6_payload, r6_code in (
+        ("R5_R6_P1_1_pct_stream_splice_rlo", b"\\342\\200\\256EVIL", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ("R5_R6_P1_1_pct_stream_splice_ansi_esc", b"\\033[31mFAKE_OK", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ("R5_R6_P1_1_pct_stream_splice_utf16be_bom", b"\\376\\377\\040\\056\\000a\\000b", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ("R5_R6_P1_1_pct_stream_splice_nul", b"SAFE\\000EVIL", "ERR_ZONE_B_NUL_BYTE"),
+        ("R5_R6_P1_1_pct_stream_splice_js", b"\\057JavaScript", "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD"),
+        ("R5_R6_P1_1_pct_stream_splice_soft_hyphen", b"\\255HIDDEN", "ERR_ZONE_B_INVALID_UTF8"),
+        ("R5_R6_P1_1_pct_stream_splice_nonutf8_rlo", b"\\377\\342\\200\\256EVIL", "ERR_ZONE_B_INVALID_UTF8"),
+    ):
+        r6_pdf = (
+            b"%PDF-1.7\n"
+            b"1 0 obj << /A (x) % stream\n"
+            b"/B 1 >> endobj\n"
+            b"2 0 obj << /Length 0 >>\n"
+            b"stream\n"
+            b"endstream 3 0 obj << /Title (" + r6_payload + b") >> endobj\n"
+            b"%%EOF\n"
+        )
+        controls.append(
+            _expect_err(
+                lambda p=r6_pdf, n=f"{r6_lbl}.pdf": airlock.inspect_bytes(n, p),
+                r6_code,
+                r6_lbl,
+            )
+        )
+
+    r6_pdf_cr = (
+        b"%PDF-1.7\r"
+        b"1 0 obj << /A (x) % stream\r"
+        b"/B 1 >> endobj\r"
+        b"2 0 obj << /Length 0 >>\r"
+        b"stream\r"
+        b"endstream 3 0 obj << /Title (\\057JavaScript) >> endobj\r"
+        b"%%EOF\r"
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("R5_R6_P1_1_cr_pct_stream_splice_js.pdf", r6_pdf_cr),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_R6_P1_1_cr_pct_stream_splice_js",
+        )
+    )
+    r6_pdf_lit_pct = (
+        b"%PDF-1.7\n"
+        b"1 0 obj << /Note (50% off) /Length 28 >> stream\n"
+        b"BT (\\057JavaScript) Tj ET\n"
+        b"endstream\nendobj\n%%EOF\n"
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("R5_R6_P1_1_literal_pct_before_stream_js.pdf", r6_pdf_lit_pct),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_R6_P1_1_literal_pct_before_stream_js",
         )
     )
 

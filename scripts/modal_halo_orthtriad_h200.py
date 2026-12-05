@@ -30,6 +30,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -92,10 +93,11 @@ REMOTE_COENTRY2_DATA_DIR = Path("/opt/orthtriad/coentry2_data")
 DEFAULT_HALO_SECRET_NAME = "whitecircle-halo-api"
 DEFAULT_WATCHDOG_POLL_SEC = 0.5
 DEFAULT_CREDIT_POLL_INTERVAL_SEC = 30.0
+DEFAULT_MAX_CONSECUTIVE_CREDIT_POLL_ERRORS = 3
 DEFAULT_WALL_SAFETY_MARGIN_SEC = 10
 MAX_LOG_TAIL_BYTES = 65536
 
-# Writable cache/scratch env vars that MUST NEVER target any read-only Modal volume mount (P1-2).
+# Writable cache/scratch env vars that MUST NEVER target any read-only Modal volume mount (P1-2 + R5 P2-4).
 WRITABLE_CACHE_ENV_KEYS: tuple[str, ...] = (
     "TRITON_CACHE_DIR",
     "UV_CACHE_DIR",
@@ -103,7 +105,10 @@ WRITABLE_CACHE_ENV_KEYS: tuple[str, ...] = (
     "HF_HUB_CACHE",
     "HF_DATASETS_CACHE",
     "HF_XET_CACHE",
+    "TRANSFORMERS_CACHE",
+    "TORCH_HOME",
     "TORCHINDUCTOR_CACHE_DIR",
+    "CUDA_CACHE_PATH",
     "TMPDIR",
     "XDG_CACHE_HOME",
     "PIP_CACHE_DIR",
@@ -212,7 +217,9 @@ def build_container_env(
         "HF_DATASETS_CACHE": f"{rw_root}/hf_datasets",
         "UV_CACHE_DIR": f"{rw_root}/uv",
         "TRITON_CACHE_DIR": f"{rw_root}/triton",
+        "TORCH_HOME": f"{rw_root}/torch_home",
         "TORCHINDUCTOR_CACHE_DIR": f"{rw_root}/torchinductor",
+        "CUDA_CACHE_PATH": f"{rw_root}/cuda_cache",
         "TMPDIR": f"{rw_root}/tmp",
         "HALO_READONLY_WEIGHT_CACHE": f"{ro_root}/hf/hub",
     }
@@ -250,6 +257,208 @@ def _is_gemma4_model(model_id: str) -> bool:
 
 def _is_muse_glimmer_model(model_id: str) -> bool:
     return "muse-glimmer" in model_id.lower()
+
+
+def _model_hub_cache_slug(model_id: str) -> str:
+    """Standard huggingface_hub cache directory name (`models--<org>--<repo>`)."""
+    return "models--" + model_id.strip("/").replace("/", "--")
+
+
+def _is_complete_model_snapshot_dir(snap_dir: Path) -> tuple[bool, list[str]]:
+    """Verify a local HF snapshot dir holds config.json AND complete weight file(s) (prevents incomplete cache hits)."""
+    if not snap_dir.is_dir():
+        return False, []
+    if not (snap_dir / "config.json").is_file():
+        return False, []
+    st_index = snap_dir / "model.safetensors.index.json"
+    if st_index.is_file():
+        try:
+            idx_obj = json.loads(st_index.read_text(encoding="utf-8"))
+        except Exception:
+            return False, []
+        wmap = idx_obj.get("weight_map") if isinstance(idx_obj, Mapping) else None
+        if not isinstance(wmap, Mapping) or not wmap:
+            return False, []
+        shards = sorted({str(v) for v in wmap.values() if isinstance(v, str) and v.strip()})
+        if not shards:
+            return False, []
+        for shard_name in shards:
+            if ".." in Path(shard_name).parts or Path(shard_name).is_absolute():
+                return False, []
+            shard_p = (snap_dir / shard_name).resolve()
+            if not shard_p.is_file():
+                return False, []
+        return True, ["config.json", "model.safetensors.index.json", *shards]
+    if (snap_dir / "model.safetensors").is_file():
+        return True, ["config.json", "model.safetensors"]
+    st_files = sorted(p.name for p in snap_dir.glob("*.safetensors") if p.is_file())
+    if st_files:
+        return True, ["config.json", *st_files]
+    pt_index = snap_dir / "pytorch_model.bin.index.json"
+    if pt_index.is_file():
+        try:
+            idx_obj = json.loads(pt_index.read_text(encoding="utf-8"))
+        except Exception:
+            return False, []
+        wmap = idx_obj.get("weight_map") if isinstance(idx_obj, Mapping) else None
+        if not isinstance(wmap, Mapping) or not wmap:
+            return False, []
+        shards = sorted({str(v) for v in wmap.values() if isinstance(v, str) and v.strip()})
+        if not shards or not all((snap_dir / s).is_file() for s in shards):
+            return False, []
+        return True, ["config.json", "pytorch_model.bin.index.json", *shards]
+    if (snap_dir / "pytorch_model.bin").is_file():
+        return True, ["config.json", "pytorch_model.bin"]
+    return False, []
+
+
+def _find_verified_hub_snapshot(
+    hub_root: Path,
+    model_id: str,
+    *,
+    pinned_revision: str | None = None,
+) -> tuple[Path | None, list[str]]:
+    """Locate a complete verified snapshot under `<hub_root>/models--<org>--<repo>/snapshots/<rev>`."""
+    repo_dir = hub_root / _model_hub_cache_slug(model_id)
+    snaps_dir = repo_dir / "snapshots"
+    if not snaps_dir.is_dir():
+        return None, []
+    if pinned_revision is not None and pinned_revision.strip():
+        cand = snaps_dir / pinned_revision.strip()
+        ok, files = _is_complete_model_snapshot_dir(cand)
+        return (cand, files) if ok else (None, [])
+    # Prefer refs/main when present and complete; else latest sorted snapshot directory.
+    ref_main = repo_dir / "refs" / "main"
+    if ref_main.is_file():
+        try:
+            ref_rev = ref_main.read_text(encoding="utf-8").strip()
+        except OSError:
+            ref_rev = ""
+        if ref_rev:
+            cand = snaps_dir / ref_rev
+            ok, files = _is_complete_model_snapshot_dir(cand)
+            if ok:
+                return cand, files
+    snaps = sorted((p for p in snaps_dir.iterdir() if p.is_dir()), reverse=True)
+    for cand in snaps:
+        ok, files = _is_complete_model_snapshot_dir(cand)
+        if ok:
+            return cand, files
+    return None, []
+
+
+def resolve_model_weights_and_offline_env(
+    *,
+    model_id: str,
+    ro_weight_cache: Path,
+    rw_hub_cache: Path,
+    container_env: Mapping[str, str],
+    volumes: Mapping[str, str],
+    pinned_revision: str | None = None,
+    require_local_weights: bool = False,
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """R5 P1-1: Concrete weight resolution bridging RO `/wc_cache/hf/hub` & controlled cold-cache download to RW `/opti_vol`.
+
+    - Local-cache-hit (RO `/wc_cache/hf/hub` or RW `/opti_vol/hf_home/hub`): passes the verified local snapshot
+      directory directly as `model_name_or_path` under strict offline mode (`HF_HUB_OFFLINE=1`,
+      `TRANSFORMERS_OFFLINE=1`) while keeping ALL writable caches strictly on RW `/opti_vol`.
+    - Cold-cache (no complete local snapshot): NEVER forces `HF_HUB_OFFLINE=1` on an empty RW `/opti_vol/hf_home`!
+      Verifies RW `HF_HUB_CACHE` is writable & isolated from RO mounts and enables controlled online Hub download
+      (`HF_HUB_OFFLINE=0`, `TRANSFORMERS_OFFLINE=0`) into RW `/opti_vol/hf_home/hub` (unless `require_local_weights=True`,
+      which fails closed with `ERR_MODEL_WEIGHTS_MISSING_OFFLINE`).
+    """
+    require_ok(not _contains_forbidden_claude(model_id), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {model_id!r}")
+    updated_env = dict(container_env)
+    assert_no_writable_env_on_readonly_mounts(updated_env, volumes)
+    cache_slug = _model_hub_cache_slug(model_id)
+
+    # 1. Explicit local directory passed as model_id
+    direct_path = Path(model_id)
+    if direct_path.is_dir():
+        ok, files = _is_complete_model_snapshot_dir(direct_path)
+        require_ok(
+            ok,
+            "ERR_MODEL_SNAPSHOT_INCOMPLETE",
+            f"explicit local model directory lacks config.json or weights: {direct_path}",
+        )
+        updated_env["HF_HUB_OFFLINE"] = "1"
+        updated_env["TRANSFORMERS_OFFLINE"] = "1"
+        resolved_str = str(direct_path.resolve())
+        return resolved_str, updated_env, {
+            "resolution_mode": "explicit_local_dir",
+            "logical_model_id": model_id,
+            "resolved_model_name_or_path": resolved_str,
+            "cache_slug": cache_slug,
+            "pinned_revision": pinned_revision,
+            "offline_mode": True,
+            "ro_weight_cache": str(ro_weight_cache),
+            "rw_hub_cache": str(rw_hub_cache),
+            "verified_weight_file_count": len(files),
+        }
+
+    # 2. Check RO weight cache (`HALO_READONLY_WEIGHT_CACHE`, e.g. `/wc_cache/hf/hub`)
+    ro_snap, ro_files = _find_verified_hub_snapshot(ro_weight_cache, model_id, pinned_revision=pinned_revision)
+    if ro_snap is not None:
+        updated_env["HF_HUB_OFFLINE"] = "1"
+        updated_env["TRANSFORMERS_OFFLINE"] = "1"
+        resolved_str = str(ro_snap)
+        return resolved_str, updated_env, {
+            "resolution_mode": "local_ro_snapshot",
+            "logical_model_id": model_id,
+            "resolved_model_name_or_path": resolved_str,
+            "cache_slug": cache_slug,
+            "pinned_revision": pinned_revision,
+            "offline_mode": True,
+            "ro_weight_cache": str(ro_weight_cache),
+            "rw_hub_cache": str(rw_hub_cache),
+            "verified_weight_file_count": len(ro_files),
+        }
+
+    # 3. Check RW Hub cache (`HF_HUB_CACHE`, e.g. `/opti_vol/hf_home/hub`) for previously downloaded snapshot
+    rw_snap, rw_files = _find_verified_hub_snapshot(rw_hub_cache, model_id, pinned_revision=pinned_revision)
+    if rw_snap is not None:
+        updated_env["HF_HUB_OFFLINE"] = "1"
+        updated_env["TRANSFORMERS_OFFLINE"] = "1"
+        resolved_str = str(rw_snap)
+        return resolved_str, updated_env, {
+            "resolution_mode": "local_rw_snapshot",
+            "logical_model_id": model_id,
+            "resolved_model_name_or_path": resolved_str,
+            "cache_slug": cache_slug,
+            "pinned_revision": pinned_revision,
+            "offline_mode": True,
+            "ro_weight_cache": str(ro_weight_cache),
+            "rw_hub_cache": str(rw_hub_cache),
+            "verified_weight_file_count": len(rw_files),
+        }
+
+    # 4. Cold cache: fail closed if offline-only strictly required; else enable controlled online Hub download into RW `/opti_vol/hf_home`!
+    if require_local_weights:
+        raise OrthTriadError(
+            "ERR_MODEL_WEIGHTS_MISSING_OFFLINE",
+            f"no complete local snapshot for {model_id!r} (slug={cache_slug}, rev={pinned_revision or 'any'}) "
+            f"under RO {ro_weight_cache} or RW {rw_hub_cache} while HALO_REQUIRE_LOCAL_WEIGHTS=1",
+        )
+    rw_hub_cache.mkdir(parents=True, exist_ok=True)
+    require_ok(
+        rw_hub_cache.is_dir() and os.access(rw_hub_cache, os.W_OK),
+        "ERR_RW_HF_CACHE_NOT_WRITABLE",
+        f"RW HF_HUB_CACHE is not writable for controlled cold-cache Hub download: {rw_hub_cache}",
+    )
+    updated_env["HF_HUB_OFFLINE"] = "0"
+    updated_env["TRANSFORMERS_OFFLINE"] = "0"
+    assert_no_writable_env_on_readonly_mounts(updated_env, volumes)
+    return model_id, updated_env, {
+        "resolution_mode": "cold_cache_online_hub_download",
+        "logical_model_id": model_id,
+        "resolved_model_name_or_path": model_id,
+        "cache_slug": cache_slug,
+        "pinned_revision": pinned_revision,
+        "offline_mode": False,
+        "ro_weight_cache": str(ro_weight_cache),
+        "rw_hub_cache": str(rw_hub_cache),
+        "verified_weight_file_count": 0,
+    }
 
 
 def validate_recipe_model_keys(yaml_text: str, model_id: str) -> None:
@@ -369,10 +578,13 @@ def build_stage_rlvr_recipe_yaml(
     output_dir: str,
     dataset_path: str | None = None,
     eval_dataset_path: str | None = None,
+    resolved_model_path: str | None = None,
 ) -> str:
-    """Build a deterministic HALO v1.3.0 Offline-GRPO YAML recipe with full Gemma-4 / Muse-Glimmer keys (P1-2)."""
+    """Build a deterministic HALO v1.3.0 Offline-GRPO YAML recipe with full Gemma-4 / Muse-Glimmer keys (P1-2 + R5 P1-1)."""
     require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
     require_ok(not _contains_forbidden_claude(model_id), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {model_id!r}")
+    eff_model_path = resolved_model_path if resolved_model_path is not None else model_id
+    require_ok(not _contains_forbidden_claude(eff_model_path), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {eff_model_path!r}")
     require_ok(type(max_steps) is int and max_steps > 0, "ERR_INVALID_MAX_STEPS", f"max_steps must be positive int, got {max_steps!r}")
     spec = STAGE_SPECS[stage]
     train_ds = dataset_path if dataset_path is not None else str(spec["dataset_path"])
@@ -380,7 +592,7 @@ def build_stage_rlvr_recipe_yaml(
 
     lines = [
         f"# HALO v1.3.0 OrthTriad H200 RLVR Recipe ({stage})",
-        f"model_name_or_path: {model_id}",
+        f"model_name_or_path: {eff_model_path}",
     ]
     if _is_gemma4_model(model_id):
         lines.extend(
@@ -506,6 +718,15 @@ def build_live_execution_spec(
         "secret_name": secret_name,
         "required_secret_keys": ["WHITECIRCLE_API_KEY"],
         "env": container_env,
+        "weight_resolution_policy": {
+            "ro_weight_cache_env": "HALO_READONLY_WEIGHT_CACHE",
+            "ro_weight_cache_path": container_env["HALO_READONLY_WEIGHT_CACHE"],
+            "rw_hub_cache_path": container_env["HF_HUB_CACHE"],
+            "expected_cache_slug": _model_hub_cache_slug(eff_model),
+            "pinned_revision": MUSE_GLIMMER_PINNED_REV if _is_muse_glimmer_model(eff_model) else None,
+            "offline_when_local_snapshot_found": True,
+            "cold_cache_online_download_allowed": True,
+        },
         "model_id": eff_model,
         "environment_id": eff_env,
         "attached_policy_ids": list(policy_ids),
@@ -836,6 +1057,63 @@ def _load_live_halo_client(*, environment_id: str, max_events_per_sec: float) ->
     )
 
 
+def _terminate_and_reap_process_group(proc: Any, *, grace_timeout_s: float = 5.0) -> None:
+    """R5 P2-3: Unconditionally terminate/kill child process group (reaping dataloader grandchildren) and wait()."""
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        return
+    pid = getattr(proc, "pid", None)
+    pgid: int | None = None
+    if isinstance(pid, int) and pid > 0 and hasattr(os, "killpg") and hasattr(os, "getpgid"):
+        try:
+            cand_pgid = os.getpgid(pid)
+            if cand_pgid == pid:
+                pgid = cand_pgid
+        except OSError:
+            pgid = None
+    try:
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.terminate()
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=grace_timeout_s)
+    except Exception:
+        pass
+    try:
+        still_alive = proc.poll() is None
+    except Exception:
+        still_alive = False
+    if still_alive:
+        try:
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                proc.kill()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=grace_timeout_s)
+        except Exception:
+            pass
+
+
 def _run_watched_rlvr_subprocess(
     *,
     rlvr_argv: list[str],
@@ -853,12 +1131,21 @@ def _run_watched_rlvr_subprocess(
     sleep_fn: Callable[[float], None] = time.sleep,
     watchdog_poll_s: float = DEFAULT_WATCHDOG_POLL_SEC,
     credit_poll_interval_s: float = DEFAULT_CREDIT_POLL_INTERVAL_SEC,
+    max_consecutive_credit_errors: int = DEFAULT_MAX_CONSECUTIVE_CREDIT_POLL_ERRORS,
 ) -> tuple[int, dict[str, Any]]:
-    """P1-3 + P2-2: Stream RLVR logs to RW train.log while watchdog enforces wall-clock USD & live credit cap."""
+    """P1-3 + P2-2 + R5 P2-2/P2-3: Stream RLVR logs to RW train.log with process-group watchdog & bounded credit errors."""
+    require_ok(
+        type(max_consecutive_credit_errors) is int and max_consecutive_credit_errors >= 1,
+        "ERR_INVALID_WATCHDOG_CONFIG",
+        "max_consecutive_credit_errors must be positive int",
+    )
     stage_halo_cap_micros = int(halo_cap_q * 1_000_000)
     t_sub_start = float(clock_mono_fn())
     last_credit_poll = t_sub_start
     credit_polls = 0
+    consecutive_credit_errors = 0
+    total_credit_errors = 0
+    last_credit_err_msg = ""
     latest_spent_micros = initial_spent_micros
 
     with train_log_path.open("wb") as log_fh:
@@ -867,69 +1154,86 @@ def _run_watched_rlvr_subprocess(
             env=sub_env,
             stdout=log_fh,
             stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
-        while True:
-            rc = proc.poll()
-            now = float(clock_mono_fn())
-            elapsed_total_s = max(0.0, now - t_stage_start)
-            elapsed_sub_s = max(0.0, now - t_sub_start)
-            elapsed_total_ms = int(round(elapsed_total_s * 1000.0))
-            actual_modal_usd_q = Fraction(elapsed_total_ms, 3_600_000) * H200_HOURLY_USD
+        try:
+            while True:
+                rc = proc.poll()
+                now = float(clock_mono_fn())
+                elapsed_total_s = max(0.0, now - t_stage_start)
+                elapsed_sub_s = max(0.0, now - t_sub_start)
+                elapsed_total_ms = int(round(elapsed_total_s * 1000.0))
+                actual_modal_usd_q = Fraction(elapsed_total_ms, 3_600_000) * H200_HOURLY_USD
 
-            if hasattr(client, "credit_summary") and (rc is not None or (now - last_credit_poll) >= credit_poll_interval_s):
-                try:
-                    c_status, c_sum, _ = client.credit_summary(budget_usd=float(HALO_API_BUDGET_USD))
-                    if int(c_status) == 200 and isinstance(c_sum, Mapping):
-                        latest_spent_micros = int(c_sum.get("spent_micros", latest_spent_micros))
-                        credit_polls += 1
-                except Exception:
-                    pass
-                last_credit_poll = now
+                if hasattr(client, "credit_summary") and (rc is not None or (now - last_credit_poll) >= credit_poll_interval_s):
+                    try:
+                        c_status, c_sum, _ = client.credit_summary(budget_usd=float(HALO_API_BUDGET_USD))
+                        if int(c_status) == 200 and isinstance(c_sum, Mapping) and "spent_micros" in c_sum:
+                            latest_spent_micros = int(c_sum["spent_micros"])
+                            credit_polls += 1
+                            consecutive_credit_errors = 0
+                            last_credit_err_msg = ""
+                        else:
+                            consecutive_credit_errors += 1
+                            total_credit_errors += 1
+                            last_credit_err_msg = f"non-200 or malformed credit_summary (status={c_status})"
+                    except Exception as exc:
+                        consecutive_credit_errors += 1
+                        total_credit_errors += 1
+                        last_credit_err_msg = f"{type(exc).__name__}: {exc}"
+                    last_credit_poll = now
 
-            delta_micros = max(0, latest_spent_micros - initial_spent_micros)
-            halo_breached = (latest_spent_micros > pool_micros) or (delta_micros > stage_halo_cap_micros)
-            modal_breached = actual_modal_usd_q > modal_cap_q
-            timeout_breached = elapsed_sub_s >= float(rem_timeout_s)
+                delta_micros = max(0, latest_spent_micros - initial_spent_micros)
+                halo_breached = (latest_spent_micros > pool_micros) or (delta_micros > stage_halo_cap_micros)
+                credit_probe_breached = consecutive_credit_errors >= max_consecutive_credit_errors
+                modal_breached = actual_modal_usd_q > modal_cap_q
+                timeout_breached = elapsed_sub_s >= float(rem_timeout_s)
 
-            if rc is not None:
-                if halo_breached:
-                    raise OrthTriadError(
-                        "ERR_HALO_BUDGET_CAP_EXCEEDED",
-                        f"live White Circle spend breached cap (spent_micros={latest_spent_micros}, delta={delta_micros})",
-                    )
-                if modal_breached:
+                if rc is not None:
+                    if halo_breached:
+                        raise OrthTriadError(
+                            "ERR_HALO_BUDGET_CAP_EXCEEDED",
+                            f"live White Circle spend breached cap (spent_micros={latest_spent_micros}, delta={delta_micros})",
+                        )
+                    if credit_probe_breached:
+                        raise OrthTriadError(
+                            "ERR_HALO_CREDIT_PROBE_FAILED",
+                            f"White Circle credit_summary failed {consecutive_credit_errors} consecutive times: {last_credit_err_msg}",
+                        )
+                    if modal_breached:
+                        raise OrthTriadError(
+                            "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED",
+                            f"actual H200 spend {_fmt_usd(actual_modal_usd_q)} exceeded cap {_fmt_usd(modal_cap_q)}",
+                        )
+                    return int(rc), {
+                        "credit_polls": credit_polls,
+                        "credit_poll_errors": total_credit_errors,
+                        "latest_spent_micros": latest_spent_micros,
+                        "delta_spent_micros": delta_micros,
+                        "process_group_isolated": True,
+                        "watchdog_terminated": False,
+                    }
+
+                if halo_breached or credit_probe_breached or modal_breached or timeout_breached:
+                    _terminate_and_reap_process_group(proc)
+                    if halo_breached:
+                        raise OrthTriadError(
+                            "ERR_HALO_BUDGET_CAP_EXCEEDED",
+                            f"watchdog terminated halo launch: White Circle spend breached cap (spent_micros={latest_spent_micros}, delta={delta_micros})",
+                        )
+                    if credit_probe_breached:
+                        raise OrthTriadError(
+                            "ERR_HALO_CREDIT_PROBE_FAILED",
+                            f"watchdog terminated halo launch after {consecutive_credit_errors} consecutive credit_summary errors: {last_credit_err_msg}",
+                        )
                     raise OrthTriadError(
                         "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED",
-                        f"actual H200 spend {_fmt_usd(actual_modal_usd_q)} exceeded cap {_fmt_usd(modal_cap_q)}",
+                        f"watchdog terminated halo launch: wall-clock/USD cap breached (elapsed={elapsed_sub_s:.1f}s, usd={_fmt_usd(actual_modal_usd_q)})",
                     )
-                return int(rc), {
-                    "credit_polls": credit_polls,
-                    "latest_spent_micros": latest_spent_micros,
-                    "delta_spent_micros": delta_micros,
-                    "watchdog_terminated": False,
-                }
 
-            if halo_breached or modal_breached or timeout_breached:
-                try:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except Exception:
-                        proc.kill()
-                        proc.wait(timeout=5)
-                except Exception:
-                    pass
-                if halo_breached:
-                    raise OrthTriadError(
-                        "ERR_HALO_BUDGET_CAP_EXCEEDED",
-                        f"watchdog terminated halo launch: White Circle spend breached cap (spent_micros={latest_spent_micros}, delta={delta_micros})",
-                    )
-                raise OrthTriadError(
-                    "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED",
-                    f"watchdog terminated halo launch: wall-clock/USD cap breached (elapsed={elapsed_sub_s:.1f}s, usd={_fmt_usd(actual_modal_usd_q)})",
-                )
-
-            sleep_fn(watchdog_poll_s)
+                sleep_fn(watchdog_poll_s)
+        finally:
+            _terminate_and_reap_process_group(proc)
 
 
 def _read_bounded_log_tail(log_path: Path, max_bytes: int = MAX_LOG_TAIL_BYTES) -> bytes:
@@ -954,6 +1258,8 @@ def execute_live_h200_rlvr_stage(
     dataset_path: Path | None = None,
     eval_dataset_path: Path | None = None,
     source_pack_path: Path | None = None,
+    ro_weight_cache: Path | None = None,
+    require_local_weights: bool | None = None,
     env_override: Mapping[str, str] | None = None,
     halo_client: Any = None,
     subprocess_runner: Callable[..., Any] | None = None,
@@ -966,6 +1272,7 @@ def execute_live_h200_rlvr_stage(
     p441_sleep_fn: Callable[[Fraction], None] | None = None,
     commit_volume_fn: Callable[[], None] | None = None,
     credit_poll_interval_s: float = DEFAULT_CREDIT_POLL_INTERVAL_SEC,
+    max_consecutive_credit_errors: int = DEFAULT_MAX_CONSECUTIVE_CREDIT_POLL_ERRORS,
 ) -> dict[str, Any]:
     """Execute the real live H200 OrthTriad + P441 + P440 + HaloClient + HALO RLVR container stage."""
     t_start = float(clock_mono_fn())
@@ -1090,10 +1397,43 @@ def execute_live_h200_rlvr_stage(
     # 7. P2-2: Wrap ALL RW volume artifacts, streamed train.log, and training in `try ... finally: commit_volume_fn()`
     run_out_dir = Path(exec_spec["run_output_dir"])
     run_out_dir.mkdir(parents=True, exist_ok=True)
-    for cache_key in ("HF_HOME", "HF_HUB_CACHE", "HF_DATASETS_CACHE", "UV_CACHE_DIR", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "TMPDIR"):
+    for cache_key in (
+        "HF_HOME",
+        "HF_HUB_CACHE",
+        "HF_DATASETS_CACHE",
+        "UV_CACHE_DIR",
+        "TRITON_CACHE_DIR",
+        "TORCH_HOME",
+        "TORCHINDUCTOR_CACHE_DIR",
+        "CUDA_CACHE_PATH",
+        "TMPDIR",
+    ):
         Path(container_env[cache_key]).mkdir(parents=True, exist_ok=True)
 
     try:
+        # 7b. R5 P1-1: Concrete weight resolution (RO `/wc_cache/hf/hub` hit -> local offline snapshot;
+        #     cold cache -> controlled online Hub download into writable RW `/opti_vol/hf_home/hub`!).
+        eff_ro_weight_cache = (
+            ro_weight_cache
+            if ro_weight_cache is not None
+            else Path(container_env["HALO_READONLY_WEIGHT_CACHE"])
+        )
+        eff_require_local = (
+            require_local_weights
+            if require_local_weights is not None
+            else (env_src.get("HALO_REQUIRE_LOCAL_WEIGHTS", "").strip().lower() in ("1", "true", "yes"))
+        )
+        pinned_rev = MUSE_GLIMMER_PINNED_REV if _is_muse_glimmer_model(eff_model) else None
+        resolved_model_path, resolved_container_env, weight_res = resolve_model_weights_and_offline_env(
+            model_id=eff_model,
+            ro_weight_cache=eff_ro_weight_cache,
+            rw_hub_cache=Path(container_env["HF_HUB_CACHE"]),
+            container_env=container_env,
+            volumes=exec_spec["volumes"],
+            pinned_revision=pinned_rev,
+            require_local_weights=eff_require_local,
+        )
+
         # 8. P1-2: Preflight-validate REAL Offline-GRPO datasets (existence + schema + Airlock + H4) BEFORE launch!
         resolved_train_ds, resolved_eval_ds, dataset_info = prepare_and_validate_stage_datasets(
             stage=stage,
@@ -1104,11 +1444,12 @@ def execute_live_h200_rlvr_stage(
             source_pack_path=source_pack_path,
         )
 
-        # 9. Materialize & Zone-B Airlock-screen HALO v1.3.0 RLVR YAML recipe (with Gemma-4/Muse-Glimmer keys)
+        # 9. Materialize & Zone-B Airlock-screen HALO v1.3.0 RLVR YAML recipe (with resolved model path + Gemma-4/Muse keys)
         recipe_path = Path(exec_spec["recipe_remote_path"])
         recipe_yaml = build_stage_rlvr_recipe_yaml(
             stage=stage,
             model_id=eff_model,
+            resolved_model_path=resolved_model_path,
             max_steps=eff_steps,
             output_dir=str(run_out_dir),
             dataset_path=str(resolved_train_ds),
@@ -1126,7 +1467,7 @@ def execute_live_h200_rlvr_stage(
             dataset_info=dataset_info,
         )
 
-        # 11. P1-3 + P2-2: Execute REAL HALO RLVR subprocess with streamed RW train.log + active budget/wall watchdog
+        # 11. P1-3 + P2-2 + R5 P2-2/P2-3: Execute REAL HALO RLVR subprocess with streamed RW train.log + process-group watchdog
         halo_bin = which_fn("halo")
         require_ok(halo_bin is not None, "ERR_HALO_CLI_MISSING", "halo CLI not found in Hopper container PATH")
         rlvr_argv = [
@@ -1147,7 +1488,7 @@ def execute_live_h200_rlvr_stage(
 
         sub_env = {
             **dict(env_src),
-            **container_env,
+            **resolved_container_env,
             "HALO_MAX_BUDGET_USD": _fmt_usd(eff_halo_cap_q),
         }
         assert_no_writable_env_on_readonly_mounts(sub_env, exec_spec["volumes"])
@@ -1172,8 +1513,10 @@ def execute_live_h200_rlvr_stage(
             rlvr_rc = int(proc.returncode)
             watchdog_res: dict[str, Any] = {
                 "credit_polls": 0,
+                "credit_poll_errors": 0,
                 "latest_spent_micros": spent_micros,
                 "delta_spent_micros": 0,
+                "process_group_isolated": False,
                 "watchdog_terminated": False,
                 "mode": "injected_runner_streamed_log",
             }
@@ -1193,6 +1536,7 @@ def execute_live_h200_rlvr_stage(
                 clock_mono_fn=clock_mono_fn,
                 sleep_fn=sleep_fn,
                 credit_poll_interval_s=credit_poll_interval_s,
+                max_consecutive_credit_errors=max_consecutive_credit_errors,
             )
 
         log_tail_bytes = _read_bounded_log_tail(train_log_path)
@@ -1234,6 +1578,7 @@ def execute_live_h200_rlvr_stage(
                 "train": dataset_info["train"],
                 "eval": dataset_info["eval"],
             },
+            "weight_resolution": weight_res,
             "prelaunch_gates": prelaunch_gate_res,
             "rlvr_command": rlvr_argv,
             "rlvr_returncode": rlvr_rc,
@@ -1521,10 +1866,20 @@ if _modal is not None:
         )
         require_ok(pre["overall_pass"] is True, "ERR_PREFLIGHT_FAILED", "dry-run preflight must pass before live Modal")
         require_ok(pre["halo_client_adapter_present"] is True, "ERR_HALO_CLIENT_MISSING", "halo_client.py must be present to mount into Modal image")
-        # P2-2: Verify RO scale-cache volume exists & has expected corpus BEFORE spinning up billed H200!
+        # P2-2 + R5 P1-1: Verify RO scale-cache volume corpus & HF hub pre-GPU BEFORE spinning up billed H200!
         if stage in ("smoke-1h", "flagship1-8h"):
             vol_entries = scale_cache_vol.listdir("/corpus_stage3")
             require_ok(bool(vol_entries), "ERR_RO_VOLUME_CORPUS_MISSING", f"{MODAL_SCALE_CACHE_VOL}:/corpus_stage3 is empty")
+            eff_req_local = os.environ.get("HALO_REQUIRE_LOCAL_WEIGHTS", "").strip().lower() in ("1", "true", "yes")
+            if eff_req_local:
+                hub_entries = scale_cache_vol.listdir("/hf/hub")
+                exp_slug = _model_hub_cache_slug(str(pre["live_execution_spec"]["model_id"]))
+                has_slug = any(exp_slug in str(getattr(e, "path", e)) for e in hub_entries)
+                require_ok(
+                    has_slug,
+                    "ERR_MODEL_WEIGHTS_MISSING_OFFLINE",
+                    f"{MODAL_SCALE_CACHE_VOL}:/hf/hub missing {exp_slug} while HALO_REQUIRE_LOCAL_WEIGHTS=1",
+                )
         remote_res = STAGE_REMOTE_FNS[stage].remote(policy_ids, model_id, environment_id, max_steps)
         sys.stdout.write(canonical_json_bytes(remote_res).decode("utf-8"))
 

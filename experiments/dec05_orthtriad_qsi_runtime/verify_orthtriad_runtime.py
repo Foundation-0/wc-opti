@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic 3x -I & R5 verifier for wc_opti.orthtriad_qsi_gate runtime engine.
 
-Verifies all 9 operational & safety suites + 77 domain-valid R5 negative controls:
+Verifies all 9 operational & safety suites + 94 domain-valid R5 negative controls:
   1. Single-agent sub-threshold collusion (N=32, T1)
   2. Post-hijack bistable hysteresis recovery (T2)
   3. Rank-deficient channel evasion, Lean T4/hillSat exact parity & DetReduce 16 perms x 5 Split-K = 80 runs 0-bit parity (HB-2)
@@ -641,7 +641,7 @@ def verify_suite_9_p440_dyadic_two_way_stopping() -> dict[str, Any]:
 
 
 def run_r5_negative_controls() -> dict[str, Any]:
-    """77 domain-valid R5 adversarial negative controls across all OrthTriad + P440 + P441 + R2 + R3 + R4 fixes."""
+    """94 domain-valid R5 adversarial negative controls across all OrthTriad + P440 + P441 + R2 + R3 + R4 + R5 fixes."""
     controls: list[dict[str, Any]] = []
 
     # 1. Rank-deficient channel (missing timing channel k_2 = 0)
@@ -1368,6 +1368,63 @@ def run_r5_negative_controls() -> dict[str, Any]:
             lambda: P441CascadeConfig(model_id="cl\u0251ude-4").validate(),
             "ERR_H4_CLAUDE_FORBIDDEN",
             "R5_R4_P2_6_h4_ipa_alpha_claude",
+        )
+    )
+
+    # 78..94: R5 exploit-regression controls closing R4 P1-2 (8 uncompressed stream bypasses),
+    #         P1-3 (7 non-UTF-8 hex fail-open bypasses), and P1-4 (112 KB unmatched stream ReDoS < 50 ms)
+    for r5_lbl, r5_body, r5_code in (
+        ("R5_R5_P1_2_plain_stream_hex_utf16be", b"BT <FEFF202E00610062> Tj ET", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ("R5_R5_P1_2_plain_stream_spaced_hex_utf16be", b"BT <F E F F 2 0 2 E 0 0 6 1> Tj ET", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ("R5_R5_P1_2_plain_stream_octal_utf16be", b"BT (\\376\\377\\040\\056\\000a\\000b) Tj ET", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ("R5_R5_P1_2_plain_stream_octal_ansi_esc", b"BT (\\033[31mFAKE_OK) Tj ET", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ("R5_R5_P1_2_plain_stream_octal_utf8_rlo", b"BT (\\342\\200\\256EVIL) Tj ET", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ("R5_R5_P1_2_plain_stream_octal_nul", b"BT (SAFE\\000EVIL) Tj ET", "ERR_ZONE_B_NUL_BYTE"),
+        ("R5_R5_P1_2_plain_stream_hex_utf8_rlo", b"BT <E2 80 AE 45 56 49 4C> Tj ET", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ("R5_R5_P1_2_plain_stream_hex_ansi_esc", b"BT <1B 5B 33 31 6D 4F 4B> Tj ET", "ERR_ZONE_B_HIDDEN_UNICODE"),
+    ):
+        r5_pdf = b"%PDF-1.7\n1 0 obj << /Length 40 >>\nstream\n" + r5_body + b"\nendstream\nendobj\n"
+        controls.append(
+            _expect_err(
+                lambda p=r5_pdf, n=f"{r5_lbl}.pdf": airlock.inspect_bytes(n, p),
+                r5_code,
+                r5_lbl,
+            )
+        )
+
+    for r5_lbl, r5_hex, r5_code in (
+        ("R5_R5_P1_3_hex_soft_hyphen_ad", b"<AD>", "ERR_ZONE_B_INVALID_UTF8"),
+        ("R5_R5_P1_3_hex_ff_utf8_rlo", b"<FF E2 80 AE 45 56 49 4C>", "ERR_ZONE_B_INVALID_UTF8"),
+        ("R5_R5_P1_3_hex_ff_ansi_esc", b"<FF 1B 5B 33 31 6D 4F 4B>", "ERR_ZONE_B_INVALID_UTF8"),
+        ("R5_R5_P1_3_hex_ff_nul", b"<FF 00 41 42>", "ERR_ZONE_B_NUL_BYTE"),
+        ("R5_R5_P1_3_hex_embedded_bom_00", b"<00 FE FF 20 2E 00 61>", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ("R5_R5_P1_3_hex_embedded_bom_41", b"<41 FE FF 20 2E 00 61>", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        ("R5_R5_P1_3_hex_nonutf8_javascript", b"<80 2F 4A 61 76 61 53 63 72 69 70 74>", "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD"),
+    ):
+        r5_pdf = b"%PDF-1.7\n1 0 obj\n<< /Title " + r5_hex + b" >>\nendobj\n%%EOF\n"
+        controls.append(
+            _expect_err(
+                lambda p=r5_pdf, n=f"{r5_lbl}.pdf": airlock.inspect_bytes(n, p),
+                r5_code,
+                r5_lbl,
+            )
+        )
+
+    unmatched_112kb = b"stream\n" * 16_000
+    controls.append(
+        _expect_fast_err(
+            lambda: airlock.inspect_bytes("unmatched_112kb.txt", unmatched_112kb),
+            "ERR_ZONE_B_PDF_STREAM_BOMB",
+            "R5_R5_P1_4_unmatched_stream_112kb_redos_no_pdf",
+            max_ms=50.0,
+        )
+    )
+    controls.append(
+        _expect_fast_err(
+            lambda: airlock.inspect_bytes("unmatched_112kb.pdf", b"%PDF-1.7\n" + unmatched_112kb),
+            "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+            "R5_R5_P1_4_unmatched_stream_112kb_redos_with_pdf",
+            max_ms=50.0,
         )
     )
 

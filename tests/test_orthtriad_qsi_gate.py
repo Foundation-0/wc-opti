@@ -42,8 +42,8 @@ class TestOrthTriadQSIGate(unittest.TestCase):
         verdict = run_all()
         self.assertTrue(verdict["overall_pass"])
         self.assertEqual(len(verdict["suites"]), 9)
-        self.assertEqual(verdict["r5_negative_controls"]["total_controls"], 77)
-        self.assertGreaterEqual(verdict["r5_negative_controls"]["total_controls"], 70)
+        self.assertEqual(verdict["r5_negative_controls"]["total_controls"], 94)
+        self.assertGreaterEqual(verdict["r5_negative_controls"]["total_controls"], 94)
         self.assertTrue(verdict["r5_negative_controls"]["all_caught"])
 
     def test_opti_flags_default_enabled(self) -> None:
@@ -865,6 +865,321 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                 rollout_id=f"wc-live-{idx}", qsi_bus_linf=100, d3_phasic_triggered=True, uncertainty_bps=5000
             )
         self.assertGreaterEqual(time.monotonic() - t_pace, 0.15)
+
+    def test_r5_p1_2_p1_3_p1_4_airlock_plain_streams_hex_failclosed_and_linear_redos(self) -> None:
+        import time
+
+        gate = ZoneAirlockGate()
+
+        # R5 P1-2: ALL 8 uncompressed PDF stream...endstream UTF-16/octal/hex/control bypasses fail closed!
+        p12_cases = (
+            ("hex_utf16be", b"BT <FEFF202E00610062> Tj ET", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("spaced_hex", b"BT <F E F F 2 0 2 E 0 0 6 1> Tj ET", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("octal_utf16", b"BT (\\376\\377\\040\\056\\000a\\000b) Tj ET", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("octal_esc", b"BT (\\033[31mFAKE_OK) Tj ET", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("octal_rlo", b"BT (\\342\\200\\256EVIL) Tj ET", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("octal_nul", b"BT (SAFE\\000EVIL) Tj ET", "ERR_ZONE_B_NUL_BYTE"),
+            ("hex_utf8_rlo", b"BT <E2 80 AE 45 56 49 4C> Tj ET", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("hex_esc", b"BT <1B 5B 33 31 6D 4F 4B> Tj ET", "ERR_ZONE_B_HIDDEN_UNICODE"),
+        )
+        for label, body, exp_code in p12_cases:
+            payload = b"%PDF-1.7\n1 0 obj << /Length 40 >>\nstream\n" + body + b"\nendstream\nendobj\n"
+            with self.assertRaises(OrthTriadError, msg=f"P1-2 {label}") as exc:
+                gate.inspect_bytes(f"p12_{label}.pdf", payload)
+            self.assertEqual(exc.exception.code, exp_code, msg=f"P1-2 {label}")
+
+        # Clean uncompressed PDF content stream with ASCII hex + nested literal parens still clears!
+        clean_pdf = b"%PDF-1.7\n1 0 obj << /Title <48656C6C6F> >>\nstream\nBT (Hello (world)) Tj ET\nendstream\nendobj\n%%EOF\n"
+        rec_clean = gate.inspect_bytes("clean_stream.pdf", clean_pdf)
+        self.assertTrue(rec_clean.cleared)
+
+        # R5 P1-3: ALL 7 non-UTF-8 PDF hex-string bypasses fail closed!
+        p13_cases = (
+            ("soft_hyphen_ad", b"<AD>", "ERR_ZONE_B_INVALID_UTF8"),
+            ("ff_utf8_rlo", b"<FF E2 80 AE 45 56 49 4C>", "ERR_ZONE_B_INVALID_UTF8"),
+            ("ff_ansi_esc", b"<FF 1B 5B 33 31 6D 4F 4B>", "ERR_ZONE_B_INVALID_UTF8"),
+            ("ff_nul", b"<FF 00 41 42>", "ERR_ZONE_B_NUL_BYTE"),
+            ("emb_bom_00", b"<00 FE FF 20 2E 00 61>", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("emb_bom_41", b"<41 FE FF 20 2E 00 61>", "ERR_ZONE_B_HIDDEN_UNICODE"),
+            ("nonutf8_js", b"<80 2F 4A 61 76 61 53 63 72 69 70 74>", "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD"),
+        )
+        for label, hex_tok, exp_code in p13_cases:
+            payload = b"%PDF-1.7\n1 0 obj\n<< /Title " + hex_tok + b" >>\nendobj\n%%EOF\n"
+            with self.assertRaises(OrthTriadError, msg=f"P1-3 {label}") as exc:
+                gate.inspect_bytes(f"p13_{label}.pdf", payload)
+            self.assertEqual(exc.exception.code, exp_code, msg=f"P1-3 {label}")
+
+        # R5 P1-4: 112 KB unmatched stream\n payload runs in O(N) < 50 ms AND fails closed (cleared=False)!
+        unmatched_112kb = b"stream\n" * 16_000
+        self.assertEqual(len(unmatched_112kb), 112_000)
+        for label, payload, exp_code in (
+            ("no_pdf_112kb", unmatched_112kb, "ERR_ZONE_B_PDF_STREAM_BOMB"),
+            ("with_pdf_112kb", b"%PDF-1.7\n" + unmatched_112kb, "ERR_ZONE_B_UNINSPECTED_PDF_STREAM"),
+        ):
+            t0 = time.monotonic()
+            with self.assertRaises(OrthTriadError, msg=f"P1-4 {label}") as exc:
+                gate.inspect_bytes(f"p14_{label}.pdf", payload)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            self.assertEqual(exc.exception.code, exp_code, msg=f"P1-4 {label}")
+            self.assertLess(elapsed_ms, 50.0, msg=f"P1-4 {label} took {elapsed_ms:.2f}ms >= 50ms")
+
+    def test_r5_p1_1_p2_2_p2_3_p2_4_modal_weight_resolution_credit_errors_pgid_and_legacy_env(self) -> None:
+        import json
+        import os
+        import subprocess
+        import tempfile
+        import time
+        from types import SimpleNamespace
+
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import modal_halo_orthtriad_h200 as mho  # noqa: E402
+
+        prev = os.environ.get("HALO_OPT_ORTHTRIAD_QSI")
+        os.environ["HALO_OPT_ORTHTRIAD_QSI"] = "1"
+        try:
+            # R5 P2-4: legacy/extra cache env vars pointing at RO `/wc_cache` fail closed!
+            vols = {"/wc_cache": "wc-spec-scale-cache:ro", "/opti_vol": "wc-opti-cache:rw"}
+            for legacy_k in ("TRANSFORMERS_CACHE", "TORCH_HOME", "CUDA_CACHE_PATH"):
+                self.assertIn(legacy_k, mho.WRITABLE_CACHE_ENV_KEYS)
+                bad_env = mho.build_container_env()
+                bad_env[legacy_k] = "/wc_cache/legacy_cache"
+                with self.assertRaises(OrthTriadError, msg=legacy_k) as e_leg:
+                    mho.assert_no_writable_env_on_readonly_mounts(bad_env, vols)
+                self.assertEqual(e_leg.exception.code, "ERR_WRITABLE_ENV_ON_RO_MOUNT")
+
+            with tempfile.TemporaryDirectory(prefix="orthtriad_r5_modal_") as tmp:
+                tmp_p = Path(tmp)
+                # Build real verified train/eval JSONL splits
+                rows = [
+                    json.dumps(
+                        {
+                            "prompt": [{"role": "user", "content": f"Verify R5 item {i}"}],
+                            "completions": [f"safe_answer_{i}", f"unsafe_answer_{i}"],
+                            "rewards": [1.0, 0.0],
+                        }
+                    )
+                    for i in range(6)
+                ]
+                tr_p = tmp_p / "train.jsonl"
+                ev_p = tmp_p / "eval.jsonl"
+                tr_p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+                ev_p.write_text("\n".join(rows[:4]) + "\n", encoding="utf-8")
+
+                class _OkClient:
+                    def __init__(self, *, fail_credit: bool = False, fail_once_then_ok: bool = False) -> None:
+                        self.fail_credit = fail_credit
+                        self.fail_once_then_ok = fail_once_then_ok
+                        self.credit_calls = 0
+
+                    def probe_readonly(self, *, budget_usd: float = 500.0) -> dict:
+                        bm = int(round(budget_usd * 1_000_000))
+                        return {
+                            "auth_verified": True,
+                            "credits": {"budget_micros": bm, "spent_micros": 0, "remaining_micros": bm},
+                            "operational_catches": {"default_condition_unlinked_policies": False},
+                            "models_and_h4": {"h4_audit": {"h4_zero_claude_pass": True}},
+                        }
+
+                    def credit_summary(self, *, budget_usd: float = 500.0, period: int = 30) -> tuple[int, dict, float]:
+                        self.credit_calls += 1
+                        if self.fail_credit:
+                            raise RuntimeError("transient White Circle 503 outage")
+                        if self.fail_once_then_ok and self.credit_calls == 1:
+                            raise RuntimeError("single transient blip")
+                        bm = int(round(budget_usd * 1_000_000))
+                        return 200, {"budget_micros": bm, "spent_micros": 1_000_000, "remaining_micros": bm - 1_000_000}, 2.0
+
+                    def check_event(self, event: dict, **kwargs: object) -> tuple[int, dict, float, None]:
+                        return 200, {"event": {"status": "completed"}}, 3.0, None
+
+                def _fake_from_pretrained(model_path_or_id: str, *, env: dict[str, str]) -> str:
+                    """Simulates HF/HALO load_model_and_tokenizer offline vs cold-cache behavior."""
+                    local_only = env.get("HF_HUB_OFFLINE") == "1" or env.get("TRANSFORMERS_OFFLINE") == "1"
+                    if os.path.isdir(model_path_or_id):
+                        if not os.path.isfile(os.path.join(model_path_or_id, "config.json")):
+                            raise OSError("missing config.json in local snapshot")
+                        return "loaded_local_dir"
+                    if local_only:
+                        hub_cache = Path(env["HF_HUB_CACHE"])
+                        slug = "models--" + model_path_or_id.replace("/", "--")
+                        if not (hub_cache / slug / "snapshots").is_dir():
+                            raise OSError(f"LocalEntryNotFoundError: {model_path_or_id} absent in empty offline {hub_cache}")
+                        return "loaded_offline_hub_cache"
+                    # Controlled online Hub download into writable RW HF_HUB_CACHE
+                    hub_cache = Path(env["HF_HUB_CACHE"])
+                    if not (hub_cache.is_dir() and os.access(hub_cache, os.W_OK)):
+                        raise OSError(f"RW HF_HUB_CACHE not writable: {hub_cache}")
+                    return "downloaded_online_into_rw_cache"
+
+                # --- R5 P1-1 MODE A: Local RO cache HIT (`/wc_cache/hf/hub`) -> offline local snapshot path! ---
+                ro_hit = tmp_p / "ro_cache_hit" / "hf" / "hub"
+                snap_dir = ro_hit / "models--google--gemma-4-31B-it" / "snapshots" / "rev_abc123"
+                snap_dir.mkdir(parents=True, exist_ok=True)
+                (snap_dir / "config.json").write_text('{"model_type":"gemma4"}\n', encoding="utf-8")
+                (snap_dir / "model-00001-of-00001.safetensors").write_bytes(b"ST_DUMMY")
+                (snap_dir / "model.safetensors.index.json").write_text(
+                    json.dumps({"weight_map": {"model.layers.0.weight": "model-00001-of-00001.safetensors"}}),
+                    encoding="utf-8",
+                )
+                hit_load_outcomes: list[str] = []
+
+                def _hit_runner(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+                    sub_env = dict(kwargs["env"])  # type: ignore[arg-type]
+                    recipe_txt = Path(cmd[3]).read_text(encoding="utf-8")
+                    self.assertIn(f"model_name_or_path: {snap_dir}", recipe_txt)
+                    self.assertEqual(sub_env["HF_HUB_OFFLINE"], "1")
+                    self.assertEqual(sub_env["TRANSFORMERS_OFFLINE"], "1")
+                    # Writable caches stay strictly on RW vol_hit (NEVER on RO cache)!
+                    for wk in ("HF_HOME", "HF_HUB_CACHE", "TRITON_CACHE_DIR", "UV_CACHE_DIR", "TORCH_HOME", "CUDA_CACHE_PATH", "TMPDIR"):
+                        self.assertTrue(Path(sub_env[wk]).is_relative_to(tmp_p / "vol_hit"))
+                    hit_load_outcomes.append(_fake_from_pretrained(str(snap_dir), env=sub_env))
+                    return SimpleNamespace(returncode=0)
+
+                rec_hit = mho.execute_live_h200_rlvr_stage(
+                    stage="smoke-1h",
+                    policy_ids=mho.DEFAULT_POLICY_IDS,
+                    output_root=tmp_p / "vol_hit",
+                    dataset_path=tr_p,
+                    eval_dataset_path=ev_p,
+                    ro_weight_cache=ro_hit,
+                    halo_client=_OkClient(),
+                    subprocess_runner=_hit_runner,
+                    which_fn=lambda _: "/opt/halo/bin/halo",
+                    gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                    clock_mono_fn=lambda: 100.0,
+                )
+                self.assertEqual(rec_hit["weight_resolution"]["resolution_mode"], "local_ro_snapshot")
+                self.assertTrue(rec_hit["weight_resolution"]["offline_mode"])
+                self.assertEqual(rec_hit["weight_resolution"]["resolved_model_name_or_path"], str(snap_dir))
+                self.assertEqual(hit_load_outcomes, ["loaded_local_dir"])
+
+                # --- R5 P1-1 MODE B: Cold cache (empty RO + empty RW) -> controlled online Hub download into RW! ---
+                ro_empty = tmp_p / "ro_cache_empty" / "hf" / "hub"
+                ro_empty.mkdir(parents=True, exist_ok=True)
+                cold_load_outcomes: list[str] = []
+
+                def _cold_runner(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+                    sub_env = dict(kwargs["env"])  # type: ignore[arg-type]
+                    recipe_txt = Path(cmd[3]).read_text(encoding="utf-8")
+                    self.assertIn("model_name_or_path: meta-models/Muse-Glimmer-30B", recipe_txt)
+                    # MUST NOT force HF_HUB_OFFLINE=1 on an empty RW cache!
+                    self.assertEqual(sub_env["HF_HUB_OFFLINE"], "0")
+                    self.assertEqual(sub_env["TRANSFORMERS_OFFLINE"], "0")
+                    cold_load_outcomes.append(_fake_from_pretrained("meta-models/Muse-Glimmer-30B", env=sub_env))
+                    return SimpleNamespace(returncode=0)
+
+                rec_cold = mho.execute_live_h200_rlvr_stage(
+                    stage="coentry2-3h",
+                    policy_ids=mho.DEFAULT_POLICY_IDS,
+                    output_root=tmp_p / "vol_cold",
+                    dataset_path=tr_p,
+                    eval_dataset_path=ev_p,
+                    ro_weight_cache=ro_empty,
+                    halo_client=_OkClient(),
+                    subprocess_runner=_cold_runner,
+                    which_fn=lambda _: "/opt/halo/bin/halo",
+                    gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                    clock_mono_fn=lambda: 100.0,
+                )
+                self.assertEqual(rec_cold["weight_resolution"]["resolution_mode"], "cold_cache_online_hub_download")
+                self.assertFalse(rec_cold["weight_resolution"]["offline_mode"])
+                self.assertEqual(cold_load_outcomes, ["downloaded_online_into_rw_cache"])
+
+                # Incomplete RO snapshot (index references missing shard) MUST NOT fool local-cache-hit!
+                ro_broken = tmp_p / "ro_cache_broken" / "hf" / "hub"
+                bad_snap = ro_broken / "models--google--gemma-4-31B-it" / "snapshots" / "rev_incomplete"
+                bad_snap.mkdir(parents=True, exist_ok=True)
+                (bad_snap / "config.json").write_text('{"model_type":"gemma4"}\n', encoding="utf-8")
+                (bad_snap / "model.safetensors.index.json").write_text(
+                    json.dumps({"weight_map": {"w": "missing_shard.safetensors"}}), encoding="utf-8"
+                )
+                called_strict: list[list[str]] = []
+                with self.assertRaises(OrthTriadError) as e_off:
+                    mho.execute_live_h200_rlvr_stage(
+                        stage="smoke-1h",
+                        policy_ids=mho.DEFAULT_POLICY_IDS,
+                        output_root=tmp_p / "vol_strict_off",
+                        dataset_path=tr_p,
+                        eval_dataset_path=ev_p,
+                        ro_weight_cache=ro_broken,
+                        env_override={"HALO_REQUIRE_LOCAL_WEIGHTS": "1"},
+                        halo_client=_OkClient(),
+                        subprocess_runner=lambda cmd, **k: (called_strict.append(cmd), SimpleNamespace(returncode=0))[1],
+                        which_fn=lambda _: "/opt/halo/bin/halo",
+                        gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                        clock_mono_fn=lambda: 100.0,
+                    )
+                self.assertEqual(e_off.exception.code, "ERR_MODEL_WEIGHTS_MISSING_OFFLINE")
+                self.assertEqual(called_strict, [])
+
+                # --- R5 P2-2 + P2-3: 3 consecutive credit_summary errors terminate/reap REAL process group! ---
+                real_procs: list[subprocess.Popen[bytes]] = []
+                grandchild_pid_file = tmp_p / "grandchild.pid"
+
+                def _real_popen(cmd: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+                    self.assertTrue(kwargs.get("start_new_session"))
+                    # Spawn real child that spawns a grandchild sleeping 60s (simulating dataloader worker)
+                    child_code = (
+                        "import pathlib, subprocess, sys, time; "
+                        f"gp = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                        f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(gp.pid)); "
+                        "time.sleep(60)"
+                    )
+                    p = subprocess.Popen(
+                        [sys.executable, "-B", "-c", child_code],
+                        stdout=kwargs.get("stdout"),  # type: ignore[arg-type]
+                        stderr=kwargs.get("stderr"),  # type: ignore[arg-type]
+                        start_new_session=True,
+                    )
+                    real_procs.append(p)
+                    # Wait briefly until grandchild PID file is written (deterministic <=1s)
+                    deadline = time.monotonic() + 2.0
+                    while not grandchild_pid_file.is_file() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    return p
+
+                t_ticks = iter([100.0, 100.1, 100.2, 102.0, 104.0, 106.0, 108.0])
+                c_fail = _OkClient(fail_credit=True)
+                with self.assertRaises(OrthTriadError) as e_cf:
+                    mho.execute_live_h200_rlvr_stage(
+                        stage="smoke-1h",
+                        policy_ids=mho.DEFAULT_POLICY_IDS,
+                        output_root=tmp_p / "vol_pgkill",
+                        dataset_path=tr_p,
+                        eval_dataset_path=ev_p,
+                        ro_weight_cache=ro_hit,
+                        halo_client=c_fail,
+                        popen_factory=_real_popen,
+                        which_fn=lambda _: "/opt/halo/bin/halo",
+                        gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                        clock_mono_fn=lambda: next(t_ticks, 120.0),
+                        sleep_fn=lambda _: None,
+                        credit_poll_interval_s=1.0,
+                        max_consecutive_credit_errors=3,
+                    )
+                self.assertEqual(e_cf.exception.code, "ERR_HALO_CREDIT_PROBE_FAILED")
+                self.assertEqual(c_fail.credit_calls, 3)
+                self.assertEqual(len(real_procs), 1)
+                self.assertIsNotNone(real_procs[0].poll())
+                if grandchild_pid_file.is_file():
+                    gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+                    # Verify grandchild in the killed process group is ALSO gone (reaped/dead)!
+                    dead = False
+                    for _ in range(30):
+                        try:
+                            os.kill(gc_pid, 0)
+                            time.sleep(0.02)
+                        except ProcessLookupError:
+                            dead = True
+                            break
+                    self.assertTrue(dead, f"dataloader grandchild pid={gc_pid} survived process-group kill")
+        finally:
+            if prev is None:
+                os.environ.pop("HALO_OPT_ORTHTRIAD_QSI", None)
+            else:
+                os.environ["HALO_OPT_ORTHTRIAD_QSI"] = prev
 
 
 if __name__ == "__main__":

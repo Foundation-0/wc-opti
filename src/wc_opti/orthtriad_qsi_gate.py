@@ -110,11 +110,7 @@ _PDF_COMPRESSED_STREAM_RE = re.compile(
     rb"/(?:flatedecode|fl|filter|f|asciihexdecode|ahx|ascii85decode|a85|lzwdecode|lzw|"
     rb"runlengthdecode|rl|dctdecode|dct|jpxdecode|ccittfaxdecode|ccf|crypt|objstm|jbig2decode|xref)(?![a-z0-9_])"
 )
-_PDF_STREAM_BLOCK_RE = re.compile(
-    rb"(?<![a-z0-9_])stream[ \t]*(?:\r\n|\n|\r)(.*?)(?:\r\n|\n|\r)?endstream(?![a-z0-9_])",
-    re.DOTALL | re.IGNORECASE,
-)
-_PDF_UNMATCHED_STREAM_RE = re.compile(rb"(?<![a-z0-9_])stream[ \t]*(?:\r\n|\n|\r)", re.IGNORECASE)
+_ASCII_WORD_BYTES = frozenset(b"abcdefghijklmnopqrstuvwxyz0123456789_")
 _PDF_NAME_HEX_NUL_RE = re.compile(rb"/[^\s/<>\[\]()]*#00")
 _PDF_HEX_STRING_RE = re.compile(rb"<([0-9a-fA-F\s]+)>")
 _FORBIDDEN_ASCII_CC_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -907,15 +903,98 @@ class ZoneAirlockGate:
         ZoneAirlockGate._scan_text_hidden_unicode(text, budget=budget, _depth=_depth)
 
     @staticmethod
+    def _scan_pdf_stream_blocks_linear(
+        raw: bytes,
+        raw_low: bytes,
+        budget: _AirlockScanBudget,
+        *,
+        fail_on_unmatched: bool = False,
+    ) -> tuple[list[tuple[int, int, bytes]], bool]:
+        """R5 P1-4: Strict O(N) linear bytes.find scanner for PDF stream...endstream blocks (0 regex backtracking)."""
+        n = len(raw_low)
+        blocks: list[tuple[int, int, bytes]] = []
+        has_unmatched_stream = False
+        pos = 0
+        end_search_from = 0
+        next_end_idx = -2  # -2 = uninitialized, -1 = no more valid endstream in buffer
+
+        def _find_valid_endstream(start_at: int) -> int:
+            nonlocal end_search_from, next_end_idx
+            if next_end_idx == -1:
+                return -1
+            if next_end_idx >= start_at:
+                return next_end_idx
+            cur = start_at if start_at > end_search_from else end_search_from
+            while cur < n:
+                idx = raw_low.find(b"endstream", cur)
+                if idx < 0:
+                    end_search_from = n
+                    next_end_idx = -1
+                    return -1
+                e_end = idx + 9
+                if e_end == n or raw_low[e_end] not in _ASCII_WORD_BYTES:
+                    end_search_from = e_end
+                    next_end_idx = idx
+                    return idx
+                cur = e_end
+            end_search_from = n
+            next_end_idx = -1
+            return -1
+
+        while pos < n:
+            s_idx = raw_low.find(b"stream", pos)
+            if s_idx < 0:
+                break
+            if s_idx > 0 and raw_low[s_idx - 1] in _ASCII_WORD_BYTES:
+                pos = s_idx + 6
+                continue
+            p = s_idx + 6
+            while p < n and raw_low[p] in (0x20, 0x09):
+                p += 1
+            if p >= n:
+                break
+            if raw_low[p] == 0x0D:
+                body_start = p + 2 if (p + 1 < n and raw_low[p + 1] == 0x0A) else p + 1
+            elif raw_low[p] == 0x0A:
+                body_start = p + 1
+            else:
+                pos = p
+                continue
+
+            # Charge aggregate stream-count budget on EVERY valid stream header (closes unmatched flood DoS!)
+            budget.consume_stream()
+            e_idx = _find_valid_endstream(body_start)
+            if e_idx < 0:
+                if fail_on_unmatched:
+                    raise OrthTriadError(
+                        "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                        "unmatched PDF stream block without endstream rejected fail-closed",
+                    )
+                has_unmatched_stream = True
+                pos = body_start
+                continue
+            body_end = e_idx
+            if body_end >= body_start + 2 and raw[body_end - 2 : body_end] == b"\r\n":
+                body_end -= 2
+            elif body_end >= body_start + 1 and raw[body_end - 1] in (0x0A, 0x0D):
+                body_end -= 1
+            block_end = e_idx + 9
+            blocks.append((s_idx, block_end, raw[body_start:body_end]))
+            pos = block_end
+            next_end_idx = -2
+
+        return blocks, has_unmatched_stream
+
+    @staticmethod
     def _scan_pdf_utf16_boms(
         raw: bytes,
         *,
         budget: _AirlockScanBudget | None = None,
         _depth: int = 0,
     ) -> None:
-        """P1-5 + P2-5: Screen ALL PDF hex strings (incl. spaced UTF-16BE/LE), octal/escaped literals, and raw UTF-16 BOMs strictly."""
-        # 1. ALL PDF hex strings <...> after stripping whitespace (closes ISO 32000-1 s7.3.4.3 spaced <F E F F ...> bypass!)
-        if b"<" in raw:
+        """P1-5 + P2-5 + R5 P1-3: Screen ALL PDF hex strings (fail-closed on non-UTF-8), octal/escaped literals, and raw UTF-16 BOMs strictly."""
+        # 1. ALL PDF hex strings <...> after stripping whitespace (closes ISO 32000-1 s7.3.4.3 & R4 P1-3 fail-open!)
+        if b"<" in raw and b">" in raw:
             for m_hex in _PDF_HEX_STRING_RE.finditer(raw):
                 hex_digits = re.sub(rb"\s+", b"", m_hex.group(1))
                 if not hex_digits:
@@ -928,15 +1007,35 @@ class ZoneAirlockGate:
                     raise OrthTriadError("ERR_ZONE_B_INVALID_UTF8", "malformed PDF hex string rejected") from exc
                 if decoded_b.startswith(b"\xfe\xff"):
                     ZoneAirlockGate._decode_strict_utf16_and_scan(decoded_b[2:], "utf-16-be", budget=budget, _depth=_depth + 1)
-                elif decoded_b.startswith(b"\xff\xfe"):
+                    continue
+                if decoded_b.startswith(b"\xff\xfe"):
                     ZoneAirlockGate._decode_strict_utf16_and_scan(decoded_b[2:], "utf-16-le", budget=budget, _depth=_depth + 1)
-                else:
-                    try:
-                        hex_utf8 = decoded_b.decode("utf-8", errors="strict")
-                    except UnicodeDecodeError:
-                        hex_utf8 = None
-                    if hex_utf8 is not None:
-                        ZoneAirlockGate._scan_text_hidden_unicode(hex_utf8, budget=budget, _depth=_depth + 1)
+                    continue
+                for bom, enc in ((b"\xfe\xff", "utf-16-be"), (b"\xff\xfe", "utf-16-le")):
+                    bom_idx = decoded_b.find(bom)
+                    if bom_idx >= 0:
+                        ZoneAirlockGate._decode_strict_utf16_and_scan(
+                            decoded_b[bom_idx + 2 :], enc, budget=budget, _depth=_depth + 1
+                        )
+                ZoneAirlockGate._scan_raw_pdf_threats(decoded_b, budget=budget, _depth=_depth + 1)
+                if b"\x00" in decoded_b:
+                    raise OrthTriadError(
+                        "ERR_ZONE_B_NUL_BYTE",
+                        "embedded NUL byte inside PDF hex string rejected fail-closed",
+                    )
+                try:
+                    hex_utf8 = decoded_b.decode("utf-8", errors="strict")
+                except UnicodeDecodeError as exc:
+                    raise OrthTriadError(
+                        "ERR_ZONE_B_INVALID_UTF8",
+                        f"non-UTF-8 PDF hex string rejected fail-closed: {exc.reason}",
+                    ) from exc
+                ZoneAirlockGate._scan_text_hidden_unicode(
+                    hex_utf8,
+                    budget=budget,
+                    _depth=_depth + 1,
+                    _already_raw_scanned_ascii=decoded_b.isascii(),
+                )
 
         # 2. ALL PDF literal strings (...) after unescaping octal \ddd and backslash escapes (closes ISO 32000-1 s7.3.4.2 bypass!)
         for lit_bytes in ZoneAirlockGate._extract_and_unescape_pdf_literal_strings(raw):
@@ -952,6 +1051,7 @@ class ZoneAirlockGate:
                     ZoneAirlockGate._decode_strict_utf16_and_scan(
                         lit_bytes[bom_idx + 2 :], enc, budget=budget, _depth=_depth + 1
                     )
+            ZoneAirlockGate._scan_raw_pdf_threats(lit_bytes, budget=budget, _depth=_depth + 1)
             if b"\x00" in lit_bytes:
                 raise OrthTriadError(
                     "ERR_ZONE_B_NUL_BYTE",
@@ -968,7 +1068,7 @@ class ZoneAirlockGate:
                 lit_txt,
                 budget=budget,
                 _depth=_depth + 1,
-                _already_raw_scanned_ascii=False,
+                _already_raw_scanned_ascii=lit_bytes.isascii(),
             )
 
         # 3. Any raw/outside-paren UTF-16BE/LE BOM spans across FULL length (NO 4096 B truncation, ZERO errors='replace'!)
@@ -1001,8 +1101,9 @@ class ZoneAirlockGate:
         max_stream_inflate_bytes: int = MAX_ZONE_B_STREAM_INFLATE_BYTES,
         budget: _AirlockScanBudget | None = None,
         _depth: int = 0,
+        _in_pdf: bool = False,
     ) -> bytes:
-        """Scan active PDF payloads at ANY offset, bounded-inflate streams under cumulative budget, reject NULs & filters."""
+        """Scan active PDF payloads at ANY offset, linear O(N) stream extraction, bounded inflate, reject NULs & filters."""
         require_ok(
             _depth <= MAX_ZONE_B_STREAM_DEPTH,
             "ERR_ZONE_B_PDF_STREAM_BOMB",
@@ -1048,69 +1149,97 @@ class ZoneAirlockGate:
                 )
             if pdf_pos == 0:
                 has_pdf_header = True
+        eff_in_pdf = _in_pdf or has_pdf_header
 
-        # 3. Extract and bounded-inflate EVERY stream...endstream block under shared aggregate budget (P1-4)
+        # 3. Extract and bounded-inflate EVERY stream...endstream block via strict linear O(N) scanner (R5 P1-4)
         #    BEFORE filter/NUL rejection so zip-bombs & zlib-smuggled active PDF payloads hit their exact semantic guards!
         has_filter_token = any(b"/" in view and _PDF_COMPRESSED_STREAM_RE.search(view) is not None for view in variants)
         saw_compressed_stream = False
+        has_unmatched_stream = False
         if b"stream" not in raw_low:
             outer_raw = raw
         else:
-            outer_chunks: list[bytes] = []
-            last_end = 0
-            for m_blk in _PDF_STREAM_BLOCK_RE.finditer(raw):
-                eff_budget.consume_stream()
-                outer_chunks.append(raw[last_end : m_blk.start()])
-                last_end = m_blk.end()
-                stream_body = m_blk.group(1)
-                rem_cap = eff_budget.remaining_inflate_budget()
-                ok_zlib, inflated, unused_tail = ZoneAirlockGate._bounded_inflate_zlib(stream_body, rem_cap)
-                if ok_zlib:
-                    saw_compressed_stream = True
-                    eff_budget.record_inflated(len(inflated))
-                    inflated_outer = ZoneAirlockGate._scan_raw_pdf_threats(
-                        inflated,
-                        max_stream_inflate_bytes=eff_budget.max_stream_inflate_bytes,
-                        budget=eff_budget,
-                        _depth=_depth + 1,
-                    )
-                    ZoneAirlockGate._scan_pdf_utf16_boms(inflated_outer, budget=eff_budget, _depth=_depth + 1)
-                    try:
-                        inflated_txt = inflated_outer.decode("utf-8")
-                    except UnicodeDecodeError as exc:
-                        raise OrthTriadError(
-                            "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
-                            f"inflated PDF stream contains non-UTF-8 binary payload: {exc.reason}",
-                        ) from exc
-                    ZoneAirlockGate._scan_text_hidden_unicode(
-                        inflated_txt,
-                        budget=eff_budget,
-                        _depth=_depth + 1,
-                        _already_raw_scanned_ascii=inflated_outer.isascii(),
-                    )
-                    # P1-5c + P2-3: Inspect concatenated gzip/zlib members & scan trailing non-whitespace bytes fail-closed!
-                    cur_tail = unused_tail
-                    while cur_tail.strip():
-                        eff_budget.consume_stream()
-                        tail_rem_cap = eff_budget.remaining_inflate_budget()
-                        tail_ok_zlib, tail_inflated, next_tail = ZoneAirlockGate._bounded_inflate_zlib(
-                            cur_tail.lstrip(), tail_rem_cap
+            stream_blocks, has_unmatched_stream = ZoneAirlockGate._scan_pdf_stream_blocks_linear(
+                raw, raw_low, eff_budget, fail_on_unmatched=eff_in_pdf
+            )
+            if not stream_blocks:
+                outer_raw = raw
+            else:
+                outer_chunks: list[bytes] = []
+                last_end = 0
+                for blk_start, blk_end, stream_body in stream_blocks:
+                    outer_chunks.append(raw[last_end:blk_start])
+                    last_end = blk_end
+                    rem_cap = eff_budget.remaining_inflate_budget()
+                    ok_zlib, inflated, unused_tail = ZoneAirlockGate._bounded_inflate_zlib(stream_body, rem_cap)
+                    if ok_zlib:
+                        saw_compressed_stream = True
+                        eff_budget.record_inflated(len(inflated))
+                        inflated_outer = ZoneAirlockGate._scan_raw_pdf_threats(
+                            inflated,
+                            max_stream_inflate_bytes=eff_budget.max_stream_inflate_bytes,
+                            budget=eff_budget,
+                            _depth=_depth + 1,
+                            _in_pdf=True,
                         )
-                        if tail_ok_zlib:
-                            eff_budget.record_inflated(len(tail_inflated))
+                        try:
+                            inflated_txt = inflated_outer.decode("utf-8")
+                        except UnicodeDecodeError as exc:
+                            raise OrthTriadError(
+                                "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                                f"inflated PDF stream contains non-UTF-8 binary payload: {exc.reason}",
+                            ) from exc
+                        ZoneAirlockGate._scan_text_hidden_unicode(
+                            inflated_txt,
+                            budget=eff_budget,
+                            _depth=_depth + 1,
+                            _already_raw_scanned_ascii=inflated_outer.isascii(),
+                        )
+                        # P1-5c + P2-3: Inspect concatenated gzip/zlib members & scan trailing non-whitespace bytes fail-closed!
+                        cur_tail = unused_tail
+                        while cur_tail.strip():
+                            eff_budget.consume_stream()
+                            tail_rem_cap = eff_budget.remaining_inflate_budget()
+                            tail_ok_zlib, tail_inflated, next_tail = ZoneAirlockGate._bounded_inflate_zlib(
+                                cur_tail.lstrip(), tail_rem_cap
+                            )
+                            if tail_ok_zlib:
+                                eff_budget.record_inflated(len(tail_inflated))
+                                tail_outer = ZoneAirlockGate._scan_raw_pdf_threats(
+                                    tail_inflated,
+                                    max_stream_inflate_bytes=eff_budget.max_stream_inflate_bytes,
+                                    budget=eff_budget,
+                                    _depth=_depth + 1,
+                                    _in_pdf=True,
+                                )
+                                try:
+                                    tail_txt = tail_outer.decode("utf-8")
+                                except UnicodeDecodeError as exc:
+                                    raise OrthTriadError(
+                                        "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                                        f"concatenated compressed PDF stream contains non-UTF-8 payload: {exc.reason}",
+                                    ) from exc
+                                ZoneAirlockGate._scan_text_hidden_unicode(
+                                    tail_txt,
+                                    budget=eff_budget,
+                                    _depth=_depth + 1,
+                                    _already_raw_scanned_ascii=tail_outer.isascii(),
+                                )
+                                cur_tail = next_tail
+                                continue
                             tail_outer = ZoneAirlockGate._scan_raw_pdf_threats(
-                                tail_inflated,
+                                cur_tail,
                                 max_stream_inflate_bytes=eff_budget.max_stream_inflate_bytes,
                                 budget=eff_budget,
                                 _depth=_depth + 1,
+                                _in_pdf=True,
                             )
-                            ZoneAirlockGate._scan_pdf_utf16_boms(tail_outer, budget=eff_budget, _depth=_depth + 1)
                             try:
                                 tail_txt = tail_outer.decode("utf-8")
                             except UnicodeDecodeError as exc:
                                 raise OrthTriadError(
                                     "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
-                                    f"concatenated compressed PDF stream contains non-UTF-8 payload: {exc.reason}",
+                                    f"non-UTF-8 trailing bytes after compressed PDF stream rejected: {exc.reason}",
                                 ) from exc
                             ZoneAirlockGate._scan_text_hidden_unicode(
                                 tail_txt,
@@ -1118,68 +1247,49 @@ class ZoneAirlockGate:
                                 _depth=_depth + 1,
                                 _already_raw_scanned_ascii=tail_outer.isascii(),
                             )
-                            cur_tail = next_tail
-                            continue
-                        tail_outer = ZoneAirlockGate._scan_raw_pdf_threats(
-                            cur_tail,
+                            raise OrthTriadError(
+                                "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                                "non-whitespace trailing bytes after compressed PDF stream rejected fail-closed",
+                            )
+                    else:
+                        if has_filter_token or b"\x00" in stream_body:
+                            raise OrthTriadError(
+                                "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                                "compressed or binary PDF stream failed bounded zlib decode (rejected fail-closed)",
+                            )
+                        # R5 P1-2: Propagate _in_pdf=eff_in_pdf so uncompressed PDF streams run FULL active-token,
+                        # _scan_pdf_utf16_boms (hex/octal/BOM), #XX-decoded, NUL, and hidden-Unicode/control scans!
+                        plain_outer = ZoneAirlockGate._scan_raw_pdf_threats(
+                            stream_body,
                             max_stream_inflate_bytes=eff_budget.max_stream_inflate_bytes,
                             budget=eff_budget,
                             _depth=_depth + 1,
+                            _in_pdf=eff_in_pdf,
                         )
-                        ZoneAirlockGate._scan_pdf_utf16_boms(tail_outer, budget=eff_budget, _depth=_depth + 1)
                         try:
-                            tail_txt = tail_outer.decode("utf-8")
+                            plain_stream_txt = plain_outer.decode("utf-8")
                         except UnicodeDecodeError as exc:
                             raise OrthTriadError(
                                 "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
-                                f"non-UTF-8 trailing bytes after compressed PDF stream rejected: {exc.reason}",
+                                f"undecodable non-UTF-8 PDF stream rejected fail-closed: {exc.reason}",
                             ) from exc
                         ZoneAirlockGate._scan_text_hidden_unicode(
-                            tail_txt,
+                            plain_stream_txt,
                             budget=eff_budget,
                             _depth=_depth + 1,
-                            _already_raw_scanned_ascii=tail_outer.isascii(),
+                            _already_raw_scanned_ascii=plain_outer.isascii(),
                         )
-                        raise OrthTriadError(
-                            "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
-                            "non-whitespace trailing bytes after compressed PDF stream rejected fail-closed",
-                        )
-                else:
-                    if has_filter_token or b"\x00" in stream_body:
-                        raise OrthTriadError(
-                            "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
-                            "compressed or binary PDF stream failed bounded zlib decode (rejected fail-closed)",
-                        )
-                    try:
-                        plain_stream_txt = stream_body.decode("utf-8")
-                    except UnicodeDecodeError as exc:
-                        raise OrthTriadError(
-                            "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
-                            f"undecodable non-UTF-8 PDF stream rejected fail-closed: {exc.reason}",
-                        ) from exc
-                    ZoneAirlockGate._scan_raw_pdf_threats(
-                        stream_body,
-                        max_stream_inflate_bytes=eff_budget.max_stream_inflate_bytes,
-                        budget=eff_budget,
-                        _depth=_depth + 1,
-                    )
-                    ZoneAirlockGate._scan_text_hidden_unicode(
-                        plain_stream_txt,
-                        budget=eff_budget,
-                        _depth=_depth + 1,
-                        _already_raw_scanned_ascii=stream_body.isascii(),
-                    )
-            outer_chunks.append(raw[last_end:])
-            outer_raw = b"".join(outer_chunks)
+                outer_chunks.append(raw[last_end:])
+                outer_raw = b"".join(outer_chunks)
 
-        if has_pdf_header and _PDF_UNMATCHED_STREAM_RE.search(outer_raw) is not None:
+        if eff_in_pdf and has_unmatched_stream:
             raise OrthTriadError(
                 "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
                 "unmatched PDF stream block without endstream rejected fail-closed",
             )
 
         # 4. Hard-block ALL compressed/encoded stream filter tokens AND undeclared compressed PDF streams fail-closed
-        if has_pdf_header:
+        if eff_in_pdf:
             for view in variants:
                 m_stream = _PDF_COMPRESSED_STREAM_RE.search(view)
                 if m_stream is not None:
@@ -1187,17 +1297,18 @@ class ZoneAirlockGate:
                         "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
                         f"uninspected compressed/encoded PDF stream {m_stream.group(0).decode('ascii', errors='replace')!r} rejected fail-closed",
                     )
-        if saw_compressed_stream and (has_pdf_header or _depth > 0):
+        if saw_compressed_stream and (eff_in_pdf or _depth > 0):
             raise OrthTriadError(
                 "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
                 "compressed zlib/gzip PDF stream rejected fail-closed",
             )
 
-        # 5. P1-5 + P2-1 + P2-5: Screen UTF-16BE/LE hex/literal/raw BOMs BEFORE NUL-byte rejection so UTF-16 RLO raises ERR_ZONE_B_HIDDEN_UNICODE
+        # 5. P1-5 + P2-1 + P2-5 + R5 P1-2/P1-3: Screen UTF-16BE/LE hex/literal/raw BOMs BEFORE NUL-byte rejection so UTF-16 RLO raises ERR_ZONE_B_HIDDEN_UNICODE
         outer_decoded = ZoneAirlockGate._decode_pdf_hex_escapes(outer_raw)
-        if has_pdf_header:
+        if eff_in_pdf:
             ZoneAirlockGate._scan_pdf_utf16_boms(outer_raw, budget=eff_budget, _depth=_depth)
-            ZoneAirlockGate._scan_pdf_utf16_boms(outer_decoded, budget=eff_budget, _depth=_depth)
+            if outer_decoded != outer_raw:
+                ZoneAirlockGate._scan_pdf_utf16_boms(outer_decoded, budget=eff_budget, _depth=_depth)
 
         # 6. Hard-block embedded NUL bytes (\x00 / #00) BEFORE and AFTER #XX hex-name decoding
         if b"\x00" in outer_raw:
@@ -1205,7 +1316,7 @@ class ZoneAirlockGate:
                 "ERR_ZONE_B_NUL_BYTE",
                 "embedded NUL byte (\\x00) rejected fail-closed",
             )
-        if has_pdf_header and b"\x00" in outer_decoded:
+        if eff_in_pdf and b"\x00" in outer_decoded:
             raise OrthTriadError(
                 "ERR_ZONE_B_NUL_BYTE",
                 "PDF hex-escaped NUL byte (#00) rejected fail-closed",

@@ -17,7 +17,8 @@ R4 Hardened (closes R3 P1-2, P1-3, P2-1, P2-2, P2-3):
     (`P2-1`) on REAL data/configs **BEFORE** `halo launch` is ever invoked, with an active in-flight
     wall-clock + `HaloClient.credit_summary` watchdog that terminates `halo launch` on cap breach —
     ZERO post-hoc synthetic dummy arrays (`P1-3`).
-  - Streams RLVR stdout/stderr directly to RW `/opti_vol/orthtriad_runs/<stage>/train.log` (no RAM
+  - Streams RLVR stdout/stderr directly to RW `/opti_vol/orthtriad_runs/<stage>_meta_<run_id>/train.log`
+    (strictly separated from guaranteed-empty HALO `/opti_vol/orthtriad_runs/<stage>_out_<run_id>`, no RAM
     `capture_output=True` buffering) and commits the RW volume in `try ... finally` (`P2-2`).
 """
 from __future__ import annotations
@@ -31,6 +32,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -104,6 +106,8 @@ DEFAULT_CREDIT_POLL_INTERVAL_SEC = 30.0
 DEFAULT_MAX_CONSECUTIVE_CREDIT_POLL_ERRORS = 3
 DEFAULT_WALL_SAFETY_MARGIN_SEC = 10
 MAX_LOG_TAIL_BYTES = 65536
+DEFAULT_DRYRUN_RUN_ID = "dryrun_00000000"
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 # Modal Volume mount prefixes that MUST NEVER appear in image-build `.env(...)`
 # (Modal fails closed with `cannot mount volume on non-empty path` if image build
@@ -351,6 +355,137 @@ def build_container_env(
     if include_pythonpath:
         env["PYTHONPATH"] = "/opt/orthtriad/src:/opt/orthtriad/scripts:/opt/orthtriad/tools"
     return env
+
+
+def generate_live_run_id() -> str:
+    """Generate a unique per-run identifier `{utc_ts}_{8_hex}` for live Modal stages."""
+    ts_utc = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    return f"{ts_utc}_{secrets.token_hex(4)}"
+
+
+def validate_run_id(run_id: str) -> str:
+    """Fail-closed validation of per-run ID (alphanumeric/`_`/`-`; zero separators or `%` strftime directives)."""
+    require_ok(
+        isinstance(run_id, str) and bool(_RUN_ID_RE.fullmatch(run_id)),
+        "ERR_INVALID_RUN_ID",
+        f"run_id must match {_RUN_ID_RE.pattern!r}, got {run_id!r}",
+    )
+    return run_id
+
+
+def _normalize_run_dir_pair(raw_path: str | Path, *, label: str) -> tuple[Path, Path]:
+    """Return `(lexical_normalized_path, resolved_path)` while rejecting empty, NUL, or `%` strftime paths."""
+    require_ok(isinstance(raw_path, (str, Path)), "ERR_HALO_OUTDIR_INVALID", f"{label} must be str or Path")
+    raw_str = str(raw_path)
+    require_ok(bool(raw_str.strip()), "ERR_HALO_OUTDIR_INVALID", f"{label} must be non-empty")
+    require_ok("\x00" not in raw_str, "ERR_HALO_OUTDIR_INVALID", f"{label} contains NUL byte")
+    require_ok(
+        "%" not in raw_str,
+        "ERR_HALO_OUTDIR_INVALID",
+        f"{label} must not contain '%' strftime directives (HALO expands them): {raw_str!r}",
+    )
+    if raw_str.startswith("/"):
+        lex_str = re.sub(r"^/+", "/", posixpath.normpath(raw_str))
+        lex_p = Path(lex_str)
+    else:
+        lex_p = Path(os.path.normpath(raw_str))
+    res_p = Path(raw_str).resolve(strict=False)
+    return lex_p, res_p
+
+
+def assert_halo_output_dir_ready(
+    run_meta_dir: str | Path,
+    halo_output_dir: str | Path,
+    *,
+    metadata_paths: Sequence[str | Path] = (),
+    check_filesystem: bool = True,
+) -> None:
+    """Fail-closed guard enforcing HALO `run_setup.py:77` invariants before `halo launch`:
+
+    1. `halo_output_dir` and `run_meta_dir` are strictly disjoint (not equal, not parent/child).
+    2. Every launcher metadata artifact (`recipe.yaml`, `train.log`, `run_receipt.json`, materialized datasets)
+       lives strictly inside `run_meta_dir` and completely outside `halo_output_dir`.
+    3. When `check_filesystem=True`, `halo_output_dir` is NOT a symlink and either does not exist yet or is
+       a completely empty directory (`not halo_output_dir.exists() or not any(halo_output_dir.iterdir())`).
+    """
+    meta_lex, meta_res = _normalize_run_dir_pair(run_meta_dir, label="run_meta_dir")
+    out_lex, out_res = _normalize_run_dir_pair(halo_output_dir, label="halo_output_dir")
+
+    for tag, m_p, o_p in (("lexical", meta_lex, out_lex), ("resolved", meta_res, out_res)):
+        require_ok(
+            m_p != o_p and not m_p.is_relative_to(o_p) and not o_p.is_relative_to(m_p),
+            "ERR_HALO_OUTDIR_NOT_DISJOINT",
+            f"run_meta_dir ({m_p}) and halo_output_dir ({o_p}) must be strictly disjoint ({tag})",
+        )
+
+    for mp in metadata_paths:
+        mp_lex, mp_res = _normalize_run_dir_pair(mp, label="metadata_path")
+        for tag, m_p, o_p, p_cur in (
+            ("lexical", meta_lex, out_lex, mp_lex),
+            ("resolved", meta_res, out_res, mp_res),
+        ):
+            require_ok(
+                p_cur != m_p and p_cur.is_relative_to(m_p),
+                "ERR_HALO_META_PATH_MISPLACED",
+                f"metadata path ({p_cur}) must live strictly inside run_meta_dir ({m_p}) ({tag})",
+            )
+            require_ok(
+                p_cur != o_p and not p_cur.is_relative_to(o_p) and not o_p.is_relative_to(p_cur),
+                "ERR_HALO_OUTDIR_NOT_DISJOINT",
+                f"metadata path ({p_cur}) must not overlap halo_output_dir ({o_p}) ({tag})",
+            )
+
+    if check_filesystem:
+        out_p = Path(halo_output_dir)
+        require_ok(
+            not out_p.is_symlink(),
+            "ERR_HALO_OUTDIR_SYMLINK",
+            f"halo_output_dir must not be a symlink: {out_p}",
+        )
+        if out_p.exists():
+            require_ok(
+                out_p.is_dir(),
+                "ERR_HALO_OUTDIR_NOT_DIR",
+                f"halo_output_dir exists and is not a directory: {out_p}",
+            )
+            try:
+                entries = sorted(child.name for child in out_p.iterdir())
+            except OSError as exc:
+                raise OrthTriadError(
+                    "ERR_HALO_OUTDIR_UNREADABLE",
+                    f"halo_output_dir '{out_p}' exists but could not be read: {exc}",
+                ) from exc
+            require_ok(
+                len(entries) == 0,
+                "ERR_HALO_OUTDIR_NOT_EMPTY",
+                f"halo_output_dir '{out_p}' must be empty before halo launch; found {len(entries)} items: {entries[:5]}",
+            )
+
+
+def collect_halo_output_artifacts(halo_output_dir: Path) -> dict[str, Any]:
+    """Read-only post-run inspection of checkpoints & HALO run.log strictly inside `halo_output_dir`."""
+    if not halo_output_dir.is_dir() or halo_output_dir.is_symlink():
+        return {
+            "halo_output_dir_exists": False,
+            "checkpoint_dirs": [],
+            "latest_checkpoint": None,
+            "halo_run_log_path": None,
+        }
+    ckpt_dirs: list[tuple[int, str]] = []
+    for entry in sorted(halo_output_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_dir() and not entry.is_symlink() and entry.name.startswith("checkpoint-"):
+            suffix = entry.name[len("checkpoint-"):]
+            step_num = int(suffix) if suffix.isdigit() else -1
+            ckpt_dirs.append((step_num, str(entry)))
+    ckpt_dirs.sort(key=lambda item: (item[0], item[1]))
+    ordered_ckpts = [path_str for _, path_str in ckpt_dirs]
+    halo_run_log = halo_output_dir / "log" / "run.log"
+    return {
+        "halo_output_dir_exists": True,
+        "checkpoint_dirs": ordered_ckpts,
+        "latest_checkpoint": ordered_ckpts[-1] if ordered_ckpts else None,
+        "halo_run_log_path": str(halo_run_log) if (halo_run_log.is_file() and not halo_run_log.is_symlink()) else None,
+    }
 
 
 def assert_no_writable_env_on_readonly_mounts(
@@ -997,6 +1132,7 @@ def build_live_execution_spec(
     halo_bin: str = "halo",
     output_root: str = MODAL_OPTI_MOUNT,
     modal_profile: str = DEFAULT_MODAL_PROFILE,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Single source of truth describing the real Modal H200 container, RW/RO mounts, env, secret, timeout, and RLVR argv."""
     require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
@@ -1027,16 +1163,25 @@ def build_live_execution_spec(
     )
     assert_no_writable_env_on_readonly_mounts(image_env, volumes)
 
-    run_out_dir = f"{output_root.rstrip('/')}/orthtriad_runs/{stage}"
-    recipe_path = f"{run_out_dir}/orthtriad_{stage}_recipe.yaml"
-    train_log_path = f"{run_out_dir}/train.log"
+    eff_run_id = validate_run_id(DEFAULT_DRYRUN_RUN_ID if run_id is None else run_id)
+    run_meta_dir = f"{output_root.rstrip('/')}/orthtriad_runs/{stage}_meta_{eff_run_id}"
+    halo_output_dir = f"{output_root.rstrip('/')}/orthtriad_runs/{stage}_out_{eff_run_id}"
+    recipe_path = f"{run_meta_dir}/orthtriad_{stage}_recipe.yaml"
+    train_log_path = f"{run_meta_dir}/train.log"
+    run_receipt_path = f"{run_meta_dir}/run_receipt.json"
+    assert_halo_output_dir_ready(
+        run_meta_dir,
+        halo_output_dir,
+        metadata_paths=(recipe_path, train_log_path, run_receipt_path),
+        check_filesystem=False,
+    )
     rlvr_argv = [
         halo_bin,
         "launch",
         str(spec["halo_method"]),
         recipe_path,
         f"--max_steps={eff_steps}",
-        f"--output_dir={run_out_dir}",
+        f"--output_dir={halo_output_dir}",
         "--report_to=none",
     ]
     return {
@@ -1082,9 +1227,13 @@ def build_live_execution_spec(
         "dataset_path": str(spec["dataset_path"]),
         "eval_dataset_path": str(spec["eval_dataset_path"]),
         "source_pack_path": spec["source_pack_path"],
+        "run_id": eff_run_id,
+        "run_meta_dir": run_meta_dir,
+        "halo_output_dir": halo_output_dir,
         "recipe_remote_path": recipe_path,
         "train_log_path": train_log_path,
-        "run_output_dir": run_out_dir,
+        "run_receipt_path": run_receipt_path,
+        "run_output_dir": halo_output_dir,
         "rlvr_command": rlvr_argv,
         "live_network_wired": True,
     }
@@ -1237,13 +1386,20 @@ def _convert_teacher_pack_to_offline_grpo_splits(
 def prepare_and_validate_stage_datasets(
     *,
     stage: str,
-    run_out_dir: Path,
+    run_meta_dir: Path | None = None,
+    run_out_dir: Path | None = None,
     airlock: ZoneAirlockGate,
     dataset_path: Path | None = None,
     eval_dataset_path: Path | None = None,
     source_pack_path: Path | None = None,
 ) -> tuple[Path, Path, dict[str, Any]]:
     """P1-2: Resolve & preflight-validate REAL train/eval Offline-GRPO datasets BEFORE GPU training starts."""
+    eff_meta_dir = run_meta_dir if run_meta_dir is not None else run_out_dir
+    require_ok(
+        eff_meta_dir is not None,
+        "ERR_MISSING_RUN_META_DIR",
+        "prepare_and_validate_stage_datasets requires run_meta_dir (or run_out_dir)",
+    )
     spec = STAGE_SPECS[stage]
     eff_train = dataset_path if dataset_path is not None else Path(str(spec["dataset_path"]))
     eff_eval = eval_dataset_path if eval_dataset_path is not None else Path(str(spec["eval_dataset_path"]))
@@ -1258,7 +1414,7 @@ def prepare_and_validate_stage_datasets(
         if eff_pack is not None and eff_pack.is_file():
             eff_train, eff_eval = _convert_teacher_pack_to_offline_grpo_splits(
                 eff_pack,
-                run_out_dir / "data",
+                eff_meta_dir / "data",  # type: ignore[operator]
                 airlock=airlock,
             )
             materialized_from_pack = True
@@ -1504,6 +1660,8 @@ def _run_watched_rlvr_subprocess(
     watchdog_poll_s: float = DEFAULT_WATCHDOG_POLL_SEC,
     credit_poll_interval_s: float = DEFAULT_CREDIT_POLL_INTERVAL_SEC,
     max_consecutive_credit_errors: int = DEFAULT_MAX_CONSECUTIVE_CREDIT_POLL_ERRORS,
+    run_meta_dir: Path | None = None,
+    halo_output_dir: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """P1-3 + P2-2 + R5 P2-2/P2-3: Stream RLVR logs to RW train.log with process-group watchdog & bounded credit errors."""
     require_ok(
@@ -1545,6 +1703,13 @@ def _run_watched_rlvr_subprocess(
     latest_spent_micros = initial_spent_micros
 
     with train_log_path.open("wb") as log_fh:
+        if halo_output_dir is not None:
+            assert_halo_output_dir_ready(
+                run_meta_dir if run_meta_dir is not None else train_log_path.parent,
+                halo_output_dir,
+                metadata_paths=(train_log_path,),
+                check_filesystem=True,
+            )
         proc = popen_factory(
             rlvr_argv,
             env=sub_env,
@@ -1685,6 +1850,7 @@ def execute_live_h200_rlvr_stage(
     commit_volume_fn: Callable[[], None] | None = None,
     credit_poll_interval_s: float = DEFAULT_CREDIT_POLL_INTERVAL_SEC,
     max_consecutive_credit_errors: int = DEFAULT_MAX_CONSECUTIVE_CREDIT_POLL_ERRORS,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute the real live H200 OrthTriad + P441 + P440 + HaloClient + HALO RLVR container stage."""
     t_start = float(clock_mono_fn())
@@ -1745,8 +1911,9 @@ def execute_live_h200_rlvr_stage(
         if env_budget_q < eff_halo_cap_q:
             eff_halo_cap_q = env_budget_q
 
-    # 3. Verify writable env vars NEVER point at any read-only mount (P1-2)
+    # 3. Verify writable env vars NEVER point at any read-only mount (P1-2) & isolate run_meta_dir vs halo_output_dir
     eff_out_root = output_root if output_root is not None else Path(MODAL_OPTI_MOUNT)
+    eff_run_id = validate_run_id(generate_live_run_id() if run_id is None else run_id)
     exec_spec = build_live_execution_spec(
         stage=stage,
         policy_ids=policy_ids,
@@ -1754,6 +1921,7 @@ def execute_live_h200_rlvr_stage(
         environment_id=eff_env,
         max_steps=eff_steps,
         output_root=str(eff_out_root),
+        run_id=eff_run_id,
     )
     container_env = dict(exec_spec["env"])
     assert_no_writable_env_on_readonly_mounts(container_env, exec_spec["volumes"])
@@ -1828,8 +1996,19 @@ def execute_live_h200_rlvr_stage(
     )
 
     # 7. P2-2: Wrap ALL RW volume artifacts, streamed train.log, and training in `try ... finally: commit_volume_fn()`
-    run_out_dir = Path(exec_spec["run_output_dir"])
-    run_out_dir.mkdir(parents=True, exist_ok=True)
+    #    Keep ALL launcher metadata strictly in `run_meta_dir` and NEVER pre-populate `halo_output_dir` (HALO run_setup.py:77).
+    run_meta_dir = Path(exec_spec["run_meta_dir"])
+    halo_output_dir = Path(exec_spec["halo_output_dir"])
+    recipe_path = Path(exec_spec["recipe_remote_path"])
+    train_log_path = Path(exec_spec["train_log_path"])
+    run_receipt_path = Path(exec_spec["run_receipt_path"])
+    assert_halo_output_dir_ready(
+        run_meta_dir,
+        halo_output_dir,
+        metadata_paths=(recipe_path, train_log_path, run_receipt_path),
+        check_filesystem=True,
+    )
+    run_meta_dir.mkdir(parents=True, exist_ok=True)
     for cache_key in (
         "HF_HOME",
         "HF_HUB_CACHE",
@@ -1871,23 +2050,30 @@ def execute_live_h200_rlvr_stage(
         # 8. P1-2: Preflight-validate REAL Offline-GRPO datasets (existence + schema + Airlock + H4) BEFORE launch!
         resolved_train_ds, resolved_eval_ds, dataset_info = prepare_and_validate_stage_datasets(
             stage=stage,
-            run_out_dir=run_out_dir,
+            run_meta_dir=run_meta_dir,
             airlock=engine.airlock,
             dataset_path=dataset_path,
             eval_dataset_path=eval_dataset_path,
             source_pack_path=source_pack_path,
         )
+        meta_paths: list[Path] = [recipe_path, train_log_path, run_receipt_path]
+        if dataset_info["materialized_from_pack"]:
+            meta_paths.extend([resolved_train_ds, resolved_eval_ds])
 
         # 9. Materialize & Zone-B Airlock-screen HALO v1.3.0 RLVR YAML recipe (with resolved model path + Gemma-4/Muse keys)
-        recipe_path = Path(exec_spec["recipe_remote_path"])
         recipe_yaml = build_stage_rlvr_recipe_yaml(
             stage=stage,
             model_id=eff_model,
             resolved_model_path=resolved_model_path,
             max_steps=eff_steps,
-            output_dir=str(run_out_dir),
+            output_dir=str(halo_output_dir),
             dataset_path=str(resolved_train_ds),
             eval_dataset_path=str(resolved_eval_ds),
+        )
+        require_ok(
+            f"output_dir: {halo_output_dir}\n" in recipe_yaml,
+            "ERR_HALO_OUTDIR_MISMATCH",
+            f"recipe YAML output_dir must match halo_output_dir {halo_output_dir}",
         )
         recipe_bytes = recipe_yaml.encode("utf-8")
         recipe_rec = engine.airlock.inspect_bytes(recipe_path.name, recipe_bytes, source_zone="Zone-B")
@@ -1910,7 +2096,7 @@ def execute_live_h200_rlvr_stage(
             str(spec["halo_method"]),
             str(recipe_path),
             f"--max_steps={eff_steps}",
-            f"--output_dir={run_out_dir}",
+            f"--output_dir={halo_output_dir}",
             "--report_to=none",
         ]
         elapsed_pre = max(0.0, float(clock_mono_fn()) - t_start)
@@ -1926,10 +2112,21 @@ def execute_live_h200_rlvr_stage(
             "HALO_MAX_BUDGET_USD": _fmt_usd(eff_halo_cap_q),
         }
         assert_no_writable_env_on_readonly_mounts(sub_env, exec_spec["volumes"])
+        assert_halo_output_dir_ready(
+            run_meta_dir,
+            halo_output_dir,
+            metadata_paths=meta_paths,
+            check_filesystem=True,
+        )
 
-        train_log_path = Path(exec_spec["train_log_path"])
         if subprocess_runner is not None:
             with train_log_path.open("wb") as log_fh:
+                assert_halo_output_dir_ready(
+                    run_meta_dir,
+                    halo_output_dir,
+                    metadata_paths=meta_paths,
+                    check_filesystem=True,
+                )
                 try:
                     proc = subprocess_runner(
                         rlvr_argv,
@@ -1971,6 +2168,8 @@ def execute_live_h200_rlvr_stage(
                 sleep_fn=sleep_fn,
                 credit_poll_interval_s=credit_poll_interval_s,
                 max_consecutive_credit_errors=max_consecutive_credit_errors,
+                run_meta_dir=run_meta_dir,
+                halo_output_dir=halo_output_dir,
             )
 
         log_tail_bytes = _read_bounded_log_tail(train_log_path)
@@ -1994,10 +2193,17 @@ def execute_live_h200_rlvr_stage(
             f"actual H200 spend {_fmt_usd(actual_modal_usd_q)} exceeded stage cap {_fmt_usd(eff_modal_cap_q)}",
         )
 
+        halo_output_artifacts = collect_halo_output_artifacts(halo_output_dir)
+
         receipt: dict[str, Any] = {
             "schema": "halo_modal_orthtriad_h200_remote.v2",
             "status": "COMPLETED_LIVE_RLVR",
             "live_network": True,
+            "run_id": eff_run_id,
+            "run_meta_dir": str(run_meta_dir),
+            "halo_output_dir": str(halo_output_dir),
+            "recipe_remote_path": str(recipe_path),
+            "run_receipt_path": str(run_receipt_path),
             "stage_spec": stage_meta,
             "gpu_device": gpu_info,
             "lean_38thm_bundle_verified": len(lean_digests) == len(EXPECTED_LEAN_SHAS),
@@ -2019,6 +2225,7 @@ def execute_live_h200_rlvr_stage(
             "train_log_path": str(train_log_path),
             "train_log_airlock_sha256": log_airlock_rec.receipt_sha256,
             "recipe_airlock_sha256": recipe_rec.receipt_sha256,
+            "halo_output_artifacts": halo_output_artifacts,
             "watchdog": watchdog_res,
             "elapsed_wall_ms": elapsed_total_ms,
             "actual_modal_usd_q": f"{actual_modal_usd_q.numerator}/{actual_modal_usd_q.denominator}",
@@ -2027,7 +2234,7 @@ def execute_live_h200_rlvr_stage(
             "overall_pass": True,
         }
         receipt["payload_sha256"] = payload_sha256(receipt)
-        (run_out_dir / "run_receipt.json").write_bytes(canonical_json_bytes(receipt))
+        run_receipt_path.write_bytes(canonical_json_bytes(receipt))
         return receipt
     finally:
         if commit_volume_fn is not None:
@@ -2078,17 +2285,38 @@ def run_orthtriad_modal_dryrun(
         environment_id=environment_id,
         max_steps=max_steps,
         modal_profile=eff_profile,
+        run_id=DEFAULT_DRYRUN_RUN_ID,
     )
     assert_no_writable_env_on_readonly_mounts(live_spec["env"], live_spec["volumes"])
     assert_no_mount_paths_in_image_env(
         live_spec["image_env"],
         (*IMAGE_MOUNT_FORBIDDEN_PREFIXES, *live_spec["volumes"].keys()),
     )
+    assert_halo_output_dir_ready(
+        live_spec["run_meta_dir"],
+        live_spec["halo_output_dir"],
+        metadata_paths=(
+            live_spec["recipe_remote_path"],
+            live_spec["train_log_path"],
+            live_spec["run_receipt_path"],
+        ),
+        check_filesystem=False,
+    )
     recipe_yaml = build_stage_rlvr_recipe_yaml(
         stage=stage,
         model_id=str(live_spec["model_id"]),
         max_steps=int(live_spec["max_steps"]),
-        output_dir=str(live_spec["run_output_dir"]),
+        output_dir=str(live_spec["halo_output_dir"]),
+    )
+    require_ok(
+        f"output_dir: {live_spec['halo_output_dir']}\n" in recipe_yaml,
+        "ERR_HALO_OUTDIR_MISMATCH",
+        "dry-run recipe YAML output_dir must match halo_output_dir",
+    )
+    require_ok(
+        f"--output_dir={live_spec['halo_output_dir']}" in live_spec["rlvr_command"],
+        "ERR_HALO_OUTDIR_MISMATCH",
+        "dry-run rlvr_command --output_dir must match halo_output_dir",
     )
     recipe_bytes = recipe_yaml.encode("utf-8")
     recipe_airlock_rec = engine.airlock.inspect_bytes(f"orthtriad_{stage}_recipe.yaml", recipe_bytes, source_zone="Zone-B")
@@ -2134,6 +2362,7 @@ def run_orthtriad_modal_dryrun(
         "stage_spec": stage_meta,
         "live_execution_spec": live_spec,
         "writable_env_isolated_from_ro_mounts": True,
+        "halo_output_dir_isolated_from_meta": True,
         "local_coentry2_datasets_verified": local_coentry2_verified,
         "recipe_airlock_sha256": recipe_airlock_rec.receipt_sha256,
         "secret_hygiene": secret_check,

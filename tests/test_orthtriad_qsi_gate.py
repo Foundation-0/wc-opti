@@ -576,9 +576,13 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                     )
                 self.assertEqual(e_rc.exception.code, "ERR_RLVR_SUBPROCESS_FAILED")
                 self.assertEqual(fail_committed, [True])
-                fail_log = tmp_p / "vol_fail" / "orthtriad_runs" / "smoke-1h" / "train.log"
+                fail_runs_dir = tmp_p / "vol_fail" / "orthtriad_runs"
+                fail_logs = sorted(fail_runs_dir.glob("smoke-1h_meta_*/train.log"))
+                self.assertEqual(len(fail_logs), 1, f"expected 1 train.log in smoke-1h_meta_*, got {fail_logs}")
+                fail_log = fail_logs[0]
                 self.assertTrue(fail_log.is_file())
                 self.assertIn("FATAL OOM diagnostic line", fail_log.read_text(encoding="utf-8"))
+                self.assertEqual(list(fail_runs_dir.glob("smoke-1h_out_*/train.log")), [])
         finally:
             if prev is None:
                 os.environ.pop("HALO_OPT_ORTHTRIAD_QSI", None)
@@ -2272,6 +2276,410 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                 self.assertEqual(captured_sub_env["HALO_READONLY_WEIGHT_CACHE"], "/wc_cache/hf/hub:/hf_cache/hf/hub")
                 self.assertEqual(captured_sub_env["PYTHONPATH"], mho._IMAGE_ENV["PYTHONPATH"])
                 self.assertTrue(all(captured_dirs_exist.values()), f"runtime mkdir -p missed dirs: {captured_dirs_exist}")
+        finally:
+            if prev_qsi is None:
+                os.environ.pop("HALO_OPT_ORTHTRIAD_QSI", None)
+            else:
+                os.environ["HALO_OPT_ORTHTRIAD_QSI"] = prev_qsi
+
+    def test_r5_halo_output_dir_separated_from_run_meta_and_empty_prelaunch(self) -> None:
+        """R5 regression: `run_meta_dir` (`recipe.yaml`, `train.log`, `run_receipt.json`, pack splits) is strictly
+        disjoint from guaranteed-empty `halo_output_dir` right before `halo launch`, passing HALO `run_setup.py:77`."""
+        import json
+        import os
+        import tempfile
+        from types import SimpleNamespace
+        import warnings
+
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import modal_halo_orthtriad_h200 as mho  # noqa: E402
+
+        halo_repo = Path(__file__).resolve().parents[2] / "halo-private"
+        real_validate_output_dir = None
+        if halo_repo.is_dir():
+            run_setup_file = halo_repo / "halo" / "entrypoints" / "run_setup.py"
+            self.assertTrue(run_setup_file.is_file())
+            run_setup_src = run_setup_file.read_text(encoding="utf-8")
+            self.assertIn("def _validate_output_dir(output_dir: str)", run_setup_src)
+            self.assertIn("RUN_LOG_DIR_NAME", run_setup_src)
+            self.assertIn("RUN_PLAN_FILE", run_setup_src)
+            if str(halo_repo) not in sys.path:
+                sys.path.insert(0, str(halo_repo))
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    from halo.entrypoints.run_setup import _validate_output_dir as _halo_validate_output_dir  # type: ignore[import-not-found]
+                real_validate_output_dir = _halo_validate_output_dir
+            except ModuleNotFoundError:
+                # Sibling halo-private requires optional `httpx` not installed in CPU-only stdlib/aletheia venv;
+                # enforce the verbatim `halo/entrypoints/run_setup.py:40-67` `_validate_output_dir` invariant below.
+                real_validate_output_dir = None
+
+        def _validate_halo_run_setup_invariant(output_dir: str) -> None:
+            if real_validate_output_dir is not None:
+                real_validate_output_dir(output_dir)
+                return
+            if os.path.exists(output_dir):
+                entries = os.listdir(output_dir)
+                contents = [
+                    item
+                    for item in entries
+                    if item not in ("log", "_halo_run_plan.json")
+                    and not item.startswith((".halo_fs_probe_", "_reference_cache"))
+                ]
+                if contents:
+                    raise ValueError(
+                        f"Output directory '{output_dir}' already exists and is not empty. "
+                        f"Found {len(contents)} items: {contents[:5]}."
+                    )
+
+        prev_qsi = os.environ.get("HALO_OPT_ORTHTRIAD_QSI")
+        try:
+            os.environ["HALO_OPT_ORTHTRIAD_QSI"] = "1"
+
+            # 1. Unique live run_id generation + fail-closed validation (zero path separators / '%' strftime directives)
+            rid_a = mho.generate_live_run_id()
+            rid_b = mho.generate_live_run_id()
+            self.assertNotEqual(rid_a, rid_b)
+            self.assertEqual(mho.validate_run_id(rid_a), rid_a)
+            self.assertEqual(mho.validate_run_id(rid_b), rid_b)
+            for bad_rid in ("", "../escape", "a/b", "run_%Y%m%d", ".hidden", "has space"):
+                with self.assertRaises(OrthTriadError) as e_rid:
+                    mho.validate_run_id(bad_rid)
+                self.assertEqual(e_rid.exception.code, "ERR_INVALID_RUN_ID")
+
+            # 2. Spec & deterministic dry-run isolation across ALL 3 stages (`smoke-1h`, `coentry2-3h`, `flagship1-8h`)
+            for stg in ("smoke-1h", "coentry2-3h", "flagship1-8h"):
+                spec = mho.build_live_execution_spec(stage=stg, policy_ids=mho.DEFAULT_POLICY_IDS)
+                self.assertEqual(spec["run_id"], mho.DEFAULT_DRYRUN_RUN_ID)
+                meta_p = Path(spec["run_meta_dir"])
+                out_p = Path(spec["halo_output_dir"])
+                self.assertEqual(meta_p.name, f"{stg}_meta_{mho.DEFAULT_DRYRUN_RUN_ID}")
+                self.assertEqual(out_p.name, f"{stg}_out_{mho.DEFAULT_DRYRUN_RUN_ID}")
+                self.assertNotEqual(meta_p, out_p)
+                self.assertFalse(meta_p.is_relative_to(out_p))
+                self.assertFalse(out_p.is_relative_to(meta_p))
+                for mp_key in ("recipe_remote_path", "train_log_path", "run_receipt_path"):
+                    mp = Path(spec[mp_key])
+                    self.assertTrue(mp.is_relative_to(meta_p))
+                    self.assertFalse(mp.is_relative_to(out_p))
+                self.assertIn(f"--output_dir={out_p}", spec["rlvr_command"])
+                self.assertIn(spec["recipe_remote_path"], spec["rlvr_command"])
+
+                dr1 = mho.run_orthtriad_modal_dryrun(stage=stg)
+                dr2 = mho.run_orthtriad_modal_dryrun(stage=stg)
+                self.assertTrue(dr1["halo_output_dir_isolated_from_meta"])
+                self.assertEqual(dr1["payload_sha256"], dr2["payload_sha256"])
+
+            # 3. Direct R5 negative controls on `assert_halo_output_dir_ready`
+            with tempfile.TemporaryDirectory(prefix="orthtriad_r5_outdir_") as td:
+                tmp_p = Path(td)
+                meta_d = tmp_p / "meta"
+                out_d = tmp_p / "out"
+                meta_d.mkdir(parents=True, exist_ok=True)
+
+                # Equal / parent / child / traversal
+                for bad_m, bad_o in (
+                    (meta_d, meta_d),
+                    (meta_d, meta_d / "child_out"),
+                    (out_d / "child_meta", out_d),
+                    (meta_d, meta_d / "sub" / ".."),
+                ):
+                    with self.assertRaises(OrthTriadError) as e_disj:
+                        mho.assert_halo_output_dir_ready(bad_m, bad_o, check_filesystem=False)
+                    self.assertEqual(e_disj.exception.code, "ERR_HALO_OUTDIR_NOT_DISJOINT")
+
+                # Misplaced metadata path inside halo_output_dir
+                with self.assertRaises(OrthTriadError) as e_meta:
+                    mho.assert_halo_output_dir_ready(
+                        meta_d,
+                        out_d,
+                        metadata_paths=(out_d / "train.log",),
+                        check_filesystem=False,
+                    )
+                self.assertEqual(e_meta.exception.code, "ERR_HALO_META_PATH_MISPLACED")
+
+                # '%' strftime directive rejected (HALO script.py:103 expands strftime)
+                with self.assertRaises(OrthTriadError) as e_pct:
+                    mho.assert_halo_output_dir_ready(meta_d, tmp_p / "out_%Y%m%d", check_filesystem=False)
+                self.assertEqual(e_pct.exception.code, "ERR_HALO_OUTDIR_INVALID")
+
+                # Symlink (dangling or live) rejected
+                sym_out = tmp_p / "sym_out"
+                sym_out.symlink_to(tmp_p / "dangling_target")
+                with self.assertRaises(OrthTriadError) as e_sym:
+                    mho.assert_halo_output_dir_ready(meta_d, sym_out, check_filesystem=True)
+                self.assertEqual(e_sym.exception.code, "ERR_HALO_OUTDIR_SYMLINK")
+
+                # Regular file rejected
+                file_out = tmp_p / "file_out"
+                file_out.write_text("not a dir\n", encoding="utf-8")
+                with self.assertRaises(OrthTriadError) as e_file:
+                    mho.assert_halo_output_dir_ready(meta_d, file_out, check_filesystem=True)
+                self.assertEqual(e_file.exception.code, "ERR_HALO_OUTDIR_NOT_DIR")
+
+                # Non-empty output_dir (exact v3 failure items!) rejected fail-closed
+                nonempty_out = tmp_p / "nonempty_out"
+                nonempty_out.mkdir(parents=True, exist_ok=True)
+                (nonempty_out / "orthtriad_smoke-1h_recipe.yaml").write_text("k: v\n", encoding="utf-8")
+                (nonempty_out / "train.log").write_text("log\n", encoding="utf-8")
+                with self.assertRaises(OrthTriadError) as e_ne:
+                    mho.assert_halo_output_dir_ready(meta_d, nonempty_out, check_filesystem=True)
+                self.assertEqual(e_ne.exception.code, "ERR_HALO_OUTDIR_NOT_EMPTY")
+
+                # 4. End-to-end `execute_live_h200_rlvr_stage` via real `popen_factory` watchdog path + pack materialization:
+                #    Verify right before `subprocess.Popen` that:
+                #    - `halo_output_dir` is strictly distinct from `run_meta_dir` (not equal, not parent/child)
+                #    - `recipe.yaml`, `train.log`, and materialized `data/*.jsonl` live strictly in `run_meta_dir`
+                #    - `halo_output_dir` contains ZERO files (and passes HALO `run_setup.py:_validate_output_dir`!)
+                #    - Post-run `collect_halo_output_artifacts` reads checkpoints strictly from `halo_output_dir`.
+                rw_vol = tmp_p / "opti_vol"
+                # Seed legacy v3 stale directory `/opti_vol/orthtriad_runs/smoke-1h/{recipe,train.log}` to prove immunity!
+                legacy_dir = rw_vol / "orthtriad_runs" / "smoke-1h"
+                legacy_dir.mkdir(parents=True, exist_ok=True)
+                (legacy_dir / "orthtriad_smoke-1h_recipe.yaml").write_text("stale: true\n", encoding="utf-8")
+                (legacy_dir / "train.log").write_text("stale v3 failure\n", encoding="utf-8")
+
+                ro_hit = tmp_p / "ro_hub"
+                snap_dir = ro_hit / "models--google--gemma-4-31B-it" / "snapshots" / "rev_r5_outdir"
+                snap_dir.mkdir(parents=True, exist_ok=True)
+                (snap_dir / "config.json").write_text('{"model_type":"gemma4"}\n', encoding="utf-8")
+                (snap_dir / "model-00001-of-00001.safetensors").write_bytes(b"ST_R5_OUTDIR")
+                (snap_dir / "model.safetensors.index.json").write_text(
+                    json.dumps({"weight_map": {"model.layers.0.weight": "model-00001-of-00001.safetensors"}}),
+                    encoding="utf-8",
+                )
+                pack_path = tmp_p / "teacher_offline_grpo_pack.jsonl"
+                pack_rows = [
+                    json.dumps(
+                        {
+                            "task_id": f"R5_outdir_task_{i}",
+                            "server_free": True,
+                            "reference_mode": "ADAPTERS_OFF",
+                            "prompt": f"Verify clean output_dir separation {i}",
+                            "rollouts": [
+                                {"completion": f"disjoint_meta_and_out_{i}", "reward": 1.0},
+                                {"completion": f"fallback_{i}", "reward": 0.0},
+                            ],
+                        }
+                    )
+                    for i in range(10)
+                ]
+                pack_path.write_text("\n".join(pack_rows) + "\n", encoding="utf-8")
+
+                class _OkClient:
+                    def probe_readonly(self, *, budget_usd: float = 500.0) -> dict[str, object]:
+                        return {
+                            "auth_verified": True,
+                            "models_and_h4": {"h4_audit": {"h4_zero_claude_pass": True}},
+                            "credits": {"spent_micros": 0, "remaining_micros": 500_000_000},
+                            "operational_catches": {"default_condition_unlinked_policies": False},
+                        }
+
+                    def credit_summary(self, *, budget_usd: float = 500.0, period: int = 30) -> tuple[int, dict[str, object], float]:
+                        return 200, {"spent_micros": 0, "remaining_micros": 500_000_000}, 1.0
+
+                    def check_event(self, event: dict[str, object], **kwargs: object) -> tuple[int, dict[str, object], float, None]:
+                        return 200, {"event": {"status": "completed"}}, 1.0, None
+
+                prelaunch_checks: list[dict[str, object]] = []
+
+                class _MockHaloPopen:
+                    def __init__(self, argv: list[str], **kwargs: object) -> None:
+                        self.pid = 424242
+                        self._argv = list(argv)
+                        recipe_arg = Path(argv[3])
+                        out_flags = [a for a in argv if a.startswith("--output_dir=")]
+                        assert_len_ok = len(out_flags) == 1
+                        out_arg = Path(out_flags[0].split("=", 1)[1]) if assert_len_ok else Path("")
+                        meta_arg = recipe_arg.parent
+
+                        # Right at subprocess.Popen invocation:
+                        # 1. `recipe.yaml`, `train.log`, and materialized `data/` MUST live strictly in `run_meta_dir`.
+                        recipe_exists = recipe_arg.is_file()
+                        train_log_exists = (meta_arg / "train.log").is_file()
+                        mat_train_exists = (meta_arg / "data" / "offline_grpo_train.jsonl").is_file()
+                        recipe_text = recipe_arg.read_text(encoding="utf-8")
+                        yaml_matches_cli = f"output_dir: {out_arg}\n" in recipe_text
+
+                        # 2. `halo_output_dir` MUST be strictly distinct (not equal, not parent/child) & ZERO files!
+                        m_res = meta_arg.resolve(strict=False)
+                        o_res = out_arg.resolve(strict=False)
+                        strictly_disjoint = (
+                            m_res != o_res
+                            and not m_res.is_relative_to(o_res)
+                            and not o_res.is_relative_to(m_res)
+                        )
+                        out_empty_before_halo = (not out_arg.exists()) or (not any(out_arg.iterdir()))
+
+                        # 3. Verify HALO `run_setup.py:40-77` empty-dir invariant passes on `halo_output_dir`
+                        #    BOTH before AND after HALO's `install_log_tee` creates `<output_dir>/log/run.log`,
+                        #    while raising `ValueError` on `run_meta_dir` (exact v3 failure mode)!
+                        _validate_halo_run_setup_invariant(str(out_arg))
+                        halo_pre_ok = True
+                        (out_arg / "log").mkdir(parents=True, exist_ok=True)
+                        (out_arg / "log" / "run.log").write_text("HALO run_setup.py ok\n", encoding="utf-8")
+                        _validate_halo_run_setup_invariant(str(out_arg))
+                        halo_post_tee_ok = True
+                        halo_meta_rejected = False
+                        try:
+                            _validate_halo_run_setup_invariant(str(meta_arg))
+                        except ValueError:
+                            halo_meta_rejected = True
+
+                        # Simulate HALO writing checkpoints strictly inside `halo_output_dir`
+                        # plus plant a decoy checkpoint in `run_meta_dir` to verify checkpoint reader isolation!
+                        (out_arg / "checkpoint-4").mkdir(parents=True, exist_ok=True)
+                        (out_arg / "checkpoint-8").mkdir(parents=True, exist_ok=True)
+                        (meta_arg / "checkpoint-999").mkdir(parents=True, exist_ok=True)
+
+                        stdout_fh = kwargs.get("stdout")
+                        if stdout_fh is not None and hasattr(stdout_fh, "write"):
+                            stdout_fh.write(b"HALO Offline GRPO step 8 complete\n")  # type: ignore[union-attr]
+                            stdout_fh.flush()  # type: ignore[union-attr]
+
+                        prelaunch_checks.append(
+                            {
+                                "assert_len_ok": assert_len_ok,
+                                "recipe_exists": recipe_exists,
+                                "train_log_exists": train_log_exists,
+                                "mat_train_exists": mat_train_exists,
+                                "yaml_matches_cli": yaml_matches_cli,
+                                "strictly_disjoint": strictly_disjoint,
+                                "out_empty_before_halo": out_empty_before_halo,
+                                "halo_pre_ok": halo_pre_ok,
+                                "halo_post_tee_ok": halo_post_tee_ok,
+                                "halo_meta_rejected": halo_meta_rejected,
+                                "meta_dir": str(meta_arg),
+                                "out_dir": str(out_arg),
+                            }
+                        )
+
+                    def poll(self) -> int:
+                        return 0
+
+                # Run TWO sequential live runs on `smoke-1h` against the SAME `rw_vol` (no explicit run_id)
+                rec1 = mho.execute_live_h200_rlvr_stage(
+                    stage="smoke-1h",
+                    policy_ids=mho.DEFAULT_POLICY_IDS,
+                    output_root=rw_vol,
+                    dataset_path=tmp_p / "missing_train.jsonl",
+                    eval_dataset_path=tmp_p / "missing_eval.jsonl",
+                    source_pack_path=pack_path,
+                    ro_weight_cache=ro_hit,
+                    halo_client=_OkClient(),
+                    popen_factory=_MockHaloPopen,
+                    which_fn=lambda _: "/opt/halo/bin/halo",
+                    gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                    clock_mono_fn=lambda: 100.0,
+                    sleep_fn=lambda _: None,
+                )
+                rec2 = mho.execute_live_h200_rlvr_stage(
+                    stage="smoke-1h",
+                    policy_ids=mho.DEFAULT_POLICY_IDS,
+                    output_root=rw_vol,
+                    dataset_path=tmp_p / "missing_train.jsonl",
+                    eval_dataset_path=tmp_p / "missing_eval.jsonl",
+                    source_pack_path=pack_path,
+                    ro_weight_cache=ro_hit,
+                    halo_client=_OkClient(),
+                    popen_factory=_MockHaloPopen,
+                    which_fn=lambda _: "/opt/halo/bin/halo",
+                    gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                    clock_mono_fn=lambda: 100.0,
+                    sleep_fn=lambda _: None,
+                )
+                self.assertEqual(len(prelaunch_checks), 2)
+                for chk in prelaunch_checks:
+                    self.assertTrue(chk["assert_len_ok"])
+                    self.assertTrue(chk["recipe_exists"])
+                    self.assertTrue(chk["train_log_exists"])
+                    self.assertTrue(chk["mat_train_exists"])
+                    self.assertTrue(chk["yaml_matches_cli"])
+                    self.assertTrue(chk["strictly_disjoint"])
+                    self.assertTrue(chk["out_empty_before_halo"])
+                    self.assertTrue(chk["halo_pre_ok"])
+                    self.assertTrue(chk["halo_post_tee_ok"])
+                    self.assertTrue(chk["halo_meta_rejected"])
+
+                self.assertNotEqual(rec1["run_id"], rec2["run_id"])
+                self.assertNotEqual(rec1["run_meta_dir"], rec2["run_meta_dir"])
+                self.assertNotEqual(rec1["halo_output_dir"], rec2["halo_output_dir"])
+
+                for rec in (rec1, rec2):
+                    self.assertTrue(rec["overall_pass"])
+                    meta_p = Path(rec["run_meta_dir"])
+                    out_p = Path(rec["halo_output_dir"])
+                    receipt_p = Path(rec["run_receipt_path"])
+                    self.assertEqual(receipt_p, meta_p / "run_receipt.json")
+                    self.assertTrue(receipt_p.is_file())
+                    self.assertFalse((out_p / "run_receipt.json").exists())
+                    self.assertFalse((out_p / "train.log").exists())
+                    self.assertFalse((out_p / "orthtriad_smoke-1h_recipe.yaml").exists())
+                    disk_rec = json.loads(receipt_p.read_text(encoding="utf-8"))
+                    self.assertEqual(disk_rec["run_meta_dir"], str(meta_p))
+                    self.assertEqual(disk_rec["halo_output_dir"], str(out_p))
+                    self.assertEqual(
+                        disk_rec["halo_output_artifacts"]["checkpoint_dirs"],
+                        [str(out_p / "checkpoint-4"), str(out_p / "checkpoint-8")],
+                    )
+                    self.assertEqual(disk_rec["halo_output_artifacts"]["latest_checkpoint"], str(out_p / "checkpoint-8"))
+                    self.assertEqual(disk_rec["halo_output_artifacts"]["halo_run_log_path"], str(out_p / "log" / "run.log"))
+
+                # 5. End-to-end fail-closed rejection when `halo_output_dir` is pre-populated BEFORE launch (`Popen` never called!)
+                dirty_rid = "collision_probe_01"
+                dirty_out = rw_vol / "orthtriad_runs" / f"smoke-1h_out_{dirty_rid}"
+                dirty_out.mkdir(parents=True, exist_ok=True)
+                (dirty_out / "stale_item.txt").write_text("collision\n", encoding="utf-8")
+                popen_called: list[bool] = []
+
+                def _must_not_spawn(argv: list[str], **kwargs: object) -> object:
+                    popen_called.append(True)
+                    raise AssertionError("Popen must not run on non-empty halo_output_dir")
+
+                with self.assertRaises(OrthTriadError) as e_dirty:
+                    mho.execute_live_h200_rlvr_stage(
+                        stage="smoke-1h",
+                        policy_ids=mho.DEFAULT_POLICY_IDS,
+                        output_root=rw_vol,
+                        dataset_path=tmp_p / "missing_train.jsonl",
+                        eval_dataset_path=tmp_p / "missing_eval.jsonl",
+                        source_pack_path=pack_path,
+                        ro_weight_cache=ro_hit,
+                        halo_client=_OkClient(),
+                        popen_factory=_must_not_spawn,
+                        which_fn=lambda _: "/opt/halo/bin/halo",
+                        gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                        clock_mono_fn=lambda: 100.0,
+                        run_id=dirty_rid,
+                    )
+                self.assertEqual(e_dirty.exception.code, "ERR_HALO_OUTDIR_NOT_EMPTY")
+                self.assertEqual(popen_called, [])
+
+                # 6. Direct `_run_watched_rlvr_subprocess` guard right before `popen_factory`:
+                #    Even if called directly with a polluted `halo_output_dir`, `popen_factory` is NEVER spawned!
+                with self.assertRaises(OrthTriadError) as e_watch_ne:
+                    mho._run_watched_rlvr_subprocess(
+                        rlvr_argv=["/opt/halo/bin/halo", "launch", "grpo/offline", "r.yaml"],
+                        sub_env={"PATH": "/usr/bin"},
+                        train_log_path=meta_d / "direct_watch_train.log",
+                        t_stage_start=100.0,
+                        rem_timeout_s=60,
+                        modal_cap_q=Fraction(5, 1),
+                        halo_cap_q=Fraction(45, 1),
+                        initial_spent_micros=0,
+                        pool_micros=500_000_000,
+                        client=_OkClient(),
+                        popen_factory=_must_not_spawn,
+                        clock_mono_fn=lambda: 100.0,
+                        sleep_fn=lambda _: None,
+                        run_meta_dir=meta_d,
+                        halo_output_dir=nonempty_out,
+                    )
+                self.assertEqual(e_watch_ne.exception.code, "ERR_HALO_OUTDIR_NOT_EMPTY")
+                self.assertEqual(popen_called, [])
         finally:
             if prev_qsi is None:
                 os.environ.pop("HALO_OPT_ORTHTRIAD_QSI", None)

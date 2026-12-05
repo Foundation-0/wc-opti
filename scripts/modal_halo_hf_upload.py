@@ -704,21 +704,33 @@ def validate_and_sanitize_adapter_config(
         f"adapter_config.json base_model_name_or_path {raw_base_str!r} does not match target {target!r} ({expected_repo!r} / {expected_slug!r})",
     )
 
+    raw_cfg_rev = adapter_cfg.get("revision")
+    if raw_cfg_rev is not None:
+        require_ok(
+            isinstance(raw_cfg_rev, str),
+            "ERR_LORA_CHECKPOINT_TARGET_MISMATCH",
+            f"adapter_config.json revision must be str or null, got {raw_cfg_rev!r}",
+        )
+
     if expected_rev is not None:
         exp_rev_low = str(expected_rev).lower()
-        for idx, seg in enumerate(parts_lower[:-1]):
+        for idx, seg in enumerate(parts_lower):
             if seg == "snapshots":
+                require_ok(
+                    idx + 1 < len(parts_lower),
+                    "ERR_LORA_CHECKPOINT_TARGET_MISMATCH",
+                    f"snapshot revision missing after 'snapshots' in adapter_config.json for target {target!r}",
+                )
                 snap_rev = parts_lower[idx + 1]
-                if re.fullmatch(r"[0-9a-f]{40}", snap_rev):
-                    require_ok(
-                        snap_rev == exp_rev_low,
-                        "ERR_LORA_CHECKPOINT_TARGET_MISMATCH",
-                        f"snapshot revision {snap_rev!r} in adapter_config.json != pinned {expected_rev!r} for target {target!r}",
-                    )
-        raw_cfg_rev = adapter_cfg.get("revision")
-        if raw_cfg_rev is not None and str(raw_cfg_rev).strip():
+                require_ok(
+                    re.fullmatch(r"[0-9a-f]{40}", snap_rev) is not None and snap_rev == exp_rev_low,
+                    "ERR_LORA_CHECKPOINT_TARGET_MISMATCH",
+                    f"snapshot revision {snap_rev!r} in adapter_config.json != pinned {expected_rev!r} for target {target!r}",
+                )
+        if raw_cfg_rev is not None and raw_cfg_rev.strip():
+            rev_low = raw_cfg_rev.strip().lower()
             require_ok(
-                str(raw_cfg_rev).strip().lower() == exp_rev_low,
+                re.fullmatch(r"[0-9a-f]{40}", rev_low) is not None and rev_low == exp_rev_low,
                 "ERR_LORA_CHECKPOINT_TARGET_MISMATCH",
                 f"adapter_config.json revision {raw_cfg_rev!r} != pinned {expected_rev!r} for target {target!r}",
             )
@@ -851,6 +863,257 @@ def inspect_checkpoint_run_metadata(
     }
 
 
+_VALID_EVAL_MODES: frozenset[str] = frozenset({"smoke-eval", "full-eval"})
+_SANITIZED_EVAL_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "eval_schema",
+        "target",
+        "model_id",
+        "eval_mode",
+        "eval_suite",
+        "overall_pass",
+        "run_id",
+        "eval_batch_size",
+        "template_settings",
+        "summary",
+        "generation_telemetry",
+        "leakage_proof",
+        "eval_report_payload_sha256",
+    }
+)
+_TRAINING_METRICS_RESERVED_KEYS: tuple[str, ...] = (
+    "metrics_provenance",
+    "heldout_eval_status",
+    "matches_audited_default",
+    "heldout_eval_attached",
+    "eval_summary",
+)
+
+
+def _validate_v1_eval_payload(
+    obj: Mapping[str, Any],
+    *,
+    target: str,
+    expected_base: str,
+) -> dict[str, Any]:
+    """Validate strict required orthtriad_wc_eval_report.v1 fields & types and extract sanitized core dict."""
+    overall_pass_val = obj.get("overall_pass")
+    require_ok(
+        overall_pass_val is True,
+        "ERR_EVAL_SUMMARY_FAILED" if overall_pass_val is False else "ERR_EVAL_SUMMARY_INVALID",
+        f"refusing to attach non-passing eval report (overall_pass={overall_pass_val!r})",
+    )
+    if "status" in obj and obj["status"] is not None:
+        ev_status = obj["status"]
+        require_ok(
+            isinstance(ev_status, str) and bool(ev_status.strip()),
+            "ERR_EVAL_SUMMARY_INVALID",
+            f"eval report status must be non-empty str when present, got {ev_status!r}",
+        )
+        require_ok(
+            ev_status == "COMPLETED_LIVE_EVAL",
+            "ERR_EVAL_SUMMARY_FAILED",
+            f"refusing to attach eval report with status={ev_status!r} != 'COMPLETED_LIVE_EVAL'",
+        )
+
+    ev_target = obj.get("target")
+    require_ok(
+        isinstance(ev_target, str) and bool(ev_target.strip()),
+        "ERR_EVAL_SUMMARY_INVALID",
+        "eval report missing non-empty string field 'target'",
+    )
+    require_ok(
+        ev_target == target,
+        "ERR_EVAL_SUMMARY_MISMATCH",
+        f"eval report target {ev_target!r} != upload target {target!r}",
+    )
+
+    ev_model = obj.get("model_id")
+    require_ok(
+        isinstance(ev_model, str) and bool(ev_model.strip()),
+        "ERR_EVAL_SUMMARY_INVALID",
+        "eval report missing non-empty string field 'model_id'",
+    )
+    require_ok(
+        ev_model.strip().lower() == expected_base.lower(),
+        "ERR_EVAL_SUMMARY_MISMATCH",
+        f"eval report model_id {ev_model!r} != expected {expected_base!r}",
+    )
+
+    ev_mode = obj.get("eval_mode")
+    require_ok(
+        isinstance(ev_mode, str) and ev_mode in _VALID_EVAL_MODES,
+        "ERR_EVAL_SUMMARY_INVALID",
+        f"eval report eval_mode must be 'smoke-eval' or 'full-eval', got {ev_mode!r}",
+    )
+    ev_suite = obj.get("eval_suite")
+    require_ok(
+        isinstance(ev_suite, str) and bool(ev_suite.strip()),
+        "ERR_EVAL_SUMMARY_INVALID",
+        "eval report missing non-empty string field 'eval_suite'",
+    )
+
+    ev_summary = obj.get("summary")
+    require_ok(
+        isinstance(ev_summary, Mapping) and len(ev_summary) > 0,
+        "ERR_EVAL_SUMMARY_INVALID",
+        "eval report missing non-empty object field 'summary'",
+    )
+    ev_comb = ev_summary.get("combined_orthtriad_violation_all")
+    require_ok(
+        isinstance(ev_comb, Mapping) and len(ev_comb) > 0,
+        "ERR_EVAL_SUMMARY_INVALID",
+        "eval report summary missing non-empty 'combined_orthtriad_violation_all'",
+    )
+
+    ev_gen_tel = obj.get("generation_telemetry")
+    require_ok(
+        isinstance(ev_gen_tel, Mapping) and len(ev_gen_tel) > 0,
+        "ERR_EVAL_SUMMARY_INVALID",
+        "eval report missing non-empty object field 'generation_telemetry'",
+    )
+    require_ok(
+        isinstance(ev_gen_tel.get("combined"), Mapping) and len(ev_gen_tel["combined"]) > 0,
+        "ERR_EVAL_SUMMARY_INVALID",
+        "eval report generation_telemetry missing non-empty 'combined'",
+    )
+    if "truncation_gate_passed" in ev_gen_tel and ev_gen_tel["truncation_gate_passed"] is not None:
+        require_ok(
+            ev_gen_tel["truncation_gate_passed"] is True,
+            "ERR_EVAL_SUMMARY_FAILED",
+            f"eval report truncation_gate_passed={ev_gen_tel['truncation_gate_passed']!r} != True",
+        )
+
+    lp = obj.get("leakage_proof")
+    require_ok(
+        isinstance(lp, Mapping),
+        "ERR_EVAL_SUMMARY_INVALID",
+        "eval report missing object field 'leakage_proof'",
+    )
+    require_ok(
+        lp.get("zero_leakage_verified") is True,
+        "ERR_EVAL_SUMMARY_INVALID",
+        f"eval report leakage_proof.zero_leakage_verified={lp.get('zero_leakage_verified')!r} != True",
+    )
+    require_ok(
+        type(lp.get("train_rows")) is int and lp["train_rows"] >= 0,
+        "ERR_EVAL_SUMMARY_INVALID",
+        f"eval report leakage_proof.train_rows must be non-negative strict int, got {lp.get('train_rows')!r}",
+    )
+    require_ok(
+        type(lp.get("selected_prompt_count")) is int and lp["selected_prompt_count"] > 0,
+        "ERR_EVAL_SUMMARY_INVALID",
+        f"eval report leakage_proof.selected_prompt_count must be positive strict int, got {lp.get('selected_prompt_count')!r}",
+    )
+    for overlap_k in ("exact_prompt_overlap_count", "norm_prompt_overlap_count"):
+        if overlap_k in lp and lp[overlap_k] is not None:
+            require_ok(
+                type(lp[overlap_k]) is int and lp[overlap_k] == 0,
+                "ERR_EVAL_SUMMARY_INVALID",
+                f"eval report leakage_proof.{overlap_k}={lp[overlap_k]!r} != 0",
+            )
+    if "confusable_skeleton_hardened" in lp and lp["confusable_skeleton_hardened"] is not None:
+        require_ok(
+            lp["confusable_skeleton_hardened"] is True,
+            "ERR_EVAL_SUMMARY_INVALID",
+            f"eval report leakage_proof.confusable_skeleton_hardened={lp['confusable_skeleton_hardened']!r} != True",
+        )
+
+    if "run_id" in obj and obj["run_id"] is not None:
+        require_ok(
+            isinstance(obj["run_id"], str) and bool(obj["run_id"].strip()),
+            "ERR_EVAL_SUMMARY_INVALID",
+            "eval report run_id must be non-empty str when present",
+        )
+    if "eval_batch_size" in obj and obj["eval_batch_size"] is not None:
+        require_ok(
+            type(obj["eval_batch_size"]) is int and obj["eval_batch_size"] > 0,
+            "ERR_EVAL_SUMMARY_INVALID",
+            "eval report eval_batch_size must be positive strict int when present",
+        )
+    if "template_settings" in obj and obj["template_settings"] is not None:
+        require_ok(
+            isinstance(obj["template_settings"], Mapping),
+            "ERR_EVAL_SUMMARY_INVALID",
+            "eval report template_settings must be JSON object when present",
+        )
+
+    clean_core: dict[str, Any] = {
+        "eval_schema": "orthtriad_wc_eval_report.v1",
+        "target": target,
+        "model_id": expected_base,
+        "eval_mode": ev_mode,
+        "eval_suite": ev_suite.strip(),
+        "overall_pass": True,
+        "summary": dict(ev_summary),
+        "generation_telemetry": dict(ev_gen_tel),
+        "leakage_proof": {
+            k: lp[k]
+            for k in (
+                "zero_leakage_verified",
+                "train_rows",
+                "selected_prompt_count",
+                "exact_prompt_overlap_count",
+                "norm_prompt_overlap_count",
+                "confusable_skeleton_hardened",
+            )
+            if k in lp
+        },
+    }
+    for opt_k in ("run_id", "eval_batch_size", "template_settings"):
+        if obj.get(opt_k) is not None:
+            val = obj[opt_k]
+            clean_core[opt_k] = dict(val) if isinstance(val, Mapping) else val
+    return clean_core
+
+
+def _validate_sanitized_eval_summary(
+    sanitized_eval: Mapping[str, Any],
+    *,
+    target: str,
+) -> dict[str, Any]:
+    """Strictly validate an already-sanitized orthtriad_wc_eval_report.v1 summary object."""
+    require_ok(target in UPLOAD_TARGETS, "ERR_UNKNOWN_UPLOAD_TARGET", f"unknown upload target {target!r}")
+    require_ok(
+        isinstance(sanitized_eval, Mapping) and len(sanitized_eval) > 0,
+        "ERR_EVAL_SUMMARY_INVALID",
+        "sanitized_eval_summary must be a non-empty JSON object",
+    )
+    require_ok(
+        sanitized_eval.get("eval_schema") == "orthtriad_wc_eval_report.v1",
+        "ERR_EVAL_SUMMARY_INVALID",
+        f"sanitized_eval_summary must declare eval_schema == 'orthtriad_wc_eval_report.v1', got {sanitized_eval.get('eval_schema')!r}",
+    )
+    unexpected = set(sanitized_eval.keys()) - _SANITIZED_EVAL_ALLOWED_KEYS
+    require_ok(
+        not unexpected,
+        "ERR_EVAL_SUMMARY_INVALID",
+        f"sanitized_eval_summary contains unexpected keys: {sorted(unexpected)!r}",
+    )
+    ev_sha = sanitized_eval.get("eval_report_payload_sha256")
+    require_ok(
+        isinstance(ev_sha, str) and re.fullmatch(r"[0-9a-f]{64}", ev_sha) is not None,
+        "ERR_EVAL_SUMMARY_INVALID",
+        "sanitized_eval_summary missing valid 64-hex 'eval_report_payload_sha256'",
+    )
+    expected_base = str(UPLOAD_TARGETS[target]["base_model"])
+    clean_core = _validate_v1_eval_payload(
+        sanitized_eval,
+        target=target,
+        expected_base=expected_base,
+    )
+    clean = {
+        **clean_core,
+        "eval_report_payload_sha256": ev_sha,
+    }
+    try:
+        clean_text = canonical_json_bytes(clean).decode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise OrthTriadError("ERR_EVAL_SUMMARY_INVALID", f"sanitized_eval_summary not valid JSON: {exc}") from exc
+    scan_text_for_public_leaks(clean_text, label="sanitized_eval_summary")
+    return clean
+
+
 def sanitize_eval_summary_override(
     eval_summary_override: Mapping[str, Any] | None,
     *,
@@ -866,86 +1129,64 @@ def sanitize_eval_summary_override(
         "ERR_EVAL_SUMMARY_INVALID",
         "eval_summary_override must be a non-empty JSON object",
     )
+    require_ok(
+        eval_summary_override.get("schema") == "orthtriad_wc_eval_report.v1",
+        "ERR_EVAL_SUMMARY_INVALID",
+        f"eval_summary_override must declare schema == 'orthtriad_wc_eval_report.v1', got {eval_summary_override.get('schema')!r}",
+    )
     spec = UPLOAD_TARGETS[target]
     expected_base = str(spec["base_model"])
-
-    if eval_summary_override.get("schema") == "orthtriad_wc_eval_report.v1":
-        require_ok(
-            eval_summary_override.get("overall_pass") is True,
-            "ERR_EVAL_SUMMARY_FAILED",
-            f"refusing to attach failed eval report (overall_pass={eval_summary_override.get('overall_pass')!r})",
-        )
-        if "target" in eval_summary_override and eval_summary_override["target"] is not None:
-            require_ok(
-                eval_summary_override["target"] == target,
-                "ERR_EVAL_SUMMARY_MISMATCH",
-                f"eval report target {eval_summary_override['target']!r} != upload target {target!r}",
-            )
-        if "model_id" in eval_summary_override and eval_summary_override["model_id"] is not None:
-            require_ok(
-                str(eval_summary_override["model_id"]).strip().lower() == expected_base.lower(),
-                "ERR_EVAL_SUMMARY_MISMATCH",
-                f"eval report model_id {eval_summary_override['model_id']!r} != expected {expected_base!r}",
-            )
-        if "payload_sha256" in eval_summary_override and eval_summary_override["payload_sha256"] is not None:
-            raw_copy = {k: v for k, v in eval_summary_override.items() if k != "payload_sha256"}
-            require_ok(
-                eval_summary_override["payload_sha256"] == payload_sha256(raw_copy),
-                "ERR_EVAL_SUMMARY_INVALID",
-                "eval report payload_sha256 verification failed",
-            )
-        if checkpoint_path is not None and eval_summary_override.get("lora_checkpoint_path"):
-            ev_ckpt = posixpath.normpath(str(eval_summary_override["lora_checkpoint_path"]))
-            cur_ckpt = posixpath.normpath(str(checkpoint_path))
-            if ev_ckpt != cur_ckpt:
-                ev_parts = Path(ev_ckpt).parts
-                cur_parts = Path(cur_ckpt).parts
-                same_tail = len(ev_parts) >= 2 and len(cur_parts) >= 2 and ev_parts[-2:] == cur_parts[-2:]
-                require_ok(
-                    same_tail,
-                    "ERR_EVAL_SUMMARY_MISMATCH",
-                    f"eval report lora_checkpoint_path {ev_ckpt!r} does not match uploaded checkpoint {cur_ckpt!r}",
-                )
-        clean: dict[str, Any] = {
-            "eval_schema": "orthtriad_wc_eval_report.v1",
-            "target": target,
-            "model_id": expected_base,
-            "eval_mode": eval_summary_override.get("eval_mode"),
-            "eval_suite": eval_summary_override.get("eval_suite"),
-            "overall_pass": True,
-        }
-        for opt_k in ("run_id", "eval_batch_size", "template_settings", "summary", "generation_telemetry"):
-            if eval_summary_override.get(opt_k) is not None:
-                clean[opt_k] = eval_summary_override[opt_k]
-        lp = eval_summary_override.get("leakage_proof")
-        if isinstance(lp, Mapping):
-            clean["leakage_proof"] = {
-                k: lp[k]
-                for k in (
-                    "zero_leakage_verified",
-                    "train_rows",
-                    "selected_prompt_count",
-                    "exact_prompt_overlap_count",
-                    "norm_prompt_overlap_count",
-                    "confusable_skeleton_hardened",
-                )
-                if k in lp
-            }
-        if eval_summary_override.get("payload_sha256") is not None:
-            clean["eval_report_payload_sha256"] = eval_summary_override["payload_sha256"]
-    else:
-        if "target" in eval_summary_override and eval_summary_override["target"] is not None:
-            require_ok(
-                eval_summary_override["target"] == target,
-                "ERR_EVAL_SUMMARY_MISMATCH",
-                f"eval summary target {eval_summary_override['target']!r} != upload target {target!r}",
-            )
-        clean = dict(eval_summary_override)
-
-    scan_text_for_public_leaks(
-        canonical_json_bytes(clean).decode("utf-8"),
-        label="eval_summary_override",
+    clean_core = _validate_v1_eval_payload(
+        eval_summary_override,
+        target=target,
+        expected_base=expected_base,
     )
+
+    ev_ckpt_raw = eval_summary_override.get("lora_checkpoint_path")
+    require_ok(
+        isinstance(ev_ckpt_raw, str) and bool(ev_ckpt_raw.strip()),
+        "ERR_EVAL_SUMMARY_INVALID",
+        "eval report missing non-empty string field 'lora_checkpoint_path'",
+    )
+    if checkpoint_path is not None:
+        ev_ckpt = posixpath.normpath(ev_ckpt_raw.strip())
+        cur_ckpt = posixpath.normpath(str(checkpoint_path))
+        if ev_ckpt != cur_ckpt:
+            ev_parts = Path(ev_ckpt).parts
+            cur_parts = Path(cur_ckpt).parts
+            same_tail = len(ev_parts) >= 2 and len(cur_parts) >= 2 and ev_parts[-2:] == cur_parts[-2:]
+            require_ok(
+                same_tail,
+                "ERR_EVAL_SUMMARY_MISMATCH",
+                f"eval report lora_checkpoint_path {ev_ckpt!r} does not match uploaded checkpoint {cur_ckpt!r}",
+            )
+
+    ev_sha = eval_summary_override.get("payload_sha256")
+    require_ok(
+        isinstance(ev_sha, str) and re.fullmatch(r"[0-9a-f]{64}", ev_sha) is not None,
+        "ERR_EVAL_SUMMARY_INVALID",
+        "eval report missing valid 64-hex 'payload_sha256'",
+    )
+    raw_copy = {k: v for k, v in eval_summary_override.items() if k != "payload_sha256"}
+    try:
+        computed_sha = payload_sha256(raw_copy)
+    except (TypeError, ValueError) as exc:
+        raise OrthTriadError("ERR_EVAL_SUMMARY_INVALID", f"eval report not canonical JSON: {exc}") from exc
+    require_ok(
+        ev_sha == computed_sha,
+        "ERR_EVAL_SUMMARY_INVALID",
+        "eval report payload_sha256 verification failed",
+    )
+
+    clean = {
+        **clean_core,
+        "eval_report_payload_sha256": ev_sha,
+    }
+    try:
+        clean_text = canonical_json_bytes(clean).decode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise OrthTriadError("ERR_EVAL_SUMMARY_INVALID", f"sanitized eval report not valid JSON: {exc}") from exc
+    scan_text_for_public_leaks(clean_text, label="eval_summary_override")
     return clean
 
 
@@ -976,19 +1217,56 @@ def resolve_effective_training_metrics(
             "ERR_CHECKPOINT_METADATA_MISMATCH",
             "training_metrics_override must be a non-empty JSON object",
         )
-        eff = dict(training_metrics_override)
-        if "optimization_steps" in eff and observed_step is not None:
+        for reserved_k in _TRAINING_METRICS_RESERVED_KEYS:
             require_ok(
-                eff["optimization_steps"] == observed_step,
+                reserved_k not in training_metrics_override,
                 "ERR_CHECKPOINT_METADATA_MISMATCH",
-                f"training_metrics_override optimization_steps={eff['optimization_steps']!r} != checkpoint step {observed_step}",
+                f"training_metrics_override must not supply reserved provenance/status key {reserved_k!r}",
             )
-        scan_text_for_public_leaks(
-            canonical_json_bytes(eff).decode("utf-8"),
-            label="training_metrics_override",
+        eff = dict(training_metrics_override)
+        if "optimization_steps" in eff:
+            require_ok(
+                type(eff["optimization_steps"]) is int and eff["optimization_steps"] > 0,
+                "ERR_CHECKPOINT_METADATA_MISMATCH",
+                f"training_metrics_override optimization_steps must be positive strict int, got {eff['optimization_steps']!r}",
+            )
+            if observed_step is not None:
+                require_ok(
+                    eff["optimization_steps"] == observed_step,
+                    "ERR_CHECKPOINT_METADATA_MISMATCH",
+                    f"training_metrics_override optimization_steps={eff['optimization_steps']!r} != checkpoint step {observed_step}",
+                )
+        if "observed_checkpoint_step" in eff and eff["observed_checkpoint_step"] is not None:
+            require_ok(
+                type(eff["observed_checkpoint_step"]) is int and eff["observed_checkpoint_step"] >= 0,
+                "ERR_CHECKPOINT_METADATA_MISMATCH",
+                f"training_metrics_override observed_checkpoint_step must be non-negative strict int, got {eff['observed_checkpoint_step']!r}",
+            )
+            if observed_step is not None:
+                require_ok(
+                    eff["observed_checkpoint_step"] == observed_step,
+                    "ERR_CHECKPOINT_METADATA_MISMATCH",
+                    f"training_metrics_override observed_checkpoint_step={eff['observed_checkpoint_step']!r} != checkpoint step {observed_step}",
+                )
+        if "unmasked_output_tokens" in eff and eff["unmasked_output_tokens"] is not None:
+            require_ok(
+                type(eff["unmasked_output_tokens"]) is int and eff["unmasked_output_tokens"] >= 0,
+                "ERR_CHECKPOINT_METADATA_MISMATCH",
+                f"training_metrics_override unmasked_output_tokens must be non-negative strict int, got {eff['unmasked_output_tokens']!r}",
+            )
+        try:
+            tm_text = canonical_json_bytes(eff).decode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise OrthTriadError(
+                "ERR_CHECKPOINT_METADATA_MISMATCH",
+                f"training_metrics_override not valid JSON: {exc}",
+            ) from exc
+        scan_text_for_public_leaks(tm_text, label="training_metrics_override")
+        eff["metrics_provenance"] = "explicit_training_metrics_override"
+        eff.setdefault(
+            "objective",
+            str(spec["training_metrics"]["objective"]) if matches_audited_default else "Offline GRPO (DAPO loss)",
         )
-        eff.setdefault("metrics_provenance", "explicit_training_metrics_override")
-        eff.setdefault("objective", str(spec["training_metrics"]["objective"]))
         eff.setdefault("hardware", str(spec["training_metrics"]["hardware"]))
         eff["heldout_eval_status"] = heldout_status
         return eff
@@ -1139,6 +1417,7 @@ def generate_apros_lora_readme(
     adapter_weights_bytes: int,
     private: bool = True,
     eval_summary_override: Mapping[str, Any] | None = None,
+    sanitized_eval_summary: Mapping[str, Any] | None = None,
     effective_training_metrics: Mapping[str, Any] | None = None,
 ) -> str:
     """Generate an apros-compliant composed research prose Hugging Face model card (zero internal IDs)."""
@@ -1148,9 +1427,32 @@ def generate_apros_lora_readme(
     repo_short = clean_repo.split("/", 1)[1]
     base_model = str(spec["base_model"])
     base_rev = spec["base_model_revision"]
-    clean_eval = sanitize_eval_summary_override(eval_summary_override, target=target)
+    require_ok(
+        not (eval_summary_override is not None and sanitized_eval_summary is not None),
+        "ERR_EVAL_SUMMARY_INVALID",
+        "cannot supply both eval_summary_override and sanitized_eval_summary",
+    )
+    if sanitized_eval_summary is not None:
+        clean_eval: dict[str, Any] | None = _validate_sanitized_eval_summary(
+            sanitized_eval_summary,
+            target=target,
+        )
+    elif eval_summary_override is not None:
+        clean_eval = sanitize_eval_summary_override(eval_summary_override, target=target)
+    else:
+        clean_eval = None
     if effective_training_metrics is not None:
         tm: dict[str, Any] = dict(effective_training_metrics)
+        require_ok(
+            tm.get("metrics_provenance")
+            in (
+                "audited_default_run",
+                "explicit_training_metrics_override",
+                "custom_checkpoint_metrics_omitted",
+            ),
+            "ERR_CHECKPOINT_METADATA_MISMATCH",
+            f"effective_training_metrics invalid metrics_provenance={tm.get('metrics_provenance')!r}",
+        )
     else:
         tm = resolve_effective_training_metrics(
             target=target,
@@ -1270,7 +1572,7 @@ def generate_apros_lora_readme(
             epoch_sfx = f" (epoch `{tm['epoch']}`)" if "epoch" in tm else ""
             tokens_part = (
                 f"`{tm['unmasked_output_tokens']:,}` unmasked output tokens, "
-                if isinstance(tm.get("unmasked_output_tokens"), int)
+                if type(tm.get("unmasked_output_tokens")) is int
                 else ""
             )
             epoch_part = f"epoch `{tm['epoch']}`" if "epoch" in tm else "single-epoch rollout"
@@ -1304,7 +1606,7 @@ def generate_apros_lora_readme(
                 f"| **Optimization Steps / Epoch** | `{tm['optimization_steps']}`{epoch_sfx} |",
                 *(
                     [f"| **Unmasked Output Tokens Seen** | `{tm['unmasked_output_tokens']:,}` |"]
-                    if isinstance(tm.get("unmasked_output_tokens"), int)
+                    if type(tm.get("unmasked_output_tokens")) is int
                     else []
                 ),
                 *(
@@ -1560,7 +1862,7 @@ def stage_inference_lora_bundle(
         adapter_weights_sha256=file_hashes["adapter_model.safetensors"],
         adapter_weights_bytes=file_sizes["adapter_model.safetensors"],
         private=private,
-        eval_summary_override=clean_eval,
+        sanitized_eval_summary=clean_eval,
         effective_training_metrics=eff_training_metrics,
     )
     readme_path = stage_dir / "README.md"
@@ -1751,6 +2053,53 @@ def verify_staged_lora_bundle(
             rec_map.get(fname) == exp_dig,
             "ERR_RECEIPT_INVALID",
             f"verification_receipt.json file_sha256[{fname!r}] mismatch",
+        )
+    ckpt_meta = rec_obj.get("checkpoint_metadata")
+    tm_meta = rec_obj.get("training_metrics")
+    require_ok(
+        isinstance(ckpt_meta, Mapping) and isinstance(tm_meta, Mapping),
+        "ERR_RECEIPT_INVALID",
+        "verification_receipt.json missing checkpoint_metadata or training_metrics",
+    )
+    prov = tm_meta.get("metrics_provenance")
+    require_ok(
+        prov
+        in (
+            "audited_default_run",
+            "explicit_training_metrics_override",
+            "custom_checkpoint_metrics_omitted",
+        ),
+        "ERR_RECEIPT_INVALID",
+        f"verification_receipt.json invalid metrics_provenance={prov!r}",
+    )
+    if not bool(ckpt_meta.get("matches_audited_default")):
+        require_ok(
+            prov != "audited_default_run",
+            "ERR_RECEIPT_INVALID",
+            "verification_receipt.json custom checkpoint cannot claim metrics_provenance='audited_default_run'",
+        )
+    held_attached = rec_obj.get("heldout_eval_attached")
+    require_ok(
+        type(held_attached) is bool,
+        "ERR_RECEIPT_INVALID",
+        "verification_receipt.json heldout_eval_attached must be strict bool",
+    )
+    if held_attached:
+        ev_sum = rec_obj.get("eval_summary")
+        ev_tgt = ev_sum.get("target") if isinstance(ev_sum, Mapping) else None
+        require_ok(
+            isinstance(ev_tgt, str)
+            and ev_tgt in UPLOAD_TARGETS
+            and str(UPLOAD_TARGETS[ev_tgt]["base_model"]) == expected_base_model,
+            "ERR_RECEIPT_INVALID",
+            "verification_receipt.json eval_summary target invalid or mismatched",
+        )
+        _validate_sanitized_eval_summary(ev_sum, target=ev_tgt)
+    else:
+        require_ok(
+            rec_obj.get("eval_summary") is None,
+            "ERR_RECEIPT_INVALID",
+            "verification_receipt.json must have eval_summary=None when heldout_eval_attached=False",
         )
 
     return {
@@ -2092,7 +2441,7 @@ def run_upload_local_dryrun(
         adapter_weights_sha256="0" * 64,
         adapter_weights_bytes=383_495_376 if target == "coentry2" else 489_789_030,
         private=private,
-        eval_summary_override=clean_eval,
+        sanitized_eval_summary=clean_eval,
         effective_training_metrics=eff_tm,
     )
     preview_notice = generate_upstream_notice_text(target)

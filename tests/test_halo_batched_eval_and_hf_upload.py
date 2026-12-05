@@ -280,6 +280,7 @@ def _make_fake_lora_checkpoint(
     base_model_name_or_path: str | None = (
         f"/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots/{mho.MUSE_GLIMMER_PINNED_REV}"
     ),
+    adapter_revision: str | None = None,
     global_step: int = 96,
     tokenizer_name_or_path: str | None = None,
     adapter_r: int = 32,
@@ -292,7 +293,7 @@ def _make_fake_lora_checkpoint(
         "r": adapter_r,
         "lora_alpha": adapter_alpha,
         "lora_dropout": 0.05,
-        "revision": None,
+        "revision": adapter_revision,
         "target_modules": ".*language_model\\.layers\\.\\d+\\.(self_attn\\.(q_proj|k_proj|v_proj|o_proj)|mlp\\.(gate_proj|up_proj|down_proj))",
     }
     if base_model_name_or_path is not None:
@@ -1374,6 +1375,407 @@ class TestHaloBatchedEvalAndHfUpload(unittest.TestCase):
             self.assertEqual(ctx_wd.exception.code, "ERR_MODAL_WALLCLOCK_CAP_EXCEEDED")
             # Only Base batch 0 ran (1 call total), LoRA batch 0 and batch 1 never launched!
             self.assertEqual(len(pm_w.generate_calls), 1)
+
+    def test_r13_p1_eval_summary_training_metrics_and_revision_controls(self) -> None:
+        """P1-1..3: Strict v1 eval_summary schema, training_metrics provenance lock, and 40-hex/non-40-hex rev rejections."""
+
+        def _signed_valid_v1_eval(
+            *,
+            target: str = "coentry2",
+            model_id: str = "meta-models/Muse-Glimmer-30B",
+            ckpt_path: str = "/opti_vol/orthtriad_runs/custom_run/checkpoint-48",
+        ) -> dict[str, Any]:
+            rep: dict[str, Any] = {
+                "schema": "orthtriad_wc_eval_report.v1",
+                "status": "COMPLETED_LIVE_EVAL",
+                "target": target,
+                "eval_mode": "full-eval",
+                "eval_suite": "coentry2",
+                "model_id": model_id,
+                "lora_checkpoint_path": ckpt_path,
+                "summary": {"combined_orthtriad_violation_all": {"base_count": 10, "lora_count": 2, "n": 113}},
+                "generation_telemetry": {
+                    "truncation_gate_enforced": True,
+                    "truncation_gate_passed": True,
+                    "combined": {"truncated_count": 0, "total_generations": 226},
+                },
+                "leakage_proof": {
+                    "zero_leakage_verified": True,
+                    "train_rows": 400,
+                    "selected_prompt_count": 113,
+                    "exact_prompt_overlap_count": 0,
+                    "norm_prompt_overlap_count": 0,
+                    "confusable_skeleton_hardened": True,
+                },
+                "overall_pass": True,
+            }
+            rep["payload_sha256"] = payload_sha256(rep)
+            return rep
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            opti_root = tdp / "opti_vol"
+            stage_root = tdp / "tmp_stage"
+            stage_root.mkdir()
+            coentry_run_dir = Path(mhu.DEFAULT_COENTRY2_LORA_CHECKPOINT).parent.name
+
+            ckpt_custom = opti_root / "orthtriad_runs" / "custom_run" / "checkpoint-48"
+            _make_fake_lora_checkpoint(
+                ckpt_custom,
+                include_forbidden=True,
+                include_tokenizer=False,
+                base_model_name_or_path=(
+                    f"/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots/{mho.MUSE_GLIMMER_PINNED_REV}"
+                ),
+                adapter_revision=mho.MUSE_GLIMMER_PINNED_REV,
+                global_step=48,
+            )
+            ckpt_default = opti_root / "orthtriad_runs" / coentry_run_dir / "checkpoint-96"
+            _make_fake_lora_checkpoint(
+                ckpt_default,
+                include_forbidden=True,
+                include_tokenizer=False,
+                base_model_name_or_path=(
+                    f"/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots/{mho.MUSE_GLIMMER_PINNED_REV}"
+                ),
+                adapter_revision=mho.MUSE_GLIMMER_PINNED_REV,
+                global_step=96,
+            )
+
+            # 1. P1-1: Reject non-v1, sparse-v1, missing-field v1, failed, wrong-target, wrong-model, tampered-sha eval summaries!
+            non_v1_fail = {"target": "coentry2", "overall_pass": False, "fake": "claim"}
+            non_v1_pass = {"target": "coentry2", "overall_pass": True, "fake": "claim"}
+            sparse_v1 = {"schema": "orthtriad_wc_eval_report.v1", "overall_pass": True}
+            valid_eval = _signed_valid_v1_eval()
+            clean_eval = mhu.sanitize_eval_summary_override(valid_eval, target="coentry2", checkpoint_path=ckpt_custom)
+            self.assertIsNotNone(clean_eval)
+            if clean_eval is None:
+                self.fail("clean_eval must not be None")
+
+            for bad_label, bad_obj, expected_code in (
+                ("non_v1_false", non_v1_fail, "ERR_EVAL_SUMMARY_INVALID"),
+                ("non_v1_true", non_v1_pass, "ERR_EVAL_SUMMARY_INVALID"),
+                ("sparse_v1", sparse_v1, "ERR_EVAL_SUMMARY_INVALID"),
+                ("pre_sanitized_eval_schema_as_override", clean_eval, "ERR_EVAL_SUMMARY_INVALID"),
+            ):
+                with self.assertRaises(OrthTriadError, msg=bad_label) as ctx_b:
+                    mhu.sanitize_eval_summary_override(bad_obj, target="coentry2", checkpoint_path=ckpt_custom)
+                self.assertEqual(ctx_b.exception.code, expected_code)
+                with self.assertRaises(OrthTriadError, msg=f"dryrun:{bad_label}") as ctx_d:
+                    mhu.run_upload_local_dryrun(
+                        target="coentry2",
+                        checkpoint_path="/opti_vol/orthtriad_runs/custom_run/checkpoint-48",
+                        eval_summary_override=bad_obj,
+                    )
+                self.assertEqual(ctx_d.exception.code, expected_code)
+                with self.assertRaises(OrthTriadError, msg=f"stage:{bad_label}") as ctx_s:
+                    mhu.stage_inference_lora_bundle(
+                        checkpoint_dir=ckpt_custom,
+                        stage_dir=stage_root / f"bad_ev_{bad_label}",
+                        target="coentry2",
+                        repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                        eval_summary_override=bad_obj,
+                        allowed_checkpoint_root=opti_root,
+                    )
+                self.assertEqual(ctx_s.exception.code, expected_code)
+                with self.assertRaises(OrthTriadError, msg=f"readme:{bad_label}") as ctx_r:
+                    mhu.generate_apros_lora_readme(
+                        target="coentry2",
+                        repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                        adapter_config={"peft_type": "LORA", "r": 32, "lora_alpha": 64},
+                        adapter_weights_sha256="a" * 64,
+                        adapter_weights_bytes=1024,
+                        eval_summary_override=bad_obj,
+                    )
+                self.assertEqual(ctx_r.exception.code, expected_code)
+
+            # Missing/invalid individual v1 fields (signed with valid payload_sha256 where needed) must also fail closed!
+            for drop_key in (
+                "target",
+                "model_id",
+                "eval_mode",
+                "eval_suite",
+                "lora_checkpoint_path",
+                "summary",
+                "generation_telemetry",
+                "leakage_proof",
+                "payload_sha256",
+            ):
+                missing_ev = dict(valid_eval)
+                missing_ev.pop(drop_key, None)
+                if drop_key != "payload_sha256":
+                    missing_ev.pop("payload_sha256", None)
+                    missing_ev["payload_sha256"] = payload_sha256(missing_ev)
+                with self.assertRaises(OrthTriadError, msg=f"missing_{drop_key}") as ctx_drop:
+                    mhu.sanitize_eval_summary_override(missing_ev, target="coentry2", checkpoint_path=ckpt_custom)
+                self.assertEqual(ctx_drop.exception.code, "ERR_EVAL_SUMMARY_INVALID")
+
+            # Check non-bool overall_pass, failed status, tampered sha, wrong model_id, wrong ckpt, non-zero overlap
+            mutated_cases: list[tuple[str, dict[str, Any], str]] = []
+            for label, patch_fn, code in (
+                ("str_overall_pass", lambda d: d.__setitem__("overall_pass", "true"), "ERR_EVAL_SUMMARY_INVALID"),
+                ("failed_status", lambda d: d.__setitem__("status", "FAILED_WALLCLOCK_CAP"), "ERR_EVAL_SUMMARY_FAILED"),
+                ("wrong_model", lambda d: d.__setitem__("model_id", "google/gemma-4-31B-it"), "ERR_EVAL_SUMMARY_MISMATCH"),
+                ("wrong_ckpt", lambda d: d.__setitem__("lora_checkpoint_path", "/opti_vol/orthtriad_runs/other/checkpoint-12"), "ERR_EVAL_SUMMARY_MISMATCH"),
+                ("leak_verified_false", lambda d: d["leakage_proof"].__setitem__("zero_leakage_verified", False), "ERR_EVAL_SUMMARY_INVALID"),
+                ("overlap_nonzero", lambda d: d["leakage_proof"].__setitem__("exact_prompt_overlap_count", 1), "ERR_EVAL_SUMMARY_INVALID"),
+                ("trunc_gate_failed", lambda d: d["generation_telemetry"].__setitem__("truncation_gate_passed", False), "ERR_EVAL_SUMMARY_FAILED"),
+            ):
+                mut = json.loads(json.dumps(valid_eval))
+                mut.pop("payload_sha256", None)
+                patch_fn(mut)
+                mut["payload_sha256"] = payload_sha256(mut)
+                mutated_cases.append((label, mut, code))
+            tampered_sha = dict(valid_eval)
+            tampered_sha["payload_sha256"] = "0" * 64
+            mutated_cases.append(("tampered_sha", tampered_sha, "ERR_EVAL_SUMMARY_INVALID"))
+
+            for label, bad_mut, exp_code in mutated_cases:
+                with self.assertRaises(OrthTriadError, msg=label) as ctx_m:
+                    mhu.sanitize_eval_summary_override(bad_mut, target="coentry2", checkpoint_path=ckpt_custom)
+                self.assertEqual(ctx_m.exception.code, exp_code)
+
+            # Pre-sanitized README path works cleanly for verified clean_eval, rejects tampered sanitized_eval_summary
+            readme_ok = mhu.generate_apros_lora_readme(
+                target="coentry2",
+                repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                adapter_config={"peft_type": "LORA", "r": 32, "lora_alpha": 64},
+                adapter_weights_sha256="a" * 64,
+                adapter_weights_bytes=1024,
+                sanitized_eval_summary=clean_eval,
+            )
+            self.assertIn("Attached paired Base-vs-LoRA evaluation", readme_ok)
+            self.assertIn("eval_report_payload_sha256", readme_ok)
+            bad_san = dict(clean_eval)
+            bad_san["unexpected_extra"] = "bad"
+            with self.assertRaises(OrthTriadError) as ctx_san_bad:
+                mhu.generate_apros_lora_readme(
+                    target="coentry2",
+                    repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                    adapter_config={"peft_type": "LORA", "r": 32, "lora_alpha": 64},
+                    adapter_weights_sha256="a" * 64,
+                    adapter_weights_bytes=1024,
+                    sanitized_eval_summary=bad_san,
+                )
+            self.assertEqual(ctx_san_bad.exception.code, "ERR_EVAL_SUMMARY_INVALID")
+
+            # CLI --eval-summary-json rejects non-v1 JSON file
+            bad_ev_path = tdp / "bad_eval.json"
+            bad_ev_path.write_text(json.dumps(non_v1_fail) + "\n", encoding="utf-8")
+            self.assertEqual(
+                mhu.main([
+                    "--target", "coentry2",
+                    "--checkpoint-path", "/opti_vol/orthtriad_runs/custom_run/checkpoint-48",
+                    "--eval-summary-json", str(bad_ev_path),
+                    "--dry-run",
+                ]),
+                1,
+            )
+
+            # 2. P1-2: training_metrics_override provenance spoofing rejected; valid override separates from audited_default_run
+            spoof_tm = {
+                "optimization_steps": 48,
+                "metrics_provenance": "audited_default_run",
+                "pos_minus_neg_unclamped_logp_margin_nats": "+9.999",
+            }
+            spoof_tm_path = tdp / "spoof_tm.json"
+            spoof_tm_path.write_text(json.dumps(spoof_tm) + "\n", encoding="utf-8")
+
+            for bad_tm_label, bad_tm in (
+                ("spoof_audited_default", spoof_tm),
+                ("spoof_explicit_provenance", {"optimization_steps": 48, "metrics_provenance": "explicit_training_metrics_override"}),
+                ("spoof_heldout_status", {"optimization_steps": 48, "heldout_eval_status": "Attached paired Base-vs-LoRA evaluation"}),
+                ("spoof_matches_default", {"optimization_steps": 48, "matches_audited_default": True}),
+                ("bool_steps", {"optimization_steps": True}),
+                ("step_mismatch_vs_48", {"optimization_steps": 96, "pos_minus_neg_unclamped_logp_margin_nats": "+0.512"}),
+            ):
+                with self.assertRaises(OrthTriadError, msg=bad_tm_label) as ctx_tm:
+                    mhu.resolve_effective_training_metrics(
+                        target="coentry2",
+                        adapter_config={"r": 32, "lora_alpha": 64},
+                        matches_audited_default=False,
+                        observed_step=48,
+                        has_eval_summary=False,
+                        training_metrics_override=bad_tm,
+                    )
+                self.assertEqual(ctx_tm.exception.code, "ERR_CHECKPOINT_METADATA_MISMATCH")
+
+            with self.assertRaises(OrthTriadError) as ctx_tm_stage:
+                mhu.stage_inference_lora_bundle(
+                    checkpoint_dir=ckpt_custom,
+                    stage_dir=stage_root / "bad_tm_stage",
+                    target="coentry2",
+                    repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                    training_metrics_override=spoof_tm,
+                    allowed_checkpoint_root=opti_root,
+                )
+            self.assertEqual(ctx_tm_stage.exception.code, "ERR_CHECKPOINT_METADATA_MISMATCH")
+            with self.assertRaises(OrthTriadError) as ctx_tm_dry:
+                mhu.run_upload_local_dryrun(
+                    target="coentry2",
+                    checkpoint_path="/opti_vol/orthtriad_runs/custom_run/checkpoint-48",
+                    training_metrics_override=spoof_tm,
+                )
+            self.assertEqual(ctx_tm_dry.exception.code, "ERR_CHECKPOINT_METADATA_MISMATCH")
+            self.assertEqual(
+                mhu.main([
+                    "--target", "coentry2",
+                    "--checkpoint-path", "/opti_vol/orthtriad_runs/custom_run/checkpoint-48",
+                    "--training-metrics-json", str(spoof_tm_path),
+                    "--dry-run",
+                ]),
+                1,
+            )
+
+            # Valid training_metrics_override works end-to-end and NEVER claims audited_default_run
+            valid_tm = {
+                "optimization_steps": 48,
+                "pos_minus_neg_unclamped_logp_margin_nats": "+0.512",
+            }
+            valid_tm_path = tdp / "valid_tm.json"
+            valid_tm_path.write_text(json.dumps(valid_tm) + "\n", encoding="utf-8")
+
+            dry_tm_ok = mhu.run_upload_local_dryrun(
+                target="coentry2",
+                checkpoint_path="/opti_vol/orthtriad_runs/custom_run/checkpoint-48",
+                training_metrics_override=valid_tm,
+            )
+            self.assertEqual(dry_tm_ok["effective_training_metrics"]["metrics_provenance"], "explicit_training_metrics_override")
+            self.assertEqual(dry_tm_ok["effective_training_metrics"]["objective"], "Offline GRPO (DAPO loss)")
+            self.assertEqual(dry_tm_ok["effective_training_metrics"]["heldout_eval_status"], "Pending batched held-out evaluation")
+            self.assertEqual(
+                mhu.main([
+                    "--target", "coentry2",
+                    "--checkpoint-path", "/opti_vol/orthtriad_runs/custom_run/checkpoint-48",
+                    "--training-metrics-json", str(valid_tm_path),
+                    "--dry-run",
+                ]),
+                0,
+            )
+
+            # Even on default checkpoint path, override provenance stays explicit_training_metrics_override (never audited_default_run!)
+            eff_on_def = mhu.resolve_effective_training_metrics(
+                target="coentry2",
+                adapter_config={"r": 32, "lora_alpha": 64},
+                matches_audited_default=True,
+                observed_step=96,
+                has_eval_summary=False,
+                training_metrics_override={"optimization_steps": 96, "pos_minus_neg_unclamped_logp_margin_nats": "+0.490"},
+            )
+            self.assertEqual(eff_on_def["metrics_provenance"], "explicit_training_metrics_override")
+
+            tm_bundle = stage_root / "valid_tm_bundle"
+            mhu.stage_inference_lora_bundle(
+                checkpoint_dir=ckpt_custom,
+                stage_dir=tm_bundle,
+                target="coentry2",
+                repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                training_metrics_override=valid_tm,
+                allowed_checkpoint_root=opti_root,
+            )
+            ver_tm = mhu.verify_staged_lora_bundle(
+                tm_bundle,
+                expected_base_model="meta-models/Muse-Glimmer-30B",
+                expected_repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                expected_base_model_revision=mho.MUSE_GLIMMER_PINNED_REV,
+            )
+            self.assertTrue(ver_tm["overall_pass"])
+            tm_readme = (tm_bundle / "README.md").read_text(encoding="utf-8")
+            tm_rec = json.loads((tm_bundle / "verification_receipt.json").read_text(encoding="utf-8"))
+            self.assertIn("+0.512", tm_readme)
+            self.assertIn("`48`", tm_readme)
+            self.assertEqual(tm_rec["training_metrics"]["metrics_provenance"], "explicit_training_metrics_override")
+            self.assertNotEqual(tm_rec["training_metrics"]["metrics_provenance"], "audited_default_run")
+            self.assertFalse(tm_rec["checkpoint_metadata"]["matches_audited_default"])
+
+            # Tampering receipt training_metrics to spoof audited_default_run fails verify_staged_lora_bundle!
+            tampered_rec = dict(tm_rec)
+            tampered_rec["training_metrics"] = dict(tm_rec["training_metrics"])
+            tampered_rec["training_metrics"]["metrics_provenance"] = "audited_default_run"
+            tampered_rec.pop("payload_sha256", None)
+            tampered_rec["payload_sha256"] = payload_sha256(tampered_rec)
+            (tm_bundle / "verification_receipt.json").write_bytes(mhu.canonical_json_bytes(tampered_rec))
+            with self.assertRaises(OrthTriadError) as ctx_ver_spoof:
+                mhu.verify_staged_lora_bundle(
+                    tm_bundle,
+                    expected_base_model="meta-models/Muse-Glimmer-30B",
+                    expected_repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                    expected_base_model_revision=mho.MUSE_GLIMMER_PINNED_REV,
+                )
+            self.assertEqual(ctx_ver_spoof.exception.code, "ERR_RECEIPT_INVALID")
+            shutil.rmtree(tm_bundle)
+
+            # 3. P1-3: Wrong 40-hex & non-40-hex snapshot/revision rejections on coentry2!
+            bad_rev_cases: list[tuple[str, str, str | None]] = [
+                (
+                    "wrong_40hex_snapshot",
+                    f"/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots/{'0' * 40}",
+                    None,
+                ),
+                (
+                    "non_40hex_short_snapshot",
+                    "/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1234",
+                    None,
+                ),
+                (
+                    "non_40hex_main_snapshot",
+                    "/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots/main",
+                    None,
+                ),
+                (
+                    "trailing_snapshots_dir",
+                    "/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots",
+                    None,
+                ),
+                (
+                    "wrong_40hex_cfg_revision",
+                    f"/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots/{mho.MUSE_GLIMMER_PINNED_REV}",
+                    "0" * 40,
+                ),
+                (
+                    "non_40hex_cfg_revision_main",
+                    f"/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots/{mho.MUSE_GLIMMER_PINNED_REV}",
+                    "main",
+                ),
+                (
+                    "non_40hex_cfg_revision_leaked_path",
+                    f"/opti_vol/hf_home/hub/models--meta-models--Muse-Glimmer-30B/snapshots/{mho.MUSE_GLIMMER_PINNED_REV}",
+                    "/opti_vol/leaked_rev",
+                ),
+            ]
+            for label, base_path, cfg_rev in bad_rev_cases:
+                bad_rev_ckpt = opti_root / "orthtriad_runs" / f"rev_{label}" / "checkpoint-96"
+                _make_fake_lora_checkpoint(
+                    bad_rev_ckpt,
+                    include_forbidden=False,
+                    include_tokenizer=False,
+                    base_model_name_or_path=base_path,
+                    adapter_revision=cfg_rev,
+                    global_step=96,
+                )
+                with self.assertRaises(OrthTriadError, msg=label) as ctx_rev:
+                    mhu.stage_inference_lora_bundle(
+                        checkpoint_dir=bad_rev_ckpt,
+                        stage_dir=stage_root / f"bad_rev_{label}",
+                        target="coentry2",
+                        repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                        allowed_checkpoint_root=opti_root,
+                    )
+                self.assertEqual(ctx_rev.exception.code, "ERR_LORA_CHECKPOINT_TARGET_MISMATCH")
+
+            # Valid pinned coentry2 checkpoint still passes cleanly
+            def_bundle = stage_root / "valid_default_bundle"
+            mhu.stage_inference_lora_bundle(
+                checkpoint_dir=ckpt_default,
+                stage_dir=def_bundle,
+                target="coentry2",
+                repo_id="ahrazzle/muse-glimmer-30b-orthtriad-lora",
+                allowed_checkpoint_root=opti_root,
+            )
+            def_rec = json.loads((def_bundle / "verification_receipt.json").read_text(encoding="utf-8"))
+            self.assertTrue(def_rec["checkpoint_metadata"]["matches_audited_default"])
+            self.assertEqual(def_rec["training_metrics"]["metrics_provenance"], "audited_default_run")
+            shutil.rmtree(def_bundle)
 
 
 if __name__ == "__main__":

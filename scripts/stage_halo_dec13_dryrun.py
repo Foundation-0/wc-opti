@@ -44,8 +44,52 @@ from wc_opti.orthtriad_qsi_gate import (  # noqa: E402
     payload_sha256,
 )
 
+def resolve_sibling_projects_root(repo_root: Path) -> Path:
+    """Resolve sibling Projects parent directory, supporting linked git worktrees without following symlinks."""
+    direct_parent = repo_root.parent
+    if (direct_parent / "wc-spec").is_dir() or (direct_parent / "halo-private").is_dir():
+        return direct_parent
+    git_marker = repo_root / ".git"
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        fd = os.open(os.fspath(git_marker), flags)
+    except OSError:
+        return direct_parent
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 4096:
+            return direct_parent
+        raw = os.read(fd, 4096).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return direct_parent
+    finally:
+        os.close(fd)
+    lines = raw.splitlines()
+    if not lines:
+        return direct_parent
+    first_line = lines[0].strip()
+    if not first_line.startswith("gitdir:"):
+        return direct_parent
+    raw_gd = first_line[len("gitdir:"):].strip()
+    if not raw_gd:
+        return direct_parent
+    gd = Path(raw_gd)
+    if not gd.is_absolute():
+        gd = (repo_root / gd).resolve()
+    if gd.is_dir() and not gd.is_symlink() and gd.parent.name == "worktrees" and gd.parent.parent.name == ".git":
+        main_parent = gd.parent.parent.parent.parent
+        if (
+            main_parent.is_dir()
+            and not main_parent.is_symlink()
+            and ((main_parent / "wc-spec").is_dir() or (main_parent / "halo-private").is_dir())
+        ):
+            return main_parent
+    return direct_parent
+
+
 DEFAULT_HALO_KEY = Path.home() / "Documents" / "aletheia" / "setup" / "chabi" / "halo.txt"
-SIBLING_ORACLE_DIR = REPO_ROOT.parent / "wc-spec" / "experiments" / "dec05_orthtriad_oracle_lock"
+SIBLING_PROJECTS_ROOT = resolve_sibling_projects_root(REPO_ROOT)
+SIBLING_ORACLE_DIR = SIBLING_PROJECTS_ROOT / "wc-spec" / "experiments" / "dec05_orthtriad_oracle_lock"
 
 MODAL_BUDGET_USD = Fraction(212, 1)              # $212.00 refilled Modal balance
 H200_HOURLY_USD = Fraction(227, 50)              # $4.54/hr verified Modal 1x H200 rate

@@ -1703,7 +1703,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
             sys.path.insert(0, str(scripts_dir))
         import modal_halo_orthtriad_h200 as mho  # noqa: E402
 
-        halo_repo = Path(__file__).resolve().parents[2] / "halo-private"
+        halo_repo = mho.SIBLING_HALO_PRIVATE_DIR
         if halo_repo.is_dir() and str(halo_repo) not in sys.path:
             sys.path.insert(0, str(halo_repo))
 
@@ -2341,7 +2341,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
             sys.path.insert(0, str(scripts_dir))
         import modal_halo_orthtriad_h200 as mho  # noqa: E402
 
-        halo_repo = Path(__file__).resolve().parents[2] / "halo-private"
+        halo_repo = mho.SIBLING_HALO_PRIVATE_DIR
         real_validate_output_dir = None
         if halo_repo.is_dir():
             run_setup_file = halo_repo / "halo" / "entrypoints" / "run_setup.py"
@@ -2752,7 +2752,7 @@ class TestOrthTriadQSIGate(unittest.TestCase):
             sys.path.insert(0, str(scripts_dir))
         import modal_halo_orthtriad_h200 as mho  # noqa: E402
 
-        halo_repo = Path(__file__).resolve().parents[2] / "halo-private"
+        halo_repo = mho.SIBLING_HALO_PRIVATE_DIR
         if halo_repo.is_dir() and str(halo_repo) not in sys.path:
             sys.path.insert(0, str(halo_repo))
 

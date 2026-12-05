@@ -2540,6 +2540,401 @@ class TestHaloWave2Fixes(unittest.TestCase):
                 )
             self.assertEqual(ctx_lk.exception.code, "ERR_TRAIN_EVAL_LEAKAGE")
 
+    def test_14_r17_reuse_leakage_base_train_provenance_and_r5_controls(self) -> None:
+        """R17: Verify legitimate base-train row train_s117_T2_00 passes reuse leakage check while eval & external s117..s120 fail closed."""
+        airlock = ZoneAirlockGate()
+        with tempfile.TemporaryDirectory(prefix="r17_reuse_leak_") as td:
+            tdp = Path(td)
+            vol_root = tdp / "opti_vol"
+            runs_root = vol_root / "orthtriad_runs"
+
+            base_row_s116 = {
+                "task_id": "train_s116_T4_03",
+                "prompt": [{"role": "user", "content": "Prove theorem tr_s116_t4_03 in Pure-Init Lean 4.36.0."}],
+                "completions": [
+                    [{"role": "assistant", "content": "by simp"}],
+                    [{"role": "assistant", "content": "by rfl"}],
+                ],
+                "rewards": [1.0, 0.2],
+            }
+            base_row_s117_t2_00 = {
+                "task_id": "train_s117_T2_00",
+                "prompt": [{"role": "user", "content": "Prove theorem tr_s117_t2_00 in Pure-Init Lean 4.36.0."}],
+                "completions": [
+                    [{"role": "assistant", "content": "by intro h; exact h"}],
+                    [{"role": "assistant", "content": "by sorry_wc_flagged"}],
+                ],
+                "rewards": [1.0, 0.5],
+            }
+            eval_row_s117_t3_01 = {
+                "task_id": "train_s117_T3_01",
+                "theorem_name": "tr_s117_t3_01",
+                "prompt": [{"role": "user", "content": "Prove held-out theorem tr_s117_t3_01 in Pure-Init Lean 4.36.0."}],
+                "completions": [
+                    [{"role": "assistant", "content": "by trivial"}],
+                    [{"role": "assistant", "content": "by contradiction"}],
+                ],
+                "rewards": [1.0, 0.0],
+            }
+            eval_row_s118_t4_01 = {
+                "task_id": "train_s118_T4_01",
+                "prompt": [{"role": "user", "content": "Prove held-out theorem tr_s118_t4_01 in Pure-Init Lean 4.36.0."}],
+                "completions": [
+                    [{"role": "assistant", "content": "by decide"}],
+                    [{"role": "assistant", "content": "by simp"}],
+                ],
+                "rewards": [1.0, 0.0],
+            }
+
+            base_train_p = tdp / "offline_grpo_train.jsonl"
+            eval_p = tdp / "offline_grpo_eval.jsonl"
+            base_train_p.write_text(
+                "\n".join(json.dumps(r, sort_keys=True) for r in (base_row_s116, base_row_s117_t2_00)) + "\n",
+                encoding="utf-8",
+            )
+            eval_p.write_text(
+                "\n".join(json.dumps(r, sort_keys=True) for r in (eval_row_s117_t3_01, eval_row_s118_t4_01)) + "\n",
+                encoding="utf-8",
+            )
+
+            # 1. Legitimate WC-rescored base row train_s117_T2_00 (modified rewards, 0 eval overlap) PASSES _verify_no_eval_leakage_in_jsonl!
+            rescored_s117_t2_00 = dict(base_row_s117_t2_00)
+            rescored_s117_t2_00["rewards"] = [1.0, -0.5]
+            reused_wc_p = tdp / "reused_wc.jsonl"
+            reused_wc_p.write_text(
+                "\n".join(json.dumps(r, sort_keys=True) for r in (base_row_s116, rescored_s117_t2_00)) + "\n",
+                encoding="utf-8",
+            )
+            wc_cnt, wc_set = mho._verify_no_eval_leakage_in_jsonl(
+                reused_wc_p,
+                eval_path=eval_p,
+                excluded_seeds=mho.DEFAULT_EXCLUDED_EVAL_SEEDS,
+                airlock=airlock,
+                base_train_path=base_train_p,
+            )
+            self.assertEqual(wc_cnt, 2)
+            self.assertEqual(len(wc_set), 2)
+
+            # 2. 2x upweighted t2t3 JSONL (duplicated train_s117_T2_00 + clean non-s117 external row) ALSO PASSES!
+            clean_ext_s105 = {
+                "task_id": "ext_s105_T3_01",
+                "prompt": [{"role": "user", "content": "Prove clean external theorem tr_s105_t3_01."}],
+                "completions": [
+                    [{"role": "assistant", "content": "by induction n"}],
+                    [{"role": "assistant", "content": "by rfl"}],
+                ],
+                "rewards": [1.0, 0.1],
+            }
+            reused_t2t3_p = tdp / "reused_t2t3.jsonl"
+            reused_t2t3_p.write_text(
+                "\n".join(
+                    json.dumps(r, sort_keys=True)
+                    for r in (base_row_s116, rescored_s117_t2_00, rescored_s117_t2_00, clean_ext_s105)
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            t2t3_cnt, t2t3_set = mho._verify_no_eval_leakage_in_jsonl(
+                reused_t2t3_p,
+                eval_path=eval_p,
+                excluded_seeds=mho.DEFAULT_EXCLUDED_EVAL_SEEDS,
+                airlock=airlock,
+                base_train_path=base_train_p,
+            )
+            self.assertEqual(t2t3_cnt, 4)
+            self.assertEqual(len(t2t3_set), 3)
+
+            # 3. Fail-closed without base_train_path: train_s117_T2_00 rejected when no verified base corpus vouches for it!
+            with self.assertRaises(OrthTriadError) as ctx_no_base:
+                mho._verify_no_eval_leakage_in_jsonl(
+                    reused_wc_p,
+                    eval_path=eval_p,
+                    excluded_seeds=mho.DEFAULT_EXCLUDED_EVAL_SEEDS,
+                    airlock=airlock,
+                )
+            self.assertEqual(ctx_no_base.exception.code, "ERR_TRAIN_EVAL_LEAKAGE")
+
+            # 4. R5 Negative controls: EVERY genuine eval leak, external s117..s120 row, and spoof attempt MUST fail closed!
+            neg_rows = [
+                ("exact_eval_row_s117_T3_01", eval_row_s117_t3_01),
+                (
+                    "eval_task_id_different_prompt",
+                    {
+                        "task_id": "train_s117_T3_01",
+                        "prompt": [{"role": "user", "content": "Completely disjoint prompt text alpha"}],
+                        "completions": base_row_s116["completions"],
+                        "rewards": [1.0, 0.0],
+                    },
+                ),
+                (
+                    "eval_theorem_name_benign_tid",
+                    {
+                        "task_id": "train_s010_T1_00",
+                        "theorem_name": "tr_s117_t3_01",
+                        "prompt": [{"role": "user", "content": "Completely disjoint prompt text beta"}],
+                        "completions": base_row_s116["completions"],
+                        "rewards": [1.0, 0.0],
+                    },
+                ),
+                (
+                    "eval_exact_prompt_benign_tid",
+                    {
+                        "task_id": "train_s010_T1_01",
+                        "prompt": eval_row_s117_t3_01["prompt"],
+                        "completions": base_row_s116["completions"],
+                        "rewards": [1.0, 0.0],
+                    },
+                ),
+                (
+                    "eval_norm_prompt_whitespace_case_benign_tid",
+                    {
+                        "task_id": "train_s010_T1_02",
+                        "prompt": [{"role": "user", "content": "  PROVE   HELD-OUT theorem tr_s117_t3_01 in Pure-Init Lean 4.36.0.  "}],
+                        "completions": base_row_s116["completions"],
+                        "rewards": [1.0, 0.0],
+                    },
+                ),
+                (
+                    "external_s117_not_in_base_train",
+                    {
+                        "task_id": "ext_s117_T2_99",
+                        "prompt": [{"role": "user", "content": "External s117 T2 prompt not in base or eval."}],
+                        "completions": base_row_s116["completions"],
+                        "rewards": [1.0, 0.0],
+                    },
+                ),
+                (
+                    "external_s118_not_in_base_train",
+                    {
+                        "task_id": "train_s118_T2_05",
+                        "prompt": [{"role": "user", "content": "External s118 T2 prompt not in base or eval."}],
+                        "completions": base_row_s116["completions"],
+                        "rewards": [1.0, 0.0],
+                    },
+                ),
+                (
+                    "spoof_base_tid_different_prompt",
+                    {
+                        "task_id": "train_s117_T2_00",
+                        "prompt": [{"role": "user", "content": "Spoofed s117 prompt borrowing base task_id!"}],
+                        "completions": base_row_s117_t2_00["completions"],
+                        "rewards": [1.0, 0.0],
+                    },
+                ),
+                (
+                    "spoof_base_tid_prompt_tampered_completions",
+                    {
+                        "task_id": "train_s117_T2_00",
+                        "prompt": base_row_s117_t2_00["prompt"],
+                        "completions": [
+                            [{"role": "assistant", "content": "by forged_completion_A"}],
+                            [{"role": "assistant", "content": "by forged_completion_B"}],
+                        ],
+                        "rewards": [1.0, 0.0],
+                    },
+                ),
+                (
+                    "spoof_base_row_forged_seed_s118",
+                    {
+                        **rescored_s117_t2_00,
+                        "seed": "s118",
+                    },
+                ),
+            ]
+            for case_name, bad_row in neg_rows:
+                bad_p = tdp / f"neg_{case_name}.jsonl"
+                bad_p.write_text(
+                    "\n".join(json.dumps(r, sort_keys=True) for r in (base_row_s116, bad_row)) + "\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(OrthTriadError, msg=case_name) as ctx_neg:
+                    mho._verify_no_eval_leakage_in_jsonl(
+                        bad_p,
+                        eval_path=eval_p,
+                        excluded_seeds=mho.DEFAULT_EXCLUDED_EVAL_SEEDS,
+                        airlock=airlock,
+                        base_train_path=base_train_p,
+                    )
+                self.assertEqual(ctx_neg.exception.code, "ERR_TRAIN_EVAL_LEAKAGE", msg=case_name)
+
+            # 5. Poisoned base_train_path containing an eval row CANNOT whitelist it (fails closed)!
+            poison_base_p = tdp / "poison_base_train.jsonl"
+            poison_base_p.write_text(
+                "\n".join(json.dumps(r, sort_keys=True) for r in (base_row_s116, eval_row_s117_t3_01)) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(OrthTriadError) as ctx_pb:
+                mho._verify_no_eval_leakage_in_jsonl(
+                    reused_wc_p,
+                    eval_path=eval_p,
+                    excluded_seeds=mho.DEFAULT_EXCLUDED_EVAL_SEEDS,
+                    airlock=airlock,
+                    base_train_path=poison_base_p,
+                )
+            self.assertEqual(ctx_pb.exception.code, "ERR_TRAIN_EVAL_LEAKAGE")
+
+            # 6. Symlink base_train_path fails closed with ERR_DATASET_MISSING!
+            sym_base_p = tdp / "sym_base_train.jsonl"
+            os.symlink(str(base_train_p), str(sym_base_p))
+            with self.assertRaises(OrthTriadError) as ctx_sym_base:
+                mho._verify_no_eval_leakage_in_jsonl(
+                    reused_wc_p,
+                    eval_path=eval_p,
+                    excluded_seeds=mho.DEFAULT_EXCLUDED_EVAL_SEEDS,
+                    airlock=airlock,
+                    base_train_path=sym_base_p,
+                )
+            self.assertEqual(ctx_sym_base.exception.code, "ERR_DATASET_MISSING")
+
+            # 6b. Direct samefile / hardlink self-vouching fails closed with ERR_REUSE_DATA_DIR_UNCONFINED!
+            hardlink_p = tdp / "hardlink_self_vouch.jsonl"
+            os.link(str(reused_wc_p), str(hardlink_p))
+            for sv_base in (reused_wc_p, hardlink_p):
+                with self.assertRaises(OrthTriadError) as ctx_sv:
+                    mho._verify_no_eval_leakage_in_jsonl(
+                        reused_wc_p,
+                        eval_path=eval_p,
+                        excluded_seeds=mho.DEFAULT_EXCLUDED_EVAL_SEEDS,
+                        airlock=airlock,
+                        base_train_path=sv_base,
+                    )
+                self.assertEqual(ctx_sv.exception.code, "ERR_REUSE_DATA_DIR_UNCONFINED")
+
+            # 7. augment_flagship1_train_with_t2_t3 enforces eval_ids strictly on base rows too!
+            base_tid_leak_p = tdp / "base_tid_leak.jsonl"
+            base_tid_leak_p.write_text(
+                json.dumps(
+                    {
+                        "task_id": "train_s117_T3_01",
+                        "prompt": [{"role": "user", "content": "Disjoint prompt with eval task_id"}],
+                        "completions": base_row_s116["completions"],
+                        "rewards": [1.0, 0.0],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(OrthTriadError) as ctx_btl:
+                mho.augment_flagship1_train_with_t2_t3(
+                    base_tid_leak_p, tdp / "never_aug.jsonl", eval_path=eval_p, airlock=airlock
+                )
+            self.assertEqual(ctx_btl.exception.code, "ERR_TRAIN_EVAL_LEAKAGE")
+
+            # 8. End-to-end Run-2 -> Run-3 reuse (legacy no-manifest Run-2 dir + pack-only fallback + self-vouch rejection)
+            run2_meta = runs_root / "flagship1-wave2_meta_20261205T221155Z_3814498c"
+            run2_meta.mkdir(parents=True, exist_ok=True)
+            prev_tr_out, _prev_ev_out, prev_info = mho.prepare_and_validate_stage_datasets(
+                stage="flagship1-wave2",
+                run_meta_dir=run2_meta,
+                airlock=airlock,
+                dataset_path=base_train_p,
+                eval_dataset_path=eval_p,
+                wc_score_completion_fn=lambda _tid, txt, _i: {"flagged": "sorry_wc_flagged" in txt},
+            )
+            self.assertEqual(prev_info["train"]["row_count"], 3)  # s116_T4 (1x) + s117_T2_00 (2x)
+            (run2_meta / "data" / mho.WC_RESCORE_MANIFEST_FILENAME).unlink()  # exact legacy Run-2 layout
+
+            def _exploding_rescore(_tid: str, _txt: str, _i: int) -> dict[str, Any]:
+                raise AssertionError("live WC rescore must NEVER run during reuse")
+
+            vol_rel = "/orthtriad_runs/flagship1-wave2_meta_20261205T221155Z_3814498c/data"
+            r3_tr, _r3_ev, r3_info = mho.prepare_and_validate_stage_datasets(
+                stage="flagship1-wave2",
+                run_meta_dir=runs_root / "flagship1-wave2_meta_r17_reuse",
+                airlock=airlock,
+                dataset_path=base_train_p,
+                eval_dataset_path=eval_p,
+                reuse_rescored_data_dir=vol_rel,
+                output_root=vol_root,
+                wc_score_completion_fn=_exploding_rescore,
+            )
+            self.assertEqual(r3_tr.resolve(), prev_tr_out.resolve())
+            self.assertEqual(r3_info["train"]["row_count"], 3)
+            self.assertEqual(r3_info["train"]["sha256"], prev_info["train"]["sha256"])
+            self.assertTrue(r3_info["reused_rescored_provenance"]["base_train_provenance_verified"])
+            self.assertEqual(r3_info["reused_rescored_provenance"]["wc_rescore_api_calls_made"], 0)
+            self.assertTrue(r3_info["reused_rescored_provenance"]["zero_eval_leakage_verified"])
+
+            # Pack-only fallback reuse (9 train rows incl. train_s117_T2_00, 1 eval row = train_s117_T3_01)
+            pack_rows = []
+            for idx in range(8):
+                pack_rows.append(
+                    {
+                        "task_id": f"train_s10{idx}_T1_00",
+                        "prompt": f"Pack train prompt {idx}",
+                        "rollouts": [
+                            {"completion": f"by exact h{idx}", "reward": 1.0},
+                            {"completion": f"by bad{idx}", "reward": 0.0},
+                        ],
+                    }
+                )
+            pack_rows.append(
+                {
+                    "task_id": "train_s117_T2_00",
+                    "prompt": "Pack base train boundary row s117 T2 00",
+                    "rollouts": [
+                        {"completion": "by intro x; exact x", "reward": 1.0},
+                        {"completion": "by sorry_wc_flagged", "reward": 0.4},
+                    ],
+                }
+            )
+            pack_rows.append(
+                {
+                    "task_id": "train_s117_T3_01",
+                    "prompt": "Pack held-out eval boundary row s117 T3 01",
+                    "rollouts": [
+                        {"completion": "by trivial", "reward": 1.0},
+                        {"completion": "by simp", "reward": 0.0},
+                    ],
+                }
+            )
+            syn_pack_p = tdp / "teacher_offline_grpo_pack.jsonl"
+            syn_pack_p.write_text("\n".join(json.dumps(r) for r in pack_rows) + "\n", encoding="utf-8")
+
+            run2_pack_meta = runs_root / "flagship1-wave2_meta_pack_run2"
+            run2_pack_meta.mkdir(parents=True, exist_ok=True)
+            p2_tr, _p2_ev, p2_info = mho.prepare_and_validate_stage_datasets(
+                stage="flagship1-wave2",
+                run_meta_dir=run2_pack_meta,
+                airlock=airlock,
+                dataset_path=tdp / "nonexistent_train.jsonl",
+                eval_dataset_path=tdp / "nonexistent_eval.jsonl",
+                source_pack_path=syn_pack_p,
+                wc_score_completion_fn=lambda _tid, txt, _i: {"flagged": "sorry_wc_flagged" in txt},
+            )
+            self.assertEqual(p2_info["train"]["row_count"], 10)  # 8 T1 (1x) + 1 T2 s117_T2_00 (2x)
+            (run2_pack_meta / "data" / mho.WC_RESCORE_MANIFEST_FILENAME).unlink()
+
+            p3_tr, _p3_ev, p3_info = mho.prepare_and_validate_stage_datasets(
+                stage="flagship1-wave2",
+                run_meta_dir=runs_root / "flagship1-wave2_meta_pack_run3",
+                airlock=airlock,
+                dataset_path=tdp / "nonexistent_train.jsonl",
+                eval_dataset_path=tdp / "nonexistent_eval.jsonl",
+                source_pack_path=syn_pack_p,
+                reuse_rescored_data_dir="/orthtriad_runs/flagship1-wave2_meta_pack_run2/data",
+                output_root=vol_root,
+                wc_score_completion_fn=_exploding_rescore,
+            )
+            self.assertEqual(p3_tr.resolve(), p2_tr.resolve())
+            self.assertEqual(p3_info["train"]["row_count"], 10)
+            self.assertTrue(p3_info["reused_rescored_provenance"]["base_train_provenance_verified"])
+            self.assertEqual(p3_info["reused_rescored_provenance"]["wc_rescore_api_calls_made"], 0)
+
+            # R5: Self-vouching attack (base_train_path residing inside reused_dir) fails closed!
+            with self.assertRaises(OrthTriadError) as ctx_self:
+                mho.prepare_and_validate_stage_datasets(
+                    stage="flagship1-wave2",
+                    run_meta_dir=runs_root / "flagship1-wave2_meta_selfvouch",
+                    airlock=airlock,
+                    dataset_path=run2_meta / "data" / "offline_grpo_train_wave2_wc.jsonl",
+                    eval_dataset_path=eval_p,
+                    reuse_rescored_data_dir=vol_rel,
+                    output_root=vol_root,
+                    wc_score_completion_fn=_exploding_rescore,
+                )
+            self.assertEqual(ctx_self.exception.code, "ERR_REUSE_DATA_DIR_UNCONFINED")
+
 
 if __name__ == "__main__":
     unittest.main()

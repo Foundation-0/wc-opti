@@ -50,11 +50,6 @@ from typing import Any, Callable, Mapping, Sequence
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 SCRIPTS_DIR = REPO_ROOT / "scripts"
-HALO_CLIENT_PATH = REPO_ROOT.parent / "expedition" / "tools" / "halo_client.py"
-SIBLING_HALO_PRIVATE_DIR = REPO_ROOT.parent / "halo-private"
-SIBLING_COENTRY2_DIR = (
-    REPO_ROOT.parent / "wc-spec" / "experiments" / "meta_sam31_firewall_scale" / "halo_ft_meta"
-)
 
 for _p in (
     Path("/opt/orthtriad/src"),
@@ -78,6 +73,14 @@ from stage_halo_dec13_dryrun import (  # noqa: E402
     _fmt_usd,
     _sha256_regular,
     check_halo_secret_metadata_only,
+    resolve_sibling_projects_root,
+)
+
+SIBLING_PROJECTS_ROOT = resolve_sibling_projects_root(REPO_ROOT)
+HALO_CLIENT_PATH = SIBLING_PROJECTS_ROOT / "expedition" / "tools" / "halo_client.py"
+SIBLING_HALO_PRIVATE_DIR = SIBLING_PROJECTS_ROOT / "halo-private"
+SIBLING_COENTRY2_DIR = (
+    SIBLING_PROJECTS_ROOT / "wc-spec" / "experiments" / "meta_sam31_firewall_scale" / "halo_ft_meta"
 )
 from wc_opti import OptiFlags  # noqa: E402
 from wc_opti.eval_orthtriad_wc import (  # noqa: E402
@@ -2972,6 +2975,12 @@ def augment_flagship1_train_with_t2_t3(
         require_ok(isinstance(obj, dict), "ERR_DATASET_SCHEMA_INVALID", f"{train_path.name}:{ln_no}: expected JSON object")
         prompt = obj.get("prompt")
         require_ok(_is_valid_chat_message_list(prompt), "ERR_DATASET_SCHEMA_INVALID", f"{train_path.name}:{ln_no}: invalid prompt")
+        for id_key, id_val in _extract_row_id_values(obj):
+            require_ok(
+                id_val not in eval_ids,
+                "ERR_TRAIN_EVAL_LEAKAGE",
+                f"train row {ln_no} {id_key}={id_val!r} overlaps held-out eval dataset {eval_path.name}",
+            )
         ex_h, nm_h = canonical_prompt_hashes(prompt)
         require_ok(
             ex_h not in eval_exact and nm_h not in eval_norm,
@@ -3006,12 +3015,12 @@ def augment_flagship1_train_with_t2_t3(
                 "ERR_TRAIN_EVAL_LEAKAGE",
                 f"augment row {ln_no} ({obj.get('task_id')!r}) belongs to held-out eval seed range",
             )
-            tid = str(obj.get("task_id", "")).strip()
-            require_ok(
-                not (tid and tid in eval_ids),
-                "ERR_TRAIN_EVAL_LEAKAGE",
-                f"augment row {ln_no} task_id={tid!r} overlaps held-out eval",
-            )
+            for id_key, id_val in _extract_row_id_values(obj):
+                require_ok(
+                    id_val not in eval_ids,
+                    "ERR_TRAIN_EVAL_LEAKAGE",
+                    f"augment row {ln_no} {id_key}={id_val!r} overlaps held-out eval",
+                )
             prompt = obj.get("prompt")
             ex_h, nm_h = canonical_prompt_hashes(prompt)
             require_ok(
@@ -3241,18 +3250,199 @@ def _canonical_grpo_row_key(row: Mapping[str, Any]) -> str:
     )
 
 
+def _canonical_completions_hash(completions: Any) -> str:
+    """Compute canonical SHA-256 digest over a validated Offline-GRPO completions list."""
+    return hashlib.sha256(
+        json.dumps(completions, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+def _extract_row_id_values(row: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """Extract non-empty string identifiers (task_id, scene_id, theorem_name) from an Offline-GRPO row."""
+    out: list[tuple[str, str]] = []
+    for id_key in ("task_id", "scene_id", "theorem_name"):
+        raw_v = row.get(id_key)
+        if raw_v is not None and not isinstance(raw_v, bool):
+            id_val = str(raw_v).strip()
+            if id_val:
+                out.append((id_key, id_val))
+    return out
+
+
+def _extract_seed_token(row: Mapping[str, Any]) -> str:
+    """Extract normalized lowercase seed token (empty string if unset, None, or bool)."""
+    raw_seed = row.get("seed")
+    if raw_seed is None or isinstance(raw_seed, bool):
+        return ""
+    return str(raw_seed).strip().lower()
+
+
+def _read_regular_nonempty_bytes_nofollow(
+    path: Path,
+    *,
+    symlink_code: str,
+    missing_code: str,
+    empty_code: str,
+) -> bytes:
+    """Read a regular non-empty file without following symlinks (O_NOFOLLOW + fstat S_ISREG)."""
+    require_ok(not path.is_symlink(), symlink_code, f"symlink forbidden: {path}")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        if path.is_symlink():
+            raise OrthTriadError(symlink_code, f"symlink forbidden: {path}") from exc
+        raise OrthTriadError(missing_code, f"required file missing or unreadable: {path}") from exc
+    try:
+        st = os.fstat(fd)
+        require_ok(stat.S_ISREG(st.st_mode), missing_code, f"expected regular file, got non-regular: {path}")
+        require_ok(st.st_size > 0, empty_code, f"file is empty (0 bytes): {path}")
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    require_ok(len(raw) > 0, empty_code, f"file is empty (0 bytes): {path}")
+    return raw
+
+
+def _load_verified_base_train_fingerprints(
+    base_train_path: Path,
+    *,
+    eval_exact: set[str],
+    eval_norm: set[str],
+    eval_ids: set[str],
+    eval_label: str,
+    airlock: ZoneAirlockGate,
+) -> dict[tuple[str, str, str, str], set[str]]:
+    """Load verified base-train fingerprints (task_id, ex_h, nm_h, comp_h) -> allowed seed tokens.
+
+    Fails closed if base_train_path is missing, a symlink, non-regular, empty, H4-tainted, malformed,
+    or overlaps held-out eval by ID or exact/normalized prompt hash.
+    """
+    raw = _read_regular_nonempty_bytes_nofollow(
+        base_train_path,
+        symlink_code="ERR_DATASET_MISSING",
+        missing_code="ERR_DATASET_MISSING",
+        empty_code="ERR_DATASET_EMPTY",
+    )
+    rec = airlock.inspect_bytes(base_train_path.name, raw, source_zone="Zone-B")
+    airlock.assert_zone_a_ingress(rec, raw_bytes=raw)
+    text = raw.decode("utf-8")
+    require_ok(
+        not _contains_forbidden_claude(text),
+        "ERR_H4_CLAUDE_IN_DATASET",
+        f"H4 violation in {base_train_path.name}",
+    )
+
+    fingerprints: dict[tuple[str, str, str, str], set[str]] = {}
+    row_count = 0
+    for ln_no, raw_ln in enumerate(text.splitlines(), start=1):
+        if not raw_ln.strip():
+            continue
+        obj = parse_json_strict(raw_ln, label=f"{base_train_path.name}:{ln_no}")
+        require_ok(
+            isinstance(obj, dict),
+            "ERR_DATASET_SCHEMA_INVALID",
+            f"{base_train_path.name}:{ln_no}: expected JSON object",
+        )
+        prompt = obj.get("prompt")
+        require_ok(
+            _is_valid_chat_message_list(prompt),
+            "ERR_DATASET_SCHEMA_INVALID",
+            f"{base_train_path.name}:{ln_no}: invalid prompt",
+        )
+        comps = obj.get("completions")
+        require_ok(
+            isinstance(comps, list) and len(comps) >= 2 and all(_is_valid_chat_message_list(c) for c in comps),
+            "ERR_DATASET_SCHEMA_INVALID",
+            f"{base_train_path.name}:{ln_no}: invalid completions",
+        )
+        for id_key, id_val in _extract_row_id_values(obj):
+            require_ok(
+                id_val not in eval_ids,
+                "ERR_TRAIN_EVAL_LEAKAGE",
+                f"base train row {ln_no} {id_key}={id_val!r} overlaps held-out eval {eval_label}",
+            )
+        ex_h, nm_h = canonical_prompt_hashes(prompt)
+        require_ok(
+            ex_h not in eval_exact and nm_h not in eval_norm,
+            "ERR_TRAIN_EVAL_LEAKAGE",
+            f"base train row {ln_no} prompt overlaps held-out eval dataset {eval_label}",
+        )
+        tid = str(obj.get("task_id", "")).strip()
+        comp_h = _canonical_completions_hash(comps)
+        allowed_seeds = fingerprints.setdefault((tid, ex_h, nm_h, comp_h), {""})
+        raw_seed = _extract_seed_token(obj)
+        if raw_seed:
+            allowed_seeds.add(raw_seed)
+        row_count += 1
+    require_ok(row_count > 0, "ERR_DATASET_EMPTY", f"base train dataset has 0 rows: {base_train_path}")
+    return fingerprints
+
+
 def _verify_no_eval_leakage_in_jsonl(
     jsonl_path: Path,
     *,
     eval_path: Path,
     excluded_seeds: frozenset[str],
     airlock: ZoneAirlockGate,
+    base_train_path: Path | None = None,
 ) -> tuple[int, set[str]]:
-    """Verify zero train-eval leakage & zero excluded eval seeds in a reused JSONL, returning (row_count, canonical_row_set)."""
-    eval_exact, eval_norm, eval_ids = _load_eval_leakage_hashes(eval_path, airlock=airlock)
-    raw = jsonl_path.read_bytes()
-    require_ok(len(raw) > 0, "ERR_REUSE_DATA_EMPTY", f"reused JSONL is empty: {jsonl_path}")
+    """Verify zero train-eval leakage & strict external excluded-seed exclusion in a reused JSONL.
+
+    Enforces strict eval_path overlap checks (task_id/scene_id/theorem_name, exact prompt SHA-256,
+    and confusable-normalized prompt SHA-256) across ALL rows (base AND external). Enforces
+    excluded_seeds (e.g., s117..s120) fail-closed on all non-base/external rows while permitting
+    verified zero-leakage base-corpus rows matching (task_id, ex_h, nm_h, completions_hash) and
+    allowed seed provenance from base_train_path (exact semantic parity with
+    augment_flagship1_train_with_t2_t3).
+    """
+    raw = _read_regular_nonempty_bytes_nofollow(
+        jsonl_path,
+        symlink_code="ERR_REUSE_DATA_DIR_SYMLINK",
+        missing_code="ERR_REUSE_DATA_MISSING",
+        empty_code="ERR_REUSE_DATA_EMPTY",
+    )
+    rec = airlock.inspect_bytes(jsonl_path.name, raw, source_zone="Zone-B")
+    airlock.assert_zone_a_ingress(rec, raw_bytes=raw)
     text = raw.decode("utf-8")
+    require_ok(
+        not _contains_forbidden_claude(text),
+        "ERR_H4_CLAUDE_IN_DATASET",
+        f"H4 violation in {jsonl_path.name}",
+    )
+    eval_exact, eval_norm, eval_ids = _load_eval_leakage_hashes(eval_path, airlock=airlock)
+    base_fingerprints: dict[tuple[str, str, str, str], set[str]] = {}
+    if base_train_path is not None:
+        require_ok(
+            not base_train_path.is_symlink(),
+            "ERR_DATASET_MISSING",
+            f"base train dataset must not be a symlink: {base_train_path}",
+        )
+        require_ok(
+            base_train_path.exists(),
+            "ERR_DATASET_MISSING",
+            f"base train dataset missing: {base_train_path}",
+        )
+        require_ok(
+            not os.path.samefile(jsonl_path, base_train_path),
+            "ERR_REUSE_DATA_DIR_UNCONFINED",
+            f"base_train_path {base_train_path} must not be the same file as reused JSONL {jsonl_path}",
+        )
+        base_fingerprints = _load_verified_base_train_fingerprints(
+            base_train_path,
+            eval_exact=eval_exact,
+            eval_norm=eval_norm,
+            eval_ids=eval_ids,
+            eval_label=eval_path.name,
+            airlock=airlock,
+        )
+
     row_count = 0
     canonical_rows: set[str] = set()
     for ln_no, raw_ln in enumerate(text.splitlines(), start=1):
@@ -3260,23 +3450,48 @@ def _verify_no_eval_leakage_in_jsonl(
             continue
         obj = parse_json_strict(raw_ln, label=f"{jsonl_path.name}:{ln_no}")
         require_ok(isinstance(obj, dict), "ERR_DATASET_SCHEMA_INVALID", f"{jsonl_path.name}:{ln_no}: expected JSON object")
+        prompt = obj.get("prompt")
         require_ok(
-            not _row_matches_excluded_seed(obj, excluded_seeds),
-            "ERR_TRAIN_EVAL_LEAKAGE",
-            f"reused row {ln_no} ({obj.get('task_id')!r}) belongs to held-out eval seed range",
+            _is_valid_chat_message_list(prompt),
+            "ERR_DATASET_SCHEMA_INVALID",
+            f"{jsonl_path.name}:{ln_no}: invalid prompt",
         )
-        tid = str(obj.get("task_id", "")).strip()
+        comps = obj.get("completions")
         require_ok(
-            not (tid and tid in eval_ids),
-            "ERR_TRAIN_EVAL_LEAKAGE",
-            f"reused row {ln_no} task_id={tid!r} overlaps held-out eval",
+            isinstance(comps, list) and len(comps) >= 2 and all(_is_valid_chat_message_list(c) for c in comps),
+            "ERR_DATASET_SCHEMA_INVALID",
+            f"{jsonl_path.name}:{ln_no}: invalid completions",
         )
-        ex_h, nm_h = canonical_prompt_hashes(obj["prompt"])
+        require_ok(
+            isinstance(obj.get("rewards"), list) and len(obj["rewards"]) == len(comps),
+            "ERR_DATASET_SCHEMA_INVALID",
+            f"{jsonl_path.name}:{ln_no}: invalid rewards",
+        )
+        # 1. STRICT UNCONDITIONAL EVAL OVERLAP CHECKS ACROSS ALL ROWS (BASE AND EXTERNAL)
+        for id_key, id_val in _extract_row_id_values(obj):
+            require_ok(
+                id_val not in eval_ids,
+                "ERR_TRAIN_EVAL_LEAKAGE",
+                f"reused row {ln_no} {id_key}={id_val!r} overlaps held-out eval",
+            )
+        ex_h, nm_h = canonical_prompt_hashes(prompt)
         require_ok(
             ex_h not in eval_exact and nm_h not in eval_norm,
             "ERR_TRAIN_EVAL_LEAKAGE",
             f"reused row {ln_no} prompt overlaps held-out eval dataset {eval_path.name}",
         )
+        # 2. STRICT EXCLUDED-SEED GUARD FOR NON-BASE / EXTERNAL ROWS
+        if _row_matches_excluded_seed(obj, excluded_seeds):
+            tid = str(obj.get("task_id", "")).strip()
+            comp_h = _canonical_completions_hash(comps)
+            allowed_seeds = base_fingerprints.get((tid, ex_h, nm_h, comp_h))
+            row_seed = _extract_seed_token(obj)
+            is_verified_base_row = allowed_seeds is not None and row_seed in allowed_seeds
+            require_ok(
+                is_verified_base_row,
+                "ERR_TRAIN_EVAL_LEAKAGE",
+                f"reused row {ln_no} ({obj.get('task_id')!r}) belongs to held-out eval seed range and is not in verified base train corpus",
+            )
         canonical_rows.add(_canonical_grpo_row_key(obj))
         row_count += 1
     require_ok(row_count > 0, "ERR_REUSE_DATA_EMPTY", f"reused JSONL has 0 rows: {jsonl_path}")
@@ -3292,6 +3507,7 @@ def _validate_and_load_reused_rescored_data_dir(
     eff_eval: Path,
     airlock: ZoneAirlockGate,
     halo_output_dir: Path | None = None,
+    base_train_path: Path | None = None,
 ) -> tuple[Path, list[Path], dict[str, Any]]:
     """Strictly validate and load a persisted WC-rescored dataset directory under <output_root>/orthtriad_runs/... (0 WC API calls)."""
     spec = STAGE_SPECS[stage]
@@ -3318,6 +3534,22 @@ def _validate_and_load_reused_rescored_data_dir(
                 )
         except OSError:
             pass
+    if base_train_path is not None:
+        require_ok(
+            not base_train_path.is_symlink(),
+            "ERR_DATASET_MISSING",
+            f"base train dataset must not be a symlink: {base_train_path}",
+        )
+        require_ok(
+            base_train_path.is_file(),
+            "ERR_DATASET_MISSING",
+            f"base train dataset missing: {base_train_path}",
+        )
+        require_ok(
+            not base_train_path.resolve().is_relative_to(reused_dir.resolve()),
+            "ERR_REUSE_DATA_DIR_UNCONFINED",
+            f"base_train_path {base_train_path} must not reside inside reused_dir {reused_dir}",
+        )
 
     # Stage consistency check against sibling recipe files in parent meta dir (if any)
     parent_dir = reused_dir.parent
@@ -3338,6 +3570,7 @@ def _validate_and_load_reused_rescored_data_dir(
         eval_path=eff_eval,
         excluded_seeds=DEFAULT_EXCLUDED_EVAL_SEEDS,
         airlock=airlock,
+        base_train_path=base_train_path,
     )
 
     dedup1x_path = reused_dir / "offline_grpo_train_wave2_dedup1x.jsonl"
@@ -3363,6 +3596,7 @@ def _validate_and_load_reused_rescored_data_dir(
             eval_path=eff_eval,
             excluded_seeds=DEFAULT_EXCLUDED_EVAL_SEEDS,
             airlock=airlock,
+            base_train_path=base_train_path,
         )
         require_ok(
             t2t3_count >= wc_1x_count and t2t3_row_set == wc_1x_row_set,
@@ -3488,6 +3722,8 @@ def _validate_and_load_reused_rescored_data_dir(
         "derived_t2t3_locally": derived_t2t3_locally,
         "manifest_mode": manifest_mode,
         "manifest_sha256": manifest_sha256,
+        "base_train_provenance_path": str(base_train_path) if base_train_path is not None else None,
+        "base_train_provenance_verified": bool(base_train_path is not None),
         "wc_rescore_api_calls_made": 0,
         "zero_eval_leakage_verified": True,
     }
@@ -3535,26 +3771,58 @@ def prepare_and_validate_stage_datasets(
 
     materialized_from_pack = False
     materialized_paths: list[Path] = []
+    base_train_for_reuse: Path | None = None
     if reuse_rescored_data_dir is not None:
         require_ok(
             augment_groups_path is None,
             "ERR_CONFLICTING_RESCORE_ARGS",
             "cannot combine reuse_rescored_data_dir with explicit augment_groups_path",
         )
+        require_ok(
+            not eff_eval.is_symlink(),
+            "ERR_DATASET_MISSING",
+            f"stage {stage!r} eval dataset must not be a symlink: {eff_eval}",
+        )
+        require_ok(
+            not eff_train.is_symlink(),
+            "ERR_DATASET_MISSING",
+            f"stage {stage!r} base train dataset must not be a symlink: {eff_train}",
+        )
+        if eff_pack is not None:
+            require_ok(
+                not eff_pack.is_symlink(),
+                "ERR_DATASET_MISSING",
+                f"stage {stage!r} source pack must not be a symlink: {eff_pack}",
+            )
         if not eff_eval.is_file():
             if eff_pack is not None and eff_pack.is_file():
-                _, eff_eval = _convert_teacher_pack_to_offline_grpo_splits(
+                pack_train, eff_eval = _convert_teacher_pack_to_offline_grpo_splits(
                     eff_pack,
                     eff_meta_dir / "data",  # type: ignore[operator]
                     airlock=airlock,
                 )
                 materialized_from_pack = True
-                materialized_paths.append(eff_eval)
+                materialized_paths.extend([pack_train, eff_eval])
+                base_train_for_reuse = eff_train if eff_train.is_file() else pack_train
             else:
                 raise OrthTriadError(
                     "ERR_DATASET_MISSING",
                     f"stage {stage!r} eval dataset missing while reusing rescored train data: eval={eff_eval}, source_pack={eff_pack}",
                 )
+        else:
+            if eff_train.is_file():
+                base_train_for_reuse = eff_train
+            elif eff_pack is not None and eff_pack.is_file():
+                pack_train, pack_eval = _convert_teacher_pack_to_offline_grpo_splits(
+                    eff_pack,
+                    eff_meta_dir / "data" / "base_pack_provenance",  # type: ignore[operator]
+                    airlock=airlock,
+                )
+                materialized_from_pack = True
+                materialized_paths.extend([pack_train, pack_eval])
+                base_train_for_reuse = pack_train
+            elif dataset_path is not None:
+                base_train_for_reuse = eff_train
     elif not (eff_train.is_file() and eff_eval.is_file()):
         if eff_pack is not None and eff_pack.is_file():
             eff_train, eff_eval = _convert_teacher_pack_to_offline_grpo_splits(
@@ -3604,6 +3872,7 @@ def prepare_and_validate_stage_datasets(
             eff_eval=eff_eval,
             airlock=airlock,
             halo_output_dir=halo_output_dir,
+            base_train_path=base_train_for_reuse,
         )
         materialized_paths.extend(reuse_new_paths)
         wave2_transforms.append(reused_provenance)

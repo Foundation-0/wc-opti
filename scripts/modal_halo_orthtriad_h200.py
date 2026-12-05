@@ -39,6 +39,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -48,6 +49,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 HALO_CLIENT_PATH = REPO_ROOT.parent / "expedition" / "tools" / "halo_client.py"
+SIBLING_HALO_PRIVATE_DIR = REPO_ROOT.parent / "halo-private"
 SIBLING_COENTRY2_DIR = (
     REPO_ROOT.parent / "wc-spec" / "experiments" / "meta_sam31_firewall_scale" / "halo_ft_meta"
 )
@@ -103,6 +105,40 @@ FORBIDDEN_MODAL_PROFILES: frozenset[str] = frozenset({"mlabs"})
 DEFAULT_HALO_TEST_SIZE = 0.1
 REMOTE_ORACLE_DIR = Path("/opt/orthtriad/oracle_lock")
 REMOTE_COENTRY2_DATA_DIR = Path("/opt/orthtriad/coentry2_data")
+REMOTE_HALO_WORKSPACE = "/workspace"
+REMOTE_HALO_WORKSPACE_PATH = Path(REMOTE_HALO_WORKSPACE)
+
+# SHA-pinned Modal image-build overlay from sibling `halo-private` checkout (0 third-party files in wc-opti git!).
+# Adds Muse Glimmer commits (dbfe106a, 698933e0: Jinja template, MuseHeadTransform, <|eom|> segment markers)
+# on top of `hopper-1.3.0:/workspace` while preserving full Flagship #1 Gemma-4-31B-it compatibility.
+HALO_OVERLAY_PINNED_SHA = "2e91de0e3aab1387d608845ecc3ec119c7924775"
+HALO_OVERLAY_SUBDIRS: tuple[str, ...] = ("halo", "jinja-templates", "scripts/training")
+HALO_OVERLAY_IGNORE_PATTERNS: tuple[str, ...] = (
+    "**/__pycache__",
+    "__pycache__",
+    "*.pyc",
+    "*.pyo",
+    ".git",
+)
+HALO_OVERLAY_REQUIRED_FILE_SHAS: dict[str, str] = {
+    "halo/data/chat_render.py": "4186c6779a508e3a2b5f58e27c53cd3b1fd680bba14adc6593ebd2f4c5bf3239",
+    "halo/data/completion_spans.py": "08a199f0ab9be7abc9530735d880cfa6b40fd1d9dcff4ac98d7360361c859b29",
+    "halo/model_loading/liger/family_specs.py": "ce3044ad8dc884e29e8926d491ca610a9cafec1e5df84080a3d0c83f722a0c83",
+    "halo/model_loading/tokenizer_setup.py": "f129acd87e1e421b06f0f6ae1fd6232071cc41da085eda4a98f8bfee47aa6c62",
+    "halo/models/head_transform.py": "5a6d7026a8ab83f012a11045d4057489069cf9a8773b909213b852e715a730ba",
+    "halo/models/peft_targets.py": "7828e5d8e26715f78d475645357d3fff50a6586fade89e37412eebe7061692f6",
+    "halo/models/segment_markers.py": "3e73604b487734beb6b4163048621f1da5317927a5876e797db7f5aac35f764c",
+    "jinja-templates/gemma4/gemma4-reasoning-effort.jinja": "f798c1d688e85e062db91c7111f19c0e0eaeff57d2310a4da7f0d5b64ef5a798",
+    "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja": "d3b1ddb2ded615b720b6d853099747af76e6a141a5f5797856b905bb0e51bc56",
+}
+HALO_OVERLAY_REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {
+    "halo/models/head_transform.py": ("class MuseHeadTransform",),
+    "halo/models/segment_markers.py": ("muse_glimmer_text",),
+    "halo/model_loading/tokenizer_setup.py": ("def load_chat_template", "def reject_dropped_chat_template"),
+    "jinja-templates/gemma4/gemma4-reasoning-effort.jinja": ("<|think|>", "enable_thinking"),
+    "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja": ("<|eom|>", "<|eot|>"),
+}
+HALO_OVERLAY_MAX_FILE_BYTES = 4 * 1024 * 1024
 DEFAULT_HALO_SECRET_NAME = "whitecircle-halo-api"
 DEFAULT_HF_SECRET_NAME = "huggingface-secret"
 DEFAULT_WATCHDOG_POLL_SEC = 0.5
@@ -127,6 +163,17 @@ IMAGE_MOUNT_FORBIDDEN_PREFIXES: tuple[str, ...] = (
 # empty/non-existent in the container rootfs prior to Modal Volume mounting.
 IMAGE_MOUNT_CLEANUP_CMD: str = (
     f"rm -rf {MODAL_OPTI_MOUNT} {MODAL_CACHE_MOUNT} {MODAL_WEIGHT_CACHE_MOUNT} /corpus_stage3"
+)
+
+# Post-overlay Modal image-build hygiene: purge stale hopper-1.3.0 __pycache__ bytecode inside
+# overlaid /workspace trees, confirm both Gemma-4 and Muse-Glimmer Jinja templates are baked in,
+# and guarantee all Modal Volume mountpoints are clean/empty.
+HALO_OVERLAY_POST_BUILD_CMD: str = (
+    f"find {REMOTE_HALO_WORKSPACE}/halo {REMOTE_HALO_WORKSPACE}/scripts/training "
+    "-type d -name __pycache__ -exec rm -rf {} + && "
+    f"test -f {REMOTE_HALO_WORKSPACE}/jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja && "
+    f"test -f {REMOTE_HALO_WORKSPACE}/jinja-templates/gemma4/gemma4-reasoning-effort.jinja && "
+    f"{IMAGE_MOUNT_CLEANUP_CMD}"
 )
 
 # Writable cache/scratch env vars that MUST NEVER target any read-only Modal volume mount (P1-2 + R5 P2-4).
@@ -274,6 +321,305 @@ def _require_strict_nonneg_int(val: Any, code: str, label: str) -> int:
         f"{label} must be a non-negative int (got {type(val).__name__}: {val!r})",
     )
     return val
+
+
+def _isolated_git_env() -> dict[str, str]:
+    """Return a clean subprocess env for isolated read-only git inspection."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+        )
+    }
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _read_regular_nofollow_bytes(path: Path, *, max_bytes: int = HALO_OVERLAY_MAX_FILE_BYTES) -> bytes:
+    """Open and read a regular non-symlink file fail-closed via O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        raise OrthTriadError(
+            "ERR_HALO_OVERLAY_MISSING",
+            f"cannot open required overlay file {path.name!r} without following symlinks: {exc.strerror or exc}",
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        require_ok(
+            stat.S_ISREG(st.st_mode),
+            "ERR_HALO_OVERLAY_MISSING",
+            f"required overlay path {path.name!r} is not a regular file",
+        )
+        require_ok(
+            0 < st.st_size <= max_bytes,
+            "ERR_HALO_OVERLAY_DIGEST_MISMATCH",
+            f"required overlay file {path.name!r} size {st.st_size} outside (0, {max_bytes}]",
+        )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            total += len(buf)
+            require_ok(
+                total <= max_bytes,
+                "ERR_HALO_OVERLAY_DIGEST_MISMATCH",
+                f"required overlay file {path.name!r} exceeded {max_bytes} byte cap",
+            )
+            chunks.append(buf)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _resolve_halo_private_dir(halo_private_dir: Path | None = None) -> Path:
+    if halo_private_dir is not None:
+        return Path(halo_private_dir)
+    env_override = os.environ.get("HALO_PRIVATE_DIR", "").strip()
+    if env_override:
+        return Path(env_override)
+    return SIBLING_HALO_PRIVATE_DIR
+
+
+def verify_halo_private_overlay(
+    halo_root: Path | None = None,
+    *,
+    require_git_sha: bool = True,
+    require_clean_subdirs: bool = True,
+    expected_sha: str = HALO_OVERLAY_PINNED_SHA,
+    required_file_shas: Mapping[str, str] = HALO_OVERLAY_REQUIRED_FILE_SHAS,
+    required_symbols: Mapping[str, Sequence[str]] = HALO_OVERLAY_REQUIRED_SYMBOLS,
+    subdirs: Sequence[str] = HALO_OVERLAY_SUBDIRS,
+    git_runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed verification of SHA-pinned halo-private overlay (host pre-build or container /workspace)."""
+    eff_root = _resolve_halo_private_dir(halo_root)
+    require_ok(
+        bool(re.fullmatch(r"[0-9a-f]{40}", expected_sha)),
+        "ERR_HALO_OVERLAY_SHA_MISMATCH",
+        f"expected_sha must be 40-char lowercase hex, got {expected_sha!r}",
+    )
+    require_ok(
+        eff_root.exists() and not eff_root.is_symlink() and eff_root.is_dir(),
+        "ERR_HALO_OVERLAY_MISSING",
+        "halo-private overlay root directory missing or symlinked",
+    )
+
+    # 1. Verify all overlaid subdirs exist as real directories and contain zero symlinks.
+    subdir_file_counts: dict[str, int] = {}
+    for rel_sub in subdirs:
+        sub_norm = posixpath.normpath(rel_sub)
+        require_ok(
+            bool(sub_norm) and not sub_norm.startswith("/") and sub_norm != "." and ".." not in sub_norm.split("/"),
+            "ERR_HALO_OVERLAY_INVALID_SUBDIR",
+            f"unsafe overlay subdir {rel_sub!r}",
+        )
+        cur = eff_root
+        for part in sub_norm.split("/"):
+            cur = cur / part
+            require_ok(
+                cur.exists() and not cur.is_symlink() and cur.is_dir(),
+                "ERR_HALO_OVERLAY_MISSING",
+                f"overlay subdir {rel_sub!r} missing or symlinked",
+            )
+        fcount = 0
+        for dirpath, dirnames, filenames in os.walk(cur, followlinks=False):
+            # Ignore local bytecode caches (excluded from Modal add_local_dir via ignore patterns).
+            dirnames[:] = sorted(d for d in dirnames if d not in ("__pycache__", ".git"))
+            dp = Path(dirpath)
+            for dname in dirnames:
+                require_ok(
+                    not (dp / dname).is_symlink(),
+                    "ERR_HALO_OVERLAY_SYMLINK",
+                    f"symlinked directory {dname!r} forbidden inside overlay subdir {rel_sub!r}",
+                )
+            for fname in sorted(filenames):
+                if fname.endswith((".pyc", ".pyo")):
+                    continue
+                fpath = dp / fname
+                require_ok(
+                    not fpath.is_symlink(),
+                    "ERR_HALO_OVERLAY_SYMLINK",
+                    f"symlinked file {fname!r} forbidden inside overlay subdir {rel_sub!r}",
+                )
+                fcount += 1
+        require_ok(
+            fcount > 0,
+            "ERR_HALO_OVERLAY_MISSING",
+            f"overlay subdir {rel_sub!r} contains 0 source files",
+        )
+        subdir_file_counts[sub_norm] = fcount
+
+    # 2. Host pre-build check: verify exact pinned git SHA and clean overlaid subtrees.
+    verified_git_sha: str | None = None
+    git_clean_verified = False
+    if require_git_sha:
+        runner = git_runner if git_runner is not None else subprocess.run
+        git_env = _isolated_git_env()
+        try:
+            rev_proc = runner(
+                ["git", "-c", "core.fsmonitor=false", "-C", str(eff_root), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+                env=git_env,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise OrthTriadError("ERR_HALO_OVERLAY_GIT_FAILED", f"git rev-parse HEAD failed: {exc}") from exc
+        require_ok(
+            int(rev_proc.returncode) == 0,
+            "ERR_HALO_OVERLAY_GIT_FAILED",
+            f"git rev-parse HEAD exited rc={rev_proc.returncode}",
+        )
+        got_sha = str(rev_proc.stdout).strip().lower()
+        require_ok(
+            got_sha == expected_sha,
+            "ERR_HALO_OVERLAY_SHA_MISMATCH",
+            f"halo-private HEAD {got_sha!r} != pinned {expected_sha!r}",
+        )
+        verified_git_sha = got_sha
+
+        if require_clean_subdirs:
+            try:
+                st_proc = runner(
+                    [
+                        "git",
+                        "-c",
+                        "core.fsmonitor=false",
+                        "-C",
+                        str(eff_root),
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=all",
+                        "--",
+                        *list(subdirs),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=10,
+                    env=git_env,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise OrthTriadError("ERR_HALO_OVERLAY_GIT_FAILED", f"git status failed: {exc}") from exc
+            require_ok(
+                int(st_proc.returncode) == 0,
+                "ERR_HALO_OVERLAY_GIT_FAILED",
+                f"git status exited rc={st_proc.returncode}",
+            )
+            dirty_lines = [ln for ln in str(st_proc.stdout).splitlines() if ln.strip()]
+            require_ok(
+                len(dirty_lines) == 0,
+                "ERR_HALO_OVERLAY_DIRTY",
+                f"overlaid halo-private subdirs have uncommitted/untracked changes: {dirty_lines[:5]}",
+            )
+            git_clean_verified = True
+
+    # 3. Verify exact SHA-256 digests and required Muse-Glimmer + Gemma-4 symbols on all pinned files.
+    verified_digests: dict[str, str] = {}
+    verified_symbols: dict[str, list[str]] = {}
+    for rel_file, exp_digest in sorted(required_file_shas.items()):
+        rel_norm = posixpath.normpath(rel_file)
+        require_ok(
+            not rel_norm.startswith("/") and ".." not in rel_norm.split("/"),
+            "ERR_HALO_OVERLAY_MISSING",
+            f"unsafe required file path {rel_file!r}",
+        )
+        cur = eff_root
+        parts = rel_norm.split("/")
+        for part in parts[:-1]:
+            cur = cur / part
+            require_ok(
+                cur.exists() and not cur.is_symlink() and cur.is_dir(),
+                "ERR_HALO_OVERLAY_MISSING",
+                f"overlay directory component for {rel_file!r} missing or symlinked",
+            )
+        target_file = cur / parts[-1]
+        raw = _read_regular_nofollow_bytes(target_file)
+        got_digest = hashlib.sha256(raw).hexdigest()
+        require_ok(
+            got_digest == exp_digest,
+            "ERR_HALO_OVERLAY_DIGEST_MISMATCH",
+            f"overlay file {rel_file!r} sha256 {got_digest} != pinned {exp_digest}",
+        )
+        verified_digests[rel_file] = got_digest
+
+        sym_list = list(required_symbols.get(rel_file, ()))
+        if sym_list:
+            text = raw.decode("utf-8")
+            for sym in sym_list:
+                require_ok(
+                    sym in text,
+                    "ERR_HALO_OVERLAY_SYMBOL_MISSING",
+                    f"overlay file {rel_file!r} missing required symbol {sym!r}",
+                )
+            verified_symbols[rel_file] = sym_list
+
+    manifest: dict[str, Any] = {
+        "schema": "halo_private_overlay_manifest.v1",
+        "pinned_sha": expected_sha,
+        "verified_git_sha": verified_git_sha,
+        "git_sha_enforced": bool(require_git_sha),
+        "git_subdirs_clean_verified": git_clean_verified,
+        "remote_workspace": REMOTE_HALO_WORKSPACE,
+        "subdirs": list(subdirs),
+        "subdir_file_counts": subdir_file_counts,
+        "required_file_count": len(verified_digests),
+        "required_file_digests": verified_digests,
+        "verified_symbols": verified_symbols,
+        "gemma4_compatible": "jinja-templates/gemma4/gemma4-reasoning-effort.jinja" in verified_digests,
+        "muse_glimmer_compatible": (
+            "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja" in verified_digests
+            and "halo/models/head_transform.py" in verified_digests
+            and "halo/models/segment_markers.py" in verified_digests
+        ),
+        "third_party_files_committed_in_wc_opti": 0,
+        "overall_pass": True,
+    }
+    manifest["manifest_sha256"] = payload_sha256(manifest)
+    return manifest
+
+
+def apply_halo_private_overlay_to_image(
+    image: Any,
+    *,
+    halo_private_dir: Path | None = None,
+    require_git_sha: bool = True,
+    require_clean_subdirs: bool = True,
+    expected_sha: str = HALO_OVERLAY_PINNED_SHA,
+    git_runner: Callable[..., Any] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Verify halo-private@2e91de0e fail-closed and bake /workspace overlay into a Modal Image at build time."""
+    eff_root = _resolve_halo_private_dir(halo_private_dir)
+    manifest = verify_halo_private_overlay(
+        eff_root,
+        require_git_sha=require_git_sha,
+        require_clean_subdirs=require_clean_subdirs,
+        expected_sha=expected_sha,
+        git_runner=git_runner,
+    )
+    out_img = image
+    for rel_sub in HALO_OVERLAY_SUBDIRS:
+        out_img = out_img.add_local_dir(
+            str(eff_root / rel_sub),
+            remote_path=f"{REMOTE_HALO_WORKSPACE}/{rel_sub}",
+            copy=True,
+            ignore=list(HALO_OVERLAY_IGNORE_PATTERNS),
+        )
+    out_img = out_img.run_commands(HALO_OVERLAY_POST_BUILD_CMD)
+    return out_img, manifest
 
 
 def build_image_env(*, include_pythonpath: bool = True) -> dict[str, str]:
@@ -1335,6 +1681,14 @@ def build_live_execution_spec(
             f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_train.jsonl",
             f"{REMOTE_COENTRY2_DATA_DIR}/offline_grpo_eval.jsonl",
         ],
+        "halo_private_overlay_spec": {
+            "pinned_sha": HALO_OVERLAY_PINNED_SHA,
+            "remote_workspace": REMOTE_HALO_WORKSPACE,
+            "subdirs": list(HALO_OVERLAY_SUBDIRS),
+            "copy_into_image_build": True,
+            "required_file_count": len(HALO_OVERLAY_REQUIRED_FILE_SHAS),
+            "third_party_files_committed_in_wc_opti": 0,
+        },
         "secret_name": secret_name,
         "required_secret_keys": ["WHITECIRCLE_API_KEY"],
         "optional_hf_secret_env": "HALO_MODAL_HF_SECRET_NAME",
@@ -1983,6 +2337,7 @@ def execute_live_h200_rlvr_stage(
     credit_poll_interval_s: float = DEFAULT_CREDIT_POLL_INTERVAL_SEC,
     max_consecutive_credit_errors: int = DEFAULT_MAX_CONSECUTIVE_CREDIT_POLL_ERRORS,
     run_id: str | None = None,
+    halo_workspace_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute the real live H200 OrthTriad + P441 + P440 + HaloClient + HALO RLVR container stage."""
     t_start = float(clock_mono_fn())
@@ -2023,6 +2378,26 @@ def execute_live_h200_rlvr_stage(
         got = _sha256_regular(eff_oracle_dir / fname)
         require_ok(got == exp_sha, "ERR_LEAN_BUNDLE_DIGEST", f"{fname} mismatch: {got} != {exp_sha}")
         lean_digests[fname] = got
+
+    # 1b. Fail-closed verification of baked /workspace halo-private@2e91de0e overlay BEFORE GPU/API/weights!
+    if halo_workspace_dir is not None:
+        workspace_overlay_res = verify_halo_private_overlay(
+            halo_workspace_dir,
+            require_git_sha=False,
+        )
+    elif REMOTE_HALO_WORKSPACE_PATH.is_dir() and (REMOTE_HALO_WORKSPACE_PATH / "halo").is_dir():
+        workspace_overlay_res = verify_halo_private_overlay(
+            REMOTE_HALO_WORKSPACE_PATH,
+            require_git_sha=False,
+        )
+    else:
+        workspace_overlay_res = {
+            "schema": "halo_private_overlay_manifest.v1",
+            "pinned_sha": HALO_OVERLAY_PINNED_SHA,
+            "verified_in_container": False,
+            "mode": "host_mock_no_workspace",
+            "overall_pass": True,
+        }
 
     # 2. P1-3: Enforce hard HALO_MAX_BUDGET_USD environment cap BEFORE launching anything!
     eff_modal_cap_q = modal_cap_q
@@ -2352,6 +2727,7 @@ def execute_live_h200_rlvr_stage(
             "gpu_device": gpu_info,
             "lean_38thm_bundle_verified": len(lean_digests) == len(EXPECTED_LEAN_SHAS),
             "lean_38thm_digests": lean_digests,
+            "halo_workspace_overlay": workspace_overlay_res,
             "attached_policy_ids": list(engine.p441_cfg.policy_ids),
             "halo_probe_verified": True,
             "halo_pool_budget_usd": _fmt_usd(HALO_API_BUDGET_USD),
@@ -2395,6 +2771,7 @@ def run_orthtriad_modal_dryrun(
     modal_profile: str = DEFAULT_MODAL_PROFILE,
     key_path: Path = DEFAULT_HALO_KEY,
     oracle_dir: Path = SIBLING_ORACLE_DIR,
+    halo_private_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute full $0.00 wired OrthTriad + P441 + P440 + Lean-38 + Airlock + Live-Spec dry-run."""
     eff_profile = validate_modal_profile(modal_profile)
@@ -2411,6 +2788,13 @@ def run_orthtriad_modal_dryrun(
         got = _sha256_regular(oracle_dir / fname)
         require_ok(got == exp_sha, "ERR_LEAN_BUNDLE_DIGEST", f"{fname} mismatch: {got} != {exp_sha}")
         lean_digests[fname] = got
+
+    # 1b. Fail-closed verification of sibling halo-private@2e91de0e overlay manifest (0 third-party files in wc-opti!)
+    overlay_manifest = verify_halo_private_overlay(
+        halo_private_dir,
+        require_git_sha=True,
+        require_clean_subdirs=True,
+    )
 
     # 2. Construct & certify wired OrthTriadSafetyEngine + P441 + P440 (dry-run mode: live_network=False)
     engine, stage_meta = build_wired_orthtriad_engine(
@@ -2516,6 +2900,7 @@ def run_orthtriad_modal_dryrun(
         "recipe_airlock_sha256": recipe_airlock_rec.receipt_sha256,
         "secret_hygiene": secret_check,
         "halo_client_adapter_present": halo_client_present,
+        "halo_private_overlay": overlay_manifest,
         "lean_38thm_bundle_verified": len(lean_digests) == len(EXPECTED_LEAN_SHAS),
         "lean_38thm_digests": lean_digests,
         "dryrun_preflight_selfcheck": {
@@ -2598,6 +2983,13 @@ if _modal is not None:
         .run_commands(IMAGE_MOUNT_CLEANUP_CMD)
     )
     if _modal.is_local():
+        # SHA-pinned build-time overlay of sibling halo-private@2e91de0e onto /workspace (copy=True),
+        # followed by stale __pycache__ purge + volume mountpoint cleanup (0 third-party files in wc-opti git!).
+        orthtriad_h200_image, _ = apply_halo_private_overlay_to_image(
+            orthtriad_h200_image,
+            require_git_sha=True,
+            require_clean_subdirs=True,
+        )
         if (SRC_DIR / "wc_opti").is_dir():
             orthtriad_h200_image = orthtriad_h200_image.add_local_dir(
                 str(SRC_DIR / "wc_opti"),
@@ -2638,6 +3030,7 @@ if _modal is not None:
             oracle_dir=REMOTE_ORACLE_DIR,
             output_root=Path(MODAL_OPTI_MOUNT),
             commit_volume_fn=opti_cache_vol.commit,
+            halo_workspace_dir=REMOTE_HALO_WORKSPACE_PATH,
         )
 
     @app.function(
@@ -2720,6 +3113,11 @@ if _modal is not None:
         )
         require_ok(pre["overall_pass"] is True, "ERR_PREFLIGHT_FAILED", "dry-run preflight must pass before live Modal")
         require_ok(pre["halo_client_adapter_present"] is True, "ERR_HALO_CLIENT_MISSING", "halo_client.py must be present to mount into Modal image")
+        require_ok(
+            isinstance(pre.get("halo_private_overlay"), Mapping) and pre["halo_private_overlay"].get("overall_pass") is True,
+            "ERR_HALO_OVERLAY_MISSING",
+            "SHA-pinned halo-private@2e91de0e overlay verification must pass before live Modal",
+        )
         # P2-2 + R5 P1-1 + R8 Blocker-3/4: Verify RO scale-cache volume corpus & HF hub (scale_cache_vol or loom-hf-cache) pre-GPU!
         if stage in ("smoke-1h", "flagship1-8h"):
             vol_entries = scale_cache_vol.listdir("/corpus_stage3")

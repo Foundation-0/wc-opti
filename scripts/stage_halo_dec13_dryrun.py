@@ -65,10 +65,19 @@ EXPECTED_LEAN_SHAS: dict[str, str] = {
 
 
 class HaloStageError(Exception):
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(f"{code}: {message}")
-        self.code = code
-        self.message = message
+    """Fail-closed HALO stage error (pickle-safe for Modal RPC)."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        code_s = str(code)
+        msg_s = str(message)
+        if not msg_s and ": " in code_s and code_s.startswith("ERR_"):
+            code_s, msg_s = code_s.split(": ", 1)
+        self.code = code_s
+        self.message = msg_s
+        super().__init__(f"{self.code}: {self.message}" if self.message else self.code)
+
+    def __reduce__(self) -> tuple[type["HaloStageError"], tuple[str, str]]:
+        return (type(self), (self.code, self.message))
 
 
 def require_ok(cond: bool, code: str, message: str) -> None:

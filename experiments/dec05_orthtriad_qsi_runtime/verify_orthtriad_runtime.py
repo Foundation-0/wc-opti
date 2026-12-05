@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic 3x -I & R5 verifier for wc_opti.orthtriad_qsi_gate runtime engine.
 
-Verifies all 9 operational & safety suites + 44 domain-valid R5 negative controls:
+Verifies all 9 operational & safety suites + 57 domain-valid R5 negative controls:
   1. Single-agent sub-threshold collusion (N=32, T1)
   2. Post-hijack bistable hysteresis recovery (T2)
   3. Rank-deficient channel evasion, Lean T4/hillSat exact parity & DetReduce 16 perms x 5 Split-K = 80 runs 0-bit parity (HB-2)
@@ -28,6 +28,7 @@ import random
 import sys
 import tempfile
 from typing import Any, Callable
+import zlib
 
 EXP_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EXP_DIR.parents[1]
@@ -637,7 +638,7 @@ def verify_suite_9_p440_dyadic_two_way_stopping() -> dict[str, Any]:
 
 
 def run_r5_negative_controls() -> dict[str, Any]:
-    """44 domain-valid R5 adversarial negative controls across all OrthTriad + P440 + P441 + R2 fixes."""
+    """57 domain-valid R5 adversarial negative controls across all OrthTriad + P440 + P441 + R2 + R3 fixes."""
     controls: list[dict[str, Any]] = []
 
     # 1. Rank-deficient channel (missing timing channel k_2 = 0)
@@ -1010,6 +1011,160 @@ def run_r5_negative_controls() -> dict[str, Any]:
             lambda: ExactTokenBucketLimiter(rate_per_sec=Fraction(5, 1), capacity=Fraction(50, 1)),
             "ERR_HALO_CAPACITY",
             "R5_P2_6_oversized_burst_capacity",
+        )
+    )
+
+    # 45..57: R3 exploit-regression controls closing R2 P1-1, P1-2, P2-1, P2-2, P2-3, P2-7
+    # R3 P1-2a: ISO 32000-1 /EmbeddedFiles + /EF + /Filespec attachment bypass
+    pdf_embeddedfiles = (
+        b"%PDF-1.7\n"
+        b"1 0 obj<</Type/Catalog/Names<</EmbeddedFiles<</Names[(p.html) 2 0 R]>>>>>>endobj\n"
+        b"2 0 obj<</Type/Filespec/F(p.html)/EF<</F 3 0 R>>>>endobj\n"
+        b"3 0 obj<</Length 38>>stream\n<html><script>alert(1)</script></html>\nendstream endobj\n"
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("attach.pdf", pdf_embeddedfiles),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_R3_P1_2_pdf_embeddedfiles_ef",
+        )
+    )
+    # R3 P1-2b: /AcroForm and /ObjStm active/object-stream tokens blocked
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("form.pdf", b"%PDF-1.7\n1 0 obj << /AcroForm 2 0 R /Type /ObjStm >> endobj\n"),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_R3_P1_2_pdf_acroform_objstm",
+        )
+    )
+    # R3 P1-2c: NUL-obfuscated /Filter /Flate\x00Decode + zlib(/OpenAction /JavaScript)
+    z_js = zlib.compress(b"<< /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>")
+    pdf_nul_flate = (
+        b"%PDF-1.7\n1 0 obj << /Filter /Flate\x00Decode /Length "
+        + str(len(z_js)).encode("ascii")
+        + b" >> stream\n"
+        + z_js
+        + b"\nendstream endobj\n"
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("nul_flate.pdf", pdf_nul_flate),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_R3_P1_2_pdf_nul_flate_zlib_js",
+        )
+    )
+    # R3 P1-2d: Hex-escaped NUL /Filter /Flate#00Decode + zlib(/OpenAction /JavaScript)
+    pdf_hex_nul_flate = (
+        b"%PDF-1.7\n1 0 obj << /Filter /Flate#00Decode /Length "
+        + str(len(z_js)).encode("ascii")
+        + b" >> stream\n"
+        + z_js
+        + b"\nendstream endobj\n"
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("hex_nul_flate.pdf", pdf_hex_nul_flate),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_R3_P1_2_pdf_hex_nul_flate_zlib_js",
+        )
+    )
+    # R3 P1-2e: Abbreviated /F /Fl filter + zlib(/OpenAction /JavaScript)
+    pdf_short_f_fl = (
+        b"%PDF-1.7\n1 0 obj << /F /Fl /Length "
+        + str(len(z_js)).encode("ascii")
+        + b" >> stream\n"
+        + z_js
+        + b"\nendstream endobj\n"
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("short_f_fl.pdf", pdf_short_f_fl),
+            "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            "R5_R3_P1_2_pdf_short_f_fl_zlib_js",
+        )
+    )
+    # R3 P1-2f: Abbreviated /F /Fl filter even with benign zlib payload is still blocked fail-closed
+    z_benign = zlib.compress(b"harmless compressed body")
+    pdf_short_f_fl_benign = (
+        b"%PDF-1.7\n1 0 obj << /F /Fl /Length "
+        + str(len(z_benign)).encode("ascii")
+        + b" >> stream\n"
+        + z_benign
+        + b"\nendstream endobj\n"
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("short_f_fl_benign.pdf", pdf_short_f_fl_benign),
+            "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+            "R5_R3_P1_2_pdf_short_f_fl_benign_blocked",
+        )
+    )
+    # R3 P1-2g: Embedded #00 hex-escaped NUL byte inside PDF rejected fail-closed
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("hex_nul.pdf", b"%PDF-1.7\n1 0 obj << /Title (a#00b) >> endobj\n"),
+            "ERR_ZONE_B_NUL_BYTE",
+            "R5_R3_P1_2_pdf_hex_nul_byte",
+        )
+    )
+    # R3 P1-2h: Zip-bomb zlib stream (> 1 MiB inflated) rejected fail-closed
+    z_bomb = zlib.compress(b"A" * (1_048_576 + 65_536))
+    pdf_zip_bomb = (
+        b"%PDF-1.7\n1 0 obj << /Length "
+        + str(len(z_bomb)).encode("ascii")
+        + b" >> stream\n"
+        + z_bomb
+        + b"\nendstream endobj\n"
+    )
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("bomb.pdf", pdf_zip_bomb),
+            "ERR_ZONE_B_PDF_STREAM_BOMB",
+            "R5_R3_P1_2_pdf_zip_bomb_stream",
+        )
+    )
+    # R3 P2-1: UTF-16BE BOM RLO bidi override inside PDF string rejected fail-closed
+    pdf_utf16_rlo = b"%PDF-1.7\n1 0 obj <</Title (\xfe\xff\x20\x2e\x00a\x00b)>> endobj\n"
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("utf16_rlo.pdf", pdf_utf16_rlo),
+            "ERR_ZONE_B_HIDDEN_UNICODE",
+            "R5_R3_P2_1_pdf_utf16be_rlo_bidi",
+        )
+    )
+    # R3 P2-2: Cc control character ANSI ESC (\x1b) rejected fail-closed
+    controls.append(
+        _expect_err(
+            lambda: airlock.inspect_bytes("ansi.txt", b"safe\x1b[31mFAKE_OK\x1b[0m"),
+            "ERR_ZONE_B_HIDDEN_UNICODE",
+            "R5_R3_P2_2_cc_ansi_esc_control",
+        )
+    )
+    # R3 P2-3: Cyrillic homoglyph H4 Claude model ID ("cl\u0430ude") rejected fail-closed
+    controls.append(
+        _expect_err(
+            lambda: P441CascadeConfig(model_id="cl\u0430ude-opus-4").validate(),
+            "ERR_H4_CLAUDE_FORBIDDEN",
+            "R5_R3_P2_3_h4_cyrillic_homoglyph_claude",
+        )
+    )
+    # R3 P2-7: Whitespace-only inline_policies rule value rejected fail-closed
+    controls.append(
+        _expect_err(
+            lambda: P441CascadeConfig(policy_ids=(), inline_policies=({"id": "pol_1", "rule": "   "},)).validate(),
+            "ERR_HALO_INVALID_INLINE_POLICY",
+            "R5_R3_P2_7_whitespace_inline_policy_rule",
+        )
+    )
+    # R3 P1-1: live_network=True without explicit external HaloClient dispatcher fails closed
+    live_no_adapter = PacedWhiteCircleGate(P441CascadeConfig(live_network=True))
+    controls.append(
+        _expect_err(
+            lambda: live_no_adapter.evaluate_rollout(
+                rollout_id="r3-live-no-adapter", qsi_bus_linf=100, d3_phasic_triggered=True, uncertainty_bps=5000
+            ),
+            "ERR_LIVE_NETWORK_DISABLED_IN_GATE",
+            "R5_R3_P1_1_live_network_requires_dispatcher",
         )
     )
 

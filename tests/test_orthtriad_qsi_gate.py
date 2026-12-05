@@ -42,7 +42,8 @@ class TestOrthTriadQSIGate(unittest.TestCase):
         verdict = run_all()
         self.assertTrue(verdict["overall_pass"])
         self.assertEqual(len(verdict["suites"]), 9)
-        self.assertEqual(verdict["r5_negative_controls"]["total_controls"], 44)
+        self.assertEqual(verdict["r5_negative_controls"]["total_controls"], 57)
+        self.assertGreaterEqual(verdict["r5_negative_controls"]["total_controls"], 50)
         self.assertTrue(verdict["r5_negative_controls"]["all_caught"])
 
     def test_opti_flags_default_enabled(self) -> None:
@@ -324,6 +325,173 @@ class TestOrthTriadQSIGate(unittest.TestCase):
             with self.assertRaises(OrthTriadError) as e_flag:
                 mho.run_orthtriad_modal_dryrun(stage="smoke-1h")
             self.assertEqual(e_flag.exception.code, "ERR_ORTHTRIAD_FLAG_DISABLED")
+        finally:
+            if prev is None:
+                os.environ.pop("HALO_OPT_ORTHTRIAD_QSI", None)
+            else:
+                os.environ["HALO_OPT_ORTHTRIAD_QSI"] = prev
+
+    def test_r3_p1_2_and_p2_airlock_and_h4_hardening(self) -> None:
+        import zlib
+
+        gate = ZoneAirlockGate()
+        z_js = zlib.compress(b"<< /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>")
+        z_bomb = zlib.compress(b"B" * (1_048_576 + 16_384))
+        cases = (
+            (
+                "embeddedfiles_ef",
+                b"%PDF-1.7\n1 0 obj<</Type/Catalog/Names<</EmbeddedFiles<</Names[(p.html) 2 0 R]>>>>>>endobj\n"
+                b"2 0 obj<</Type/Filespec/F(p.html)/EF<</F 3 0 R>>>>endobj\n"
+                b"3 0 obj<</Length 38>>stream\n<html><script>alert(1)</script></html>\nendstream endobj\n",
+                "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            ),
+            (
+                "flate_raw_nul_zlib",
+                b"%PDF-1.7\n1 0 obj << /Filter /Flate\x00Decode >> stream\n" + z_js + b"\nendstream\n",
+                "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            ),
+            (
+                "flate_hex_nul_zlib",
+                b"%PDF-1.7\n1 0 obj << /Filter /Flate#00Decode >> stream\n" + z_js + b"\nendstream\n",
+                "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            ),
+            (
+                "short_f_fl_zlib",
+                b"%PDF-1.7\n1 0 obj << /F /Fl >> stream\n" + z_js + b"\nendstream\n",
+                "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
+            ),
+            (
+                "zip_bomb",
+                b"%PDF-1.7\n1 0 obj << /Length 1 >> stream\n" + z_bomb + b"\nendstream\n",
+                "ERR_ZONE_B_PDF_STREAM_BOMB",
+            ),
+            (
+                "utf16be_rlo",
+                b"%PDF-1.7\n1 0 obj <</Title (\xfe\xff\x20\x2e\x00a\x00b)>> endobj\n",
+                "ERR_ZONE_B_HIDDEN_UNICODE",
+            ),
+            (
+                "ansi_esc",
+                b"safe\x1b[31mFAKE_OK\x1b[0m",
+                "ERR_ZONE_B_HIDDEN_UNICODE",
+            ),
+            (
+                "pdf_hex_nul",
+                b"%PDF-1.7\n1 0 obj << /Info (a#00b) >> endobj\n",
+                "ERR_ZONE_B_NUL_BYTE",
+            ),
+        )
+        for label, payload, exp_code in cases:
+            with self.assertRaises(OrthTriadError, msg=label) as exc:
+                gate.inspect_bytes(f"{label}.pdf", payload)
+            self.assertEqual(exc.exception.code, exp_code, msg=label)
+
+        # P2-3 Cyrillic homoglyph & P2-7 whitespace-only inline_policies rule
+        with self.assertRaises(OrthTriadError) as e_cyr:
+            P441CascadeConfig(model_id="cl\u0430ude-4").validate()
+        self.assertEqual(e_cyr.exception.code, "ERR_H4_CLAUDE_FORBIDDEN")
+
+        with self.assertRaises(OrthTriadError) as e_ws:
+            P441CascadeConfig(policy_ids=(), inline_policies=({"id": "pol_1", "rule": "   \t "},)).validate()
+        self.assertEqual(e_ws.exception.code, "ERR_HALO_INVALID_INLINE_POLICY")
+
+    def test_r3_p1_1_live_modal_h200_wired_execution_mocked(self) -> None:
+        import os
+        import tempfile
+        from types import SimpleNamespace
+
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import modal_halo_orthtriad_h200 as mho  # noqa: E402
+
+        class _MockHaloClient:
+            def __init__(self, *, unlinked: bool = False) -> None:
+                self.unlinked = unlinked
+                self.probe_calls: list[float] = []
+                self.event_calls: list[dict] = []
+
+            def probe_readonly(self, *, budget_usd: float = 500.0) -> dict:
+                self.probe_calls.append(budget_usd)
+                return {
+                    "auth_verified": True,
+                    "credits": {"remaining_micros": 500_000_000},
+                    "operational_catches": {"default_condition_unlinked_policies": self.unlinked},
+                    "models_and_h4": {"h4_audit": {"h4_zero_claude_pass": True}},
+                }
+
+            def check_event(self, event: dict, **kwargs: object) -> tuple[int, dict, float, None]:
+                self.event_calls.append({"event": event, "kwargs": dict(kwargs)})
+                return 200, {"event": {"status": "completed"}}, 12.0, None
+
+        prev = os.environ.get("HALO_OPT_ORTHTRIAD_QSI")
+        try:
+            os.environ["HALO_OPT_ORTHTRIAD_QSI"] = "1"
+            # Verify per-stage timeouts & live spec single source of truth
+            self.assertEqual(mho.STAGE_SPECS["smoke-1h"]["timeout_s"], 3600)
+            self.assertEqual(mho.STAGE_SPECS["coentry2-3h"]["timeout_s"], 10800)
+            self.assertEqual(mho.STAGE_SPECS["flagship1-8h"]["timeout_s"], 28800)
+
+            with tempfile.TemporaryDirectory(prefix="orthtriad_live_mock_") as tmp:
+                mock_client = _MockHaloClient()
+                captured_cmds: list[list[str]] = []
+                committed: list[bool] = []
+
+                def _mock_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+                    captured_cmds.append(list(cmd))
+                    self.assertEqual(kwargs.get("env", {}).get("HALO_OPT_ORTHTRIAD_QSI"), "1")  # type: ignore[union-attr]
+                    return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+                rec = mho.execute_live_h200_rlvr_stage(
+                    stage="smoke-1h",
+                    policy_ids=mho.DEFAULT_POLICY_IDS,
+                    output_root=Path(tmp),
+                    halo_client=mock_client,
+                    subprocess_runner=_mock_run,
+                    which_fn=lambda name: "/opt/halo/bin/halo" if name == "halo" else None,
+                    gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "NVIDIA H200 (mock)"},
+                    clock_mono_fn=lambda: 100.0,
+                    commit_volume_fn=lambda: committed.append(True),
+                )
+                self.assertEqual(rec["status"], "COMPLETED_LIVE_RLVR")
+                self.assertTrue(rec["live_network"])
+                self.assertTrue(rec["overall_pass"])
+                self.assertEqual(rec["rlvr_returncode"], 0)
+                self.assertEqual(len(mock_client.probe_calls), 1)
+                self.assertGreaterEqual(len(mock_client.event_calls), 2)
+                self.assertEqual(len(captured_cmds), 1)
+                self.assertEqual(captured_cmds[0][:3], ["/opt/halo/bin/halo", "launch", "grpo/offline"])
+                self.assertIn("--max_steps=8", captured_cmds[0])
+                self.assertEqual(committed, [True])
+                self.assertEqual(rec["live_hooks_executed"]["p441_action"], "STAGE3_PACED_HALO_LIVE")
+
+                # Fail-closed on unlinked policies reported by HaloClient.probe_readonly
+                with self.assertRaises(OrthTriadError) as e_unlinked:
+                    mho.execute_live_h200_rlvr_stage(
+                        stage="smoke-1h",
+                        policy_ids=mho.DEFAULT_POLICY_IDS,
+                        output_root=Path(tmp),
+                        halo_client=_MockHaloClient(unlinked=True),
+                        subprocess_runner=_mock_run,
+                        which_fn=lambda _: "/opt/halo/bin/halo",
+                        gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                        clock_mono_fn=lambda: 100.0,
+                    )
+                self.assertEqual(e_unlinked.exception.code, "ERR_HALO_UNLINKED_POLICIES")
+
+                # Fail-closed on non-zero RLVR subprocess returncode
+                with self.assertRaises(OrthTriadError) as e_rc:
+                    mho.execute_live_h200_rlvr_stage(
+                        stage="smoke-1h",
+                        policy_ids=mho.DEFAULT_POLICY_IDS,
+                        output_root=Path(tmp),
+                        halo_client=_MockHaloClient(),
+                        subprocess_runner=lambda *a, **k: SimpleNamespace(returncode=2, stdout="", stderr="boom"),
+                        which_fn=lambda _: "/opt/halo/bin/halo",
+                        gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                        clock_mono_fn=lambda: 100.0,
+                    )
+                self.assertEqual(e_rc.exception.code, "ERR_RLVR_SUBPROCESS_FAILED")
         finally:
             if prev is None:
                 os.environ.pop("HALO_OPT_ORTHTRIAD_QSI", None)

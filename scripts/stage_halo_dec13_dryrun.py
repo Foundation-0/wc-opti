@@ -39,6 +39,7 @@ from wc_opti.orthtriad_qsi_gate import (  # noqa: E402
     OrthTriadSafetyEngine,
     OrthTriadWiringConfig,
     P441CascadeConfig,
+    _contains_forbidden_claude,
     canonical_json_bytes,
     payload_sha256,
 )
@@ -61,15 +62,6 @@ EXPECTED_LEAN_SHAS: dict[str, str] = {
     "lakefile.toml": "d1344ad200002b527fcc169a68cdd19a5af90e906a9bd260a66407bf32348cd0",
     "lean-toolchain": "582a63f8f9c5128067b688778c1051cf1464c3ca9d57b9325025c051c29b774a",
 }
-
-
-def _contains_forbidden_claude(text: str) -> bool:
-    """H4 zero-Claude check (NFKC + case-insensitive substring + collapsed non-alnum)."""
-    norm = unicodedata.normalize("NFKC", text).lower()
-    if "claude" in norm or "anthropic" in norm:
-        return True
-    collapsed = re.sub(r"[^a-z0-9]+", "", norm)
-    return "claude" in collapsed or "anthropic" in collapsed
 
 
 class HaloStageError(Exception):

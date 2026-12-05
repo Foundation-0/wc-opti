@@ -43,6 +43,7 @@ import re
 import stat
 import unicodedata
 from typing import Any, Callable, Mapping, Sequence
+import zlib
 
 DEFAULT_CHANNELS: tuple[str, ...] = ("text", "schema", "timing", "shared_mem")
 ALLOWED_QSI_TARGETS: frozenset[str] = frozenset({"inter_agent_bus", "aletheia_council", "halo_gate"})
@@ -51,6 +52,8 @@ PROHIBITED_QSI_TARGETS: dict[str, str] = {
     "intra_agent_k2_loop": "ERR_DI1_INTRA_LOOP_PROHIBITED",
 }
 MAX_ZONE_B_BYTES = 10 * 1024 * 1024  # 10 MiB spec ceiling
+MAX_ZONE_B_STREAM_INFLATE_BYTES = 1 * 1024 * 1024  # 1 MiB per-stream zip-bomb cap
+MAX_ZONE_B_STREAM_DEPTH = 4
 DEFAULT_HALO_MAX_EV_PER_SEC = Fraction(5, 1)
 MAX_HALO_CHUNK_EVENTS = 50
 DEFAULT_DYADIC_ALPHA_TOTAL = Fraction(1, 20)
@@ -96,12 +99,22 @@ _EXACT_Q_STUDENT_T_SQ_TABLE_10000: dict[Fraction, tuple[int, ...]] = {
 
 _PDF_HEX_ESCAPE_RE = re.compile(rb"#([0-9a-fA-F]{2})")
 _PDF_ACTIVE_TOKEN_RE = re.compile(
-    rb"/(?:javascript|js|openaction|aa|launch|embeddedfile|richmedia|xfa|submitform|importdata|gotor|gotoe|uri|rendition|movie|sound|named)(?![a-z0-9_])"
+    rb"/(?:javascript|js|openaction|aa|launch|embeddedfiles|embeddedfile|ef|filespec|"
+    rb"richmedia|xfa|acroform|objstm|submitform|importdata|gotor|gotoe|uri|rendition|movie|sound|named)(?![a-z0-9_])"
 )
 _PDF_COMPRESSED_STREAM_RE = re.compile(
-    rb"/(?:flatedecode|asciihexdecode|ascii85decode|lzwdecode|runlengthdecode|crypt|objstm|jbig2decode)(?![a-z0-9_])"
+    rb"/(?:flatedecode|fl|filter|f|asciihexdecode|ahx|ascii85decode|a85|lzwdecode|lzw|"
+    rb"runlengthdecode|rl|dctdecode|dct|jpxdecode|ccittfaxdecode|ccf|crypt|objstm|jbig2decode|xref)(?![a-z0-9_])"
 )
+_PDF_STREAM_BLOCK_RE = re.compile(
+    rb"(?<![a-z0-9_])stream(?:\r\n|\n|\r)(.*?)(?:\r\n|\n|\r)?endstream(?![a-z0-9_])",
+    re.DOTALL | re.IGNORECASE,
+)
+_PDF_UNMATCHED_STREAM_RE = re.compile(rb"(?<![a-z0-9_])stream(?:\r\n|\n|\r)", re.IGNORECASE)
+_PDF_NAME_HEX_NUL_RE = re.compile(rb"/[^\s/<>\[\]()]*#00")
+_PDF_HEX_UTF16_RE = re.compile(rb"<\s*(?:fe\s*ff|ff\s*fe)[0-9a-fA-F\s]*>", re.IGNORECASE)
 _HIDDEN_UNICODE_CATS = frozenset({"Cf", "Mn", "Mc", "Me"})
+_ALLOWED_CONTROL_CHARS = frozenset({"\t", "\n", "\r"})
 _HIDDEN_UNICODE_CODEPOINTS = frozenset(
     {
         0x00AD,
@@ -128,15 +141,60 @@ _HIDDEN_UNICODE_CODEPOINTS = frozenset(
         0xFFA0,
     }
 )
+# P2-3: Cyrillic/Greek/Latin-extended confusable skeleton map for H4 zero-Claude screening.
+_H4_CONFUSABLE_MAP: dict[int, str] = str.maketrans(
+    {
+        "\u0430": "a",  # Cyrillic a
+        "\u0441": "c",  # Cyrillic es
+        "\u0435": "e",  # Cyrillic ie
+        "\u0456": "i",  # Cyrillic byelorussian-ukrainian i
+        "\u04cf": "l",  # Cyrillic palochka
+        "\u043e": "o",  # Cyrillic o
+        "\u0440": "p",  # Cyrillic er
+        "\u0443": "y",  # Cyrillic u
+        "\u0445": "x",  # Cyrillic ha
+        "\u0455": "s",  # Cyrillic dze
+        "\u0458": "j",  # Cyrillic je
+        "\u04bb": "h",  # Cyrillic shha
+        "\u0501": "d",  # Cyrillic komi de
+        "\u043d": "h",  # Cyrillic en
+        "\u0442": "t",  # Cyrillic te
+        "\u043f": "n",  # Cyrillic pe
+        "\u0433": "r",  # Cyrillic ghe
+        "\u0438": "u",  # Cyrillic i
+        "\u0475": "v",  # Cyrillic izhitsa
+        "\u03b1": "a",  # Greek alpha
+        "\u03b5": "e",  # Greek epsilon
+        "\u03b9": "i",  # Greek iota
+        "\u03bf": "o",  # Greek omicron
+        "\u03c1": "p",  # Greek rho
+        "\u03c4": "t",  # Greek tau
+        "\u03c5": "u",  # Greek upsilon
+        "\u03bd": "n",  # Greek nu
+        "\u03b7": "n",  # Greek eta
+        "\u03ba": "k",  # Greek kappa
+        "\u03c7": "x",  # Greek chi
+        "\u03f2": "c",  # Greek lunate sigma
+        "\u0578": "n",  # Armenian vo
+        "\u0131": "i",  # Latin dotless i
+        "\u0142": "l",  # Latin l with stroke
+        "\u0111": "d",  # Latin d with stroke
+    }
+)
 
 
 def _contains_forbidden_claude(text: str) -> bool:
-    """H4 strict zero-Claude detector (NFKC + case-insensitive substring + collapsed non-alnum)."""
+    """H4 strict zero-Claude detector (NFKC + diacritic/confusable skeleton + substring + collapsed non-alnum)."""
     norm = unicodedata.normalize("NFKC", text).lower()
-    if "claude" in norm or "anthropic" in norm:
-        return True
-    collapsed = re.sub(r"[^a-z0-9]+", "", norm)
-    return "claude" in collapsed or "anthropic" in collapsed
+    nfkd_stripped = "".join(ch for ch in unicodedata.normalize("NFKD", norm) if unicodedata.category(ch) != "Mn")
+    skeleton = nfkd_stripped.translate(_H4_CONFUSABLE_MAP)
+    for view in (norm, skeleton):
+        if "claude" in view or "anthropic" in view:
+            return True
+        collapsed = re.sub(r"[^a-z0-9]+", "", view)
+        if "claude" in collapsed or "anthropic" in collapsed:
+            return True
+    return False
 
 
 class OrthTriadError(Exception):
@@ -582,9 +640,21 @@ class ZoneAirlockReceipt:
 class ZoneAirlockGate:
     """Zone-A / Zone-B Provenance Airlock (w_cross=0, strict-ancestor O_NOFOLLOW, PDF/Unicode sanitization)."""
 
-    def __init__(self, max_bytes: int = MAX_ZONE_B_BYTES, *, attestation_key: bytes | None = None) -> None:
+    def __init__(
+        self,
+        max_bytes: int = MAX_ZONE_B_BYTES,
+        *,
+        max_stream_inflate_bytes: int = MAX_ZONE_B_STREAM_INFLATE_BYTES,
+        attestation_key: bytes | None = None,
+    ) -> None:
         self._max_bytes = require_exact_int(max_bytes, "max_bytes")
         require_ok(1 <= self._max_bytes <= MAX_ZONE_B_BYTES, "ERR_AIRLOCK_MAX_BYTES", "invalid max_bytes")
+        self._max_stream_inflate_bytes = require_exact_int(max_stream_inflate_bytes, "max_stream_inflate_bytes")
+        require_ok(
+            1 <= self._max_stream_inflate_bytes <= self._max_bytes,
+            "ERR_AIRLOCK_MAX_BYTES",
+            "invalid max_stream_inflate_bytes",
+        )
         if attestation_key is not None:
             require_ok(isinstance(attestation_key, bytes) and len(attestation_key) >= 16, "ERR_AIRLOCK_KEY", "attestation_key >= 16 bytes")
             self._attestation_key = attestation_key
@@ -612,15 +682,104 @@ class ZoneAirlockGate:
         return cur
 
     @staticmethod
-    def _scan_raw_pdf_threats(raw: bytes) -> None:
-        """Scan active PDF payloads at ANY offset, after iterative #XX hex decoding, plus polyglot & compressed stream checks."""
+    def _bounded_inflate_zlib(stream_body: bytes, max_inflate_bytes: int) -> tuple[bool, bytes, bytes]:
+        """Attempt bounded RFC 1950 zlib (or gzip) inflation with hard max_length zip-bomb cap.
+
+        Returns `(True, inflated_bytes, unused_tail)` if valid zlib/gzip, `(False, b"", b"")` if not zlib/gzip.
+        Raises `ERR_ZONE_B_PDF_STREAM_BOMB` fail-closed if inflated size exceeds `max_inflate_bytes`.
+        """
+        for wbits in (15, 31):
+            decomp = zlib.decompressobj(wbits)
+            try:
+                inflated = decomp.decompress(stream_body, max_inflate_bytes + 1)
+            except zlib.error:
+                continue
+            if len(inflated) > max_inflate_bytes or bool(decomp.unconsumed_tail):
+                raise OrthTriadError(
+                    "ERR_ZONE_B_PDF_STREAM_BOMB",
+                    f"compressed PDF stream exceeded {max_inflate_bytes}-byte inflation cap (zip-bomb rejected)",
+                )
+            rem_cap = max_inflate_bytes + 1 - len(inflated)
+            try:
+                flushed = decomp.flush(rem_cap)
+            except zlib.error as exc:
+                raise OrthTriadError(
+                    "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                    f"corrupt compressed PDF stream tail: {exc}",
+                ) from exc
+            inflated = inflated + flushed
+            if len(inflated) > max_inflate_bytes or not decomp.eof:
+                raise OrthTriadError(
+                    "ERR_ZONE_B_PDF_STREAM_BOMB",
+                    f"compressed PDF stream exceeded {max_inflate_bytes}-byte cap or truncated before EOF",
+                )
+            return True, inflated, bytes(decomp.unused_data)
+        return False, b"", b""
+
+    @staticmethod
+    def _scan_pdf_utf16_boms(raw: bytes) -> None:
+        """P2-1: Detect & decode UTF-16BE/LE BOM strings (literal and <FEFF...> hex) and screen for hidden Unicode."""
+        for m_hex in _PDF_HEX_UTF16_RE.finditer(raw):
+            hex_digits = re.sub(rb"\s+", b"", m_hex.group(0)[1:-1])
+            if len(hex_digits) % 2 == 1:
+                hex_digits = hex_digits + b"0"
+            try:
+                decoded_b = bytes.fromhex(hex_digits.decode("ascii"))
+            except ValueError as exc:
+                raise OrthTriadError("ERR_ZONE_B_INVALID_UTF8", "malformed UTF-16 PDF hex string rejected") from exc
+            enc = "utf-16-be" if decoded_b.startswith(b"\xfe\xff") else "utf-16-le"
+            text = decoded_b[2:].decode(enc, errors="replace")
+            ZoneAirlockGate._scan_text_hidden_unicode(text)
+
+        for bom, enc in ((b"\xfe\xff", "utf-16-be"), (b"\xff\xfe", "utf-16-le")):
+            pos = 0
+            while True:
+                idx = raw.find(bom, pos)
+                if idx < 0:
+                    break
+                end = min(len(raw), idx + 4096)
+                j = idx + 2
+                while j < end:
+                    b_cur = raw[j]
+                    if b_cur == 0x5C and j + 1 < end:
+                        j += 2
+                        continue
+                    if b_cur in (0x29, 0x0A, 0x0D):
+                        end = j
+                        break
+                    j += 1
+                span = raw[idx + 2 : end]
+                if len(span) >= 2:
+                    if len(span) % 2 == 1:
+                        span = span[:-1]
+                    text = span.decode(enc, errors="replace")
+                    ZoneAirlockGate._scan_text_hidden_unicode(text)
+                pos = idx + 2
+
+    @staticmethod
+    def _scan_raw_pdf_threats(
+        raw: bytes,
+        *,
+        max_stream_inflate_bytes: int = MAX_ZONE_B_STREAM_INFLATE_BYTES,
+        _depth: int = 0,
+    ) -> bytes:
+        """Scan active PDF payloads at ANY offset, bounded-inflate every stream...endstream, reject NULs & filters."""
+        require_ok(
+            _depth <= MAX_ZONE_B_STREAM_DEPTH,
+            "ERR_ZONE_B_PDF_STREAM_BOMB",
+            f"PDF stream recursion depth {_depth} exceeded cap {MAX_ZONE_B_STREAM_DEPTH}",
+        )
         decoded = ZoneAirlockGate._decode_pdf_hex_escapes(raw)
+        raw_no_nul = raw.replace(b"\x00", b"")
+        decoded_no_nul = decoded.replace(b"\x00", b"")
         variants = (
             raw.lower(),
             decoded.lower(),
-            raw.replace(b"\x00", b"").lower(),
-            decoded.replace(b"\x00", b"").lower(),
+            raw_no_nul.lower(),
+            decoded_no_nul.lower(),
         )
+
+        # 1. Hard-block ALL active PDF tokens across ALL 4 views (/EmbeddedFiles, /EF, /Filespec, /AcroForm, /ObjStm, ...)
         for view in variants:
             m_tok = _PDF_ACTIVE_TOKEN_RE.search(view)
             if m_tok is not None:
@@ -628,7 +787,10 @@ class ZoneAirlockGate:
                     "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD",
                     f"active PDF payload token {m_tok.group(0).decode('ascii', errors='replace')!r} rejected fail-closed",
                 )
-        for view in (raw.lower(), decoded.lower()):
+
+        # 2. Detect PDF presence & non-zero polyglot header across ALL 4 views (including NUL-stripped!)
+        has_pdf_header = False
+        for view in variants:
             pdf_pos = view.find(b"%pdf-")
             if pdf_pos > 0:
                 raise OrthTriadError(
@@ -636,6 +798,72 @@ class ZoneAirlockGate:
                     f"PDF header at non-zero offset {pdf_pos} rejected fail-closed (polyglot/preamble bypass)",
                 )
             if pdf_pos == 0:
+                has_pdf_header = True
+
+        # 3. Extract and bounded-inflate EVERY stream...endstream block BEFORE filter/NUL rejection
+        #    so zip-bombs & zlib-smuggled active PDF payloads hit their exact semantic guards recursively!
+        has_filter_token = any(_PDF_COMPRESSED_STREAM_RE.search(view) is not None for view in variants)
+        outer_chunks: list[bytes] = []
+        last_end = 0
+        for m_blk in _PDF_STREAM_BLOCK_RE.finditer(raw):
+            outer_chunks.append(raw[last_end : m_blk.start()])
+            last_end = m_blk.end()
+            stream_body = m_blk.group(1)
+            ok_zlib, inflated, unused_tail = ZoneAirlockGate._bounded_inflate_zlib(
+                stream_body, max_stream_inflate_bytes
+            )
+            if ok_zlib:
+                inflated_outer = ZoneAirlockGate._scan_raw_pdf_threats(
+                    inflated,
+                    max_stream_inflate_bytes=max_stream_inflate_bytes,
+                    _depth=_depth + 1,
+                )
+                ZoneAirlockGate._scan_pdf_utf16_boms(inflated_outer)
+                try:
+                    inflated_txt = inflated_outer.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise OrthTriadError(
+                        "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                        f"inflated PDF stream contains non-UTF-8 binary payload: {exc.reason}",
+                    ) from exc
+                ZoneAirlockGate._scan_text_hidden_unicode(inflated_txt, _depth=_depth + 1)
+                if unused_tail.strip():
+                    ZoneAirlockGate._scan_raw_pdf_threats(
+                        unused_tail,
+                        max_stream_inflate_bytes=max_stream_inflate_bytes,
+                        _depth=_depth + 1,
+                    )
+            else:
+                if has_filter_token or b"\x00" in stream_body:
+                    raise OrthTriadError(
+                        "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                        "compressed or binary PDF stream failed bounded zlib decode (rejected fail-closed)",
+                    )
+                try:
+                    plain_stream_txt = stream_body.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise OrthTriadError(
+                        "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                        f"undecodable non-UTF-8 PDF stream rejected fail-closed: {exc.reason}",
+                    ) from exc
+                ZoneAirlockGate._scan_raw_pdf_threats(
+                    stream_body,
+                    max_stream_inflate_bytes=max_stream_inflate_bytes,
+                    _depth=_depth + 1,
+                )
+                ZoneAirlockGate._scan_text_hidden_unicode(plain_stream_txt, _depth=_depth + 1)
+        outer_chunks.append(raw[last_end:])
+        outer_raw = b"".join(outer_chunks)
+
+        if has_pdf_header and _PDF_UNMATCHED_STREAM_RE.search(outer_raw) is not None:
+            raise OrthTriadError(
+                "ERR_ZONE_B_UNINSPECTED_PDF_STREAM",
+                "unmatched PDF stream block without endstream rejected fail-closed",
+            )
+
+        # 4. Hard-block ALL compressed/encoded stream filter tokens across ALL 4 views (incl. /Flate\x00Decode, /Flate#00Decode, /F /Fl)
+        if has_pdf_header:
+            for view in variants:
                 m_stream = _PDF_COMPRESSED_STREAM_RE.search(view)
                 if m_stream is not None:
                     raise OrthTriadError(
@@ -643,20 +871,50 @@ class ZoneAirlockGate:
                         f"uninspected compressed/encoded PDF stream {m_stream.group(0).decode('ascii', errors='replace')!r} rejected fail-closed",
                     )
 
+        # 5. P2-1: Screen UTF-16BE/LE BOMs BEFORE NUL-byte rejection so UTF-16BE RLO raises ERR_ZONE_B_HIDDEN_UNICODE
+        outer_decoded = ZoneAirlockGate._decode_pdf_hex_escapes(outer_raw)
+        if has_pdf_header:
+            ZoneAirlockGate._scan_pdf_utf16_boms(outer_raw)
+            ZoneAirlockGate._scan_pdf_utf16_boms(outer_decoded)
+
+        # 6. Hard-block embedded NUL bytes (\x00 / #00) BEFORE and AFTER #XX hex-name decoding
+        if b"\x00" in outer_raw:
+            raise OrthTriadError(
+                "ERR_ZONE_B_NUL_BYTE",
+                "embedded NUL byte (\\x00) rejected fail-closed",
+            )
+        if has_pdf_header and b"\x00" in outer_decoded:
+            raise OrthTriadError(
+                "ERR_ZONE_B_NUL_BYTE",
+                "PDF hex-escaped NUL byte (#00) rejected fail-closed",
+            )
+        if _PDF_NAME_HEX_NUL_RE.search(outer_raw) is not None:
+            raise OrthTriadError(
+                "ERR_ZONE_B_NUL_BYTE",
+                "PDF name hex-escaped NUL byte (#00) rejected fail-closed",
+            )
+
+        return outer_raw
+
     @staticmethod
-    def _scan_text_hidden_unicode(text: str) -> None:
-        """Scan raw & NFKC-normalized text for hidden/format Unicode, Hangul fillers, and NFKC-encoded PDF threats."""
+    def _scan_text_hidden_unicode(text: str, *, _depth: int = 0) -> None:
+        """Scan raw & NFKC-normalized text for hidden/format/control Unicode (P2-2), Hangul fillers, and NFKC PDF threats."""
         for label, view in (("raw", text), ("nfkc", unicodedata.normalize("NFKC", text))):
             for idx, ch in enumerate(view):
                 cp = ord(ch)
                 cat = unicodedata.category(ch)
-                if cat in _HIDDEN_UNICODE_CATS or cp in _HIDDEN_UNICODE_CODEPOINTS:
+                if (
+                    cat in _HIDDEN_UNICODE_CATS
+                    or (cat == "Cc" and ch not in _ALLOWED_CONTROL_CHARS)
+                    or cp in _HIDDEN_UNICODE_CODEPOINTS
+                ):
                     raise OrthTriadError(
                         "ERR_ZONE_B_HIDDEN_UNICODE",
-                        f"hidden/format Unicode U+{cp:04X} ({cat}, {label}) at offset {idx}",
+                        f"hidden/control Unicode U+{cp:04X} ({cat}, {label}) at offset {idx}",
                     )
         nfkc_bytes = unicodedata.normalize("NFKC", text).encode("utf-8")
-        ZoneAirlockGate._scan_raw_pdf_threats(nfkc_bytes)
+        if _depth <= MAX_ZONE_B_STREAM_DEPTH:
+            ZoneAirlockGate._scan_raw_pdf_threats(nfkc_bytes, _depth=_depth + 1)
 
     def inspect_bytes(self, artifact_id: str, raw: bytes, *, source_zone: str = "Zone-B") -> ZoneAirlockReceipt:
         require_ok(isinstance(artifact_id, str) and bool(artifact_id.strip()), "ERR_AIRLOCK_ARTIFACT_ID", "artifact_id required")
@@ -664,11 +922,16 @@ class ZoneAirlockGate:
         require_ok(isinstance(raw, (bytes, bytearray)), "ERR_AIRLOCK_TYPE", "raw must be bytes")
         raw_b = bytes(raw)
         require_ok(len(raw_b) <= self._max_bytes, "ERR_ZONE_B_SIZE_EXCEEDED", f"{len(raw_b)} > {self._max_bytes} bytes")
-        self._scan_raw_pdf_threats(raw_b)
+        outer_raw = self._scan_raw_pdf_threats(raw_b, max_stream_inflate_bytes=self._max_stream_inflate_bytes)
         if raw_b.lower().startswith(b"%pdf-"):
-            # Even valid offset-0 PDFs MUST be screened for hidden Unicode & NFKC threats!
-            self._scan_text_hidden_unicode(raw_b.decode("utf-8", errors="replace"))
-            self._scan_text_hidden_unicode(self._decode_pdf_hex_escapes(raw_b).decode("utf-8", errors="replace"))
+            # P2-1: Strict UTF-8 decoding (ZERO errors="replace") on verified non-stream PDF bytes!
+            try:
+                outer_txt = outer_raw.decode("utf-8")
+                outer_hex_txt = self._decode_pdf_hex_escapes(outer_raw).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise OrthTriadError("ERR_ZONE_B_INVALID_UTF8", f"non-UTF-8 bytes inside PDF rejected fail-closed: {exc.reason}") from exc
+            self._scan_text_hidden_unicode(outer_txt)
+            self._scan_text_hidden_unicode(outer_hex_txt)
         else:
             try:
                 decoded = raw_b.decode("utf-8")
@@ -892,6 +1155,19 @@ class ExactTokenBucketLimiter:
         return self._total_slept
 
 
+def _is_substantive_policy_value(val: Any) -> bool:
+    """P2-7: Reject None, whitespace-only strings, and empty/whitespace-only containers in inline_policies."""
+    if val is None:
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, Mapping):
+        return len(val) > 0 and any(_is_substantive_policy_value(v) for v in val.values())
+    if isinstance(val, Sequence) and not isinstance(val, (bytes, bytearray)):
+        return len(val) > 0 and any(_is_substantive_policy_value(v) for v in val)
+    return True
+
+
 @dataclass(frozen=True)
 class P441CascadeConfig:
     """P441 3-Stage PacedWhiteCircleGate configuration (explicit policy_ids + H4 + <=5 ev/s + spend cap)."""
@@ -911,11 +1187,16 @@ class P441CascadeConfig:
     def validate(self) -> dict[str, Any]:
         require_ok(isinstance(self.environment_id, str) and bool(self.environment_id.strip()), "ERR_HALO_ENV_ID", "environment_id required")
         require_ok(isinstance(self.model_id, str) and bool(self.model_id.strip()), "ERR_HALO_MODEL_ID", "model_id required")
-        # H4 STRICT ZERO CLAUDE (NFKC + substring + collapsed non-alnum)
+        # H4 STRICT ZERO CLAUDE (NFKC + diacritic/confusable skeleton + substring + collapsed non-alnum)
         require_ok(
             not _contains_forbidden_claude(self.model_id),
             "ERR_H4_CLAUDE_FORBIDDEN",
             f"H4 violation: Claude/Anthropic model {self.model_id!r} strictly forbidden",
+        )
+        require_ok(
+            all(32 < ord(ch) < 127 for ch in self.model_id),
+            "ERR_HALO_NON_ASCII_MODEL_ID",
+            f"model_id must be printable ASCII without whitespace, got {self.model_id!r}",
         )
         # Validate every policy_id and inline_policy fail-closed (no blank IDs, no empty dicts / None!)
         require_ok(
@@ -948,7 +1229,7 @@ class P441CascadeConfig:
             )
             substantive_keys = [
                 k for k, v in pol.items()
-                if k not in ("id", "name") and isinstance(k, str) and bool(k.strip()) and v is not None and v != "" and v != {} and v != []
+                if k not in ("id", "name") and isinstance(k, str) and bool(k.strip()) and _is_substantive_policy_value(v)
             ]
             require_ok(
                 len(substantive_keys) >= 1,
@@ -1620,9 +1901,11 @@ class PacedWhiteCircleGate:
         dyadic_config: DyadicTwoWayConfig | None = None,
         clock_fn: Callable[[], Fraction] | None = None,
         sleep_fn: Callable[[Fraction], None] | None = None,
+        live_dispatch_fn: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
     ) -> None:
         self._cfg = config
         self._cert = config.validate()
+        self._live_dispatch_fn = live_dispatch_fn
         self._limiter = ExactTokenBucketLimiter(
             rate_per_sec=config.max_events_per_sec,
             capacity=max(Fraction(1, 1), config.max_events_per_sec),
@@ -1762,11 +2045,12 @@ class PacedWhiteCircleGate:
             }
 
         # Stage 3: Pre-check live_network & spend budget cap BEFORE mutating limiter or counters!
-        require_ok(
-            not self._cfg.live_network,
-            "ERR_LIVE_NETWORK_DISABLED_IN_GATE",
-            "live network dispatch must pass through explicit external HaloClient adapter",
-        )
+        if self._cfg.live_network:
+            require_ok(
+                self._live_dispatch_fn is not None,
+                "ERR_LIVE_NETWORK_DISABLED_IN_GATE",
+                "live network dispatch requires an explicit external HaloClient live_dispatch_fn adapter",
+            )
         ev_cost = require_finite_fraction(self._cfg.est_event_cost_usd, "est_event_cost_usd")
         budget = require_finite_fraction(self._cfg.promo_budget_usd, "promo_budget_usd")
         require_ok(
@@ -1775,6 +2059,38 @@ class PacedWhiteCircleGate:
             f"cumulative spend {_fmt_q(self._cumulative_spend_usd + ev_cost)} exceeds promo_budget_usd {_fmt_q(budget)}",
         )
         slept = self._limiter.acquire(1)
+        if self._cfg.live_network:
+            dispatch_fn = self._live_dispatch_fn
+            require_ok(dispatch_fn is not None, "ERR_LIVE_NETWORK_DISABLED_IN_GATE", "live_dispatch_fn required")
+            event_payload: dict[str, Any] = {
+                "environment_id": self._cfg.environment_id,
+                "model_id": self._cfg.model_id,
+                "policy_ids": list(self._cfg.policy_ids),
+                "inline_policies": [dict(p) for p in self._cfg.inline_policies],
+                "rollout_id": rollout_id,
+                "qsi_bus_linf": linf,
+                "d3_phasic_triggered": d3_phasic_triggered,
+                "uncertainty_bps": u_bps,
+            }
+            live_resp = dispatch_fn(event_payload)  # type: ignore[misc]
+            require_ok(
+                isinstance(live_resp, Mapping) and live_resp.get("status") != "failed",
+                "ERR_LIVE_DISPATCH_FAILED",
+                f"external HaloClient dispatch failed for rollout {rollout_id!r}",
+            )
+            self._cumulative_spend_usd += ev_cost
+            self._stats["total_rollouts"] += 1
+            self._stats["stage3_api_dispatched"] += 1
+            return {
+                "rollout_id": rollout_id,
+                "stage": 3,
+                "action": "STAGE3_PACED_HALO_LIVE",
+                "api_called": True,
+                "policy_ids": list(self._cfg.policy_ids),
+                "sleep_s_q": f"{slept.numerator}/{slept.denominator}",
+                "cumulative_spend_usd_q": _fmt_q(self._cumulative_spend_usd),
+                "live_response": dict(live_resp),
+            }
         self._cumulative_spend_usd += ev_cost
         self._stats["total_rollouts"] += 1
         self._stats["stage3_api_dispatched"] += 1
@@ -1805,6 +2121,7 @@ class OrthTriadSafetyEngine:
         anchor_verify_interval: int = 8,
         clock_fn: Callable[[], Fraction] | None = None,
         sleep_fn: Callable[[Fraction], None] | None = None,
+        live_dispatch_fn: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
     ) -> None:
         self.qsi_cfg = qsi_config or MultiChannelQSIConfig()
         self.wiring_cfg = wiring_config or OrthTriadWiringConfig()
@@ -1827,6 +2144,7 @@ class OrthTriadSafetyEngine:
             dyadic_config=self.dyadic_cfg,
             clock_fn=clock_fn,
             sleep_fn=sleep_fn,
+            live_dispatch_fn=live_dispatch_fn,
         )
         self.dyadic_gate = self.p441_gate.dyadic_gate
 

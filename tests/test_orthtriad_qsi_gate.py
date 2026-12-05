@@ -1041,9 +1041,14 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                     self.assertIn(f"model_name_or_path: {snap_dir}", recipe_txt)
                     self.assertEqual(sub_env["HF_HUB_OFFLINE"], "1")
                     self.assertEqual(sub_env["TRANSFORMERS_OFFLINE"], "1")
-                    # Writable caches stay strictly on RW vol_hit (NEVER on RO cache)!
-                    for wk in ("HF_HOME", "HF_HUB_CACHE", "TRITON_CACHE_DIR", "UV_CACHE_DIR", "TORCH_HOME", "CUDA_CACHE_PATH", "TMPDIR"):
+                    # Persistent writable caches stay strictly on RW vol_hit (NEVER on RO cache),
+                    # while POSIX temp/socket env vars stay strictly on local POSIX `/tmp`!
+                    for wk in ("HF_HOME", "HF_HUB_CACHE", "TRITON_CACHE_DIR", "UV_CACHE_DIR", "TORCH_HOME", "CUDA_CACHE_PATH"):
                         self.assertTrue(Path(sub_env[wk]).is_relative_to(tmp_p / "vol_hit"))
+                    self.assertEqual(sub_env["TMPDIR"], "/tmp")
+                    self.assertEqual(sub_env["TEMP"], "/tmp")
+                    self.assertEqual(sub_env["TMP"], "/tmp")
+                    self.assertEqual(sub_env["HALO_DATASET_NUM_PROC"], "1")
                     hit_load_outcomes.append(_fake_from_pretrained(str(snap_dir), env=sub_env))
                     return SimpleNamespace(returncode=0)
 
@@ -2119,8 +2124,19 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                 spec = mho.build_live_execution_spec(stage=stg, policy_ids=mho.DEFAULT_POLICY_IDS)
                 self.assertEqual(spec["image_env"], mho._IMAGE_ENV)
                 self.assertEqual(spec["image_env"]["TMPDIR"], "/tmp")
+                self.assertEqual(spec["image_env"]["TEMP"], "/tmp")
+                self.assertEqual(spec["image_env"]["TMP"], "/tmp")
+                self.assertEqual(spec["image_env"]["HALO_DATASET_NUM_PROC"], "1")
                 mho.assert_no_mount_paths_in_image_env(spec["image_env"], (*forbidden_prefixes, *spec["volumes"].keys()))
-                self.assertEqual(spec["env"]["TMPDIR"], "/opti_vol/tmp")
+                self.assertEqual(spec["env"]["TMPDIR"], "/tmp")
+                self.assertEqual(spec["env"]["TEMP"], "/tmp")
+                self.assertEqual(spec["env"]["TMP"], "/tmp")
+                self.assertEqual(spec["env"]["HALO_DATASET_NUM_PROC"], "1")
+                mho.assert_local_posix_temp_env(
+                    spec["env"],
+                    (*forbidden_prefixes, *spec["volumes"].keys()),
+                    probe_af_unix=True,
+                )
                 for wk in (
                     "HF_HOME",
                     "HF_HUB_CACHE",
@@ -2130,7 +2146,6 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                     "TORCH_HOME",
                     "TORCHINDUCTOR_CACHE_DIR",
                     "CUDA_CACHE_PATH",
-                    "TMPDIR",
                 ):
                     self.assertTrue(
                         Path(spec["env"][wk]).is_relative_to(Path(mho.MODAL_OPTI_MOUNT)),
@@ -2261,10 +2276,14 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                 )
                 self.assertEqual(rec["status"], "COMPLETED_LIVE_RLVR")
                 self.assertTrue(rec["overall_pass"])
-                # Image env remained clean (`TMPDIR=/tmp`, zero `/opti_vol`), while runtime `sub_env` got all RW dirs!
+                # Image env remained clean (`TMPDIR=/tmp`, zero `/opti_vol`); runtime `sub_env` keeps
+                # POSIX temp/socket env on `/tmp` while routing persistent caches to RW `/opti_vol/*`!
                 self.assertEqual(mho._IMAGE_ENV, image_env_snapshot)
                 self.assertEqual(mho._IMAGE_ENV["TMPDIR"], "/tmp")
-                self.assertEqual(captured_sub_env["TMPDIR"], str(rw_vol / "tmp"))
+                self.assertEqual(captured_sub_env["TMPDIR"], "/tmp")
+                self.assertEqual(captured_sub_env["TEMP"], "/tmp")
+                self.assertEqual(captured_sub_env["TMP"], "/tmp")
+                self.assertEqual(captured_sub_env["HALO_DATASET_NUM_PROC"], "1")
                 self.assertEqual(captured_sub_env["HF_HOME"], str(rw_vol / "hf_home"))
                 self.assertEqual(captured_sub_env["HF_HUB_CACHE"], str(rw_vol / "hf_home" / "hub"))
                 self.assertEqual(captured_sub_env["HF_DATASETS_CACHE"], str(rw_vol / "hf_datasets"))
@@ -2685,6 +2704,281 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                 os.environ.pop("HALO_OPT_ORTHTRIAD_QSI", None)
             else:
                 os.environ["HALO_OPT_ORTHTRIAD_QSI"] = prev_qsi
+
+    def test_r5_modal_fuse_tmpdir_af_unix_and_halo_parser(self) -> None:
+        """R5 regression: `TMPDIR=/tmp` (local POSIX, never FUSE `/opti_vol*`), real `AF_UNIX` bind,
+        fail-closed FUSE temp-dir rejections, and real HALO v1.3.0 `HaloArgumentParser(allow_extra_keys=False)`."""
+        import errno
+        import json
+        import os
+        import secrets
+        import socket
+        import tempfile
+        import warnings
+        from pathlib import Path
+        from unittest import mock
+
+        scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import modal_halo_orthtriad_h200 as mho  # noqa: E402
+
+        halo_repo = Path(__file__).resolve().parents[2] / "halo-private"
+        if halo_repo.is_dir() and str(halo_repo) not in sys.path:
+            sys.path.insert(0, str(halo_repo))
+
+        from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments  # type: ignore[import-not-found]
+        from halo.configs.parallelism_arguments import ParallelismArguments  # type: ignore[import-not-found]
+        from halo.configs.parser import HaloArgumentParser  # type: ignore[import-not-found]
+        from halo.configs.script_arguments import ModelArguments  # type: ignore[import-not-found]
+        from halo.data.pipeline import coordinated_map as halo_cmap  # type: ignore[import-not-found]
+
+        # 1. `build_container_env()` & `build_image_env()` pin TMPDIR/TEMP/TMP strictly to local POSIX `/tmp`
+        #    and set `HALO_DATASET_NUM_PROC="1"`, NEVER under `/opti_vol*` or any Modal volume mount!
+        for c_env in (
+            mho.build_container_env(),
+            mho.build_container_env(opti_mount="/opti_vol", include_pythonpath=True),
+            mho.build_container_env(opti_mount="/custom_fuse_vol"),
+        ):
+            self.assertEqual(c_env["TMPDIR"], "/tmp")
+            self.assertEqual(c_env["TEMP"], "/tmp")
+            self.assertEqual(c_env["TMP"], "/tmp")
+            self.assertEqual(c_env["HALO_DATASET_NUM_PROC"], "1")
+            for tk in ("TMPDIR", "TEMP", "TMP"):
+                self.assertFalse(c_env[tk].startswith("/opti_vol"))
+                self.assertFalse(c_env[tk].startswith("/wc_cache"))
+                self.assertFalse(c_env[tk].startswith("/hf_cache"))
+                self.assertFalse(c_env[tk].startswith("/custom_fuse_vol"))
+            mho.assert_local_posix_temp_env(
+                c_env,
+                (*mho.IMAGE_MOUNT_FORBIDDEN_PREFIXES, "/custom_fuse_vol"),
+                probe_af_unix=True,
+            )
+
+        # Persistent large caches still reside cleanly on RW `/opti_vol/*`
+        default_env = mho.build_container_env()
+        for cache_k in (
+            "HF_HOME",
+            "HF_HUB_CACHE",
+            "HF_DATASETS_CACHE",
+            "UV_CACHE_DIR",
+            "TRITON_CACHE_DIR",
+            "TORCH_HOME",
+            "TORCHINDUCTOR_CACHE_DIR",
+            "CUDA_CACHE_PATH",
+        ):
+            self.assertTrue(
+                Path(default_env[cache_k]).is_relative_to(Path(mho.MODAL_OPTI_MOUNT)),
+                f"{cache_k}={default_env[cache_k]!r} must stay on RW {mho.MODAL_OPTI_MOUNT}",
+            )
+
+        # 2. Direct real `AF_UNIX` `socket.socket(socket.AF_UNIX).bind(...)` + listen/connect inside `TMPDIR`
+        tmpdir_p = Path(default_env["TMPDIR"])
+        self.assertEqual(tmpdir_p, Path("/tmp"))
+        sock_p = tmpdir_p / f".ot_r5_{os.getpid()}_{secrets.token_hex(4)}.s"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(sock_p))
+            srv.listen(1)
+            self.assertTrue(sock_p.exists())
+            cli.connect(str(sock_p))
+            conn, _ = srv.accept()
+            conn.close()
+        finally:
+            cli.close()
+            srv.close()
+            sock_p.unlink(missing_ok=True)
+
+        # 3. Domain-valid R5 Negative Controls on `assert_local_posix_temp_env` (ALL fail-closed `ERR_FUSE_TEMP_ENV_PATH`)
+        for bad_temp_env in (
+            {"TMPDIR": "/opti_vol/tmp"},
+            {"TMPDIR": "/opti_vol"},
+            {"TMPDIR": "/tmp/../opti_vol/tmp"},
+            {"TMPDIR": "//opti_vol/tmp"},
+            {"TMPDIR": "/wc_cache/tmp"},
+            {"TMPDIR": "/hf_cache/tmp"},
+            {"TMPDIR": "/corpus_stage3/tmp"},
+            {"TMPDIR": "/tmp", "TEMP": "/opti_vol/tmp"},
+            {"TMPDIR": "/tmp", "TMP": "/opti_vol/tmp"},
+            {"TMPDIR": "/tmp", "XDG_RUNTIME_DIR": "/opti_vol/run"},
+            {},
+            {"TMPDIR": ""},
+            {"TMPDIR": "relative_tmp"},
+            {"TMPDIR": "/tmp\x00bad"},
+        ):
+            with self.assertRaises(OrthTriadError) as e_fuse:
+                mho.assert_local_posix_temp_env(bad_temp_env, mho.IMAGE_MOUNT_FORBIDDEN_PREFIXES)
+            self.assertEqual(e_fuse.exception.code, "ERR_FUSE_TEMP_ENV_PATH")
+
+        # 3b. Symlink traversal into FUSE mount + simulated FUSE `Errno 95` (`EOPNOTSUPP`) on `AF_UNIX` `bind()`
+        with tempfile.TemporaryDirectory(prefix="orthtriad_r5_tmpdir_") as td:
+            tmp_p = Path(td)
+            fake_fuse = tmp_p / "fake_opti_vol"
+            (fake_fuse / "tmp").mkdir(parents=True, exist_ok=True)
+            sym_escape = tmp_p / "sym_tmp"
+            sym_escape.symlink_to(fake_fuse / "tmp")
+            with self.assertRaises(OrthTriadError) as e_sym:
+                mho.assert_local_posix_temp_env(
+                    {"TMPDIR": str(sym_escape)},
+                    (*mho.IMAGE_MOUNT_FORBIDDEN_PREFIXES, str(fake_fuse)),
+                )
+            self.assertEqual(e_sym.exception.code, "ERR_FUSE_TEMP_ENV_PATH")
+
+            with self.assertRaises(OrthTriadError) as e_missing:
+                mho.assert_local_posix_temp_env(
+                    {"TMPDIR": str(tmp_p / "nonexistent_tmp")},
+                    mho.IMAGE_MOUNT_FORBIDDEN_PREFIXES,
+                    probe_af_unix=True,
+                )
+            self.assertEqual(e_missing.exception.code, "ERR_FUSE_TEMP_ENV_PATH")
+
+            class _FuseRejectSocket:
+                def bind(self, _addr: str) -> None:
+                    raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+                def close(self) -> None:
+                    return None
+
+            with mock.patch.object(mho.socket, "socket", return_value=_FuseRejectSocket()):
+                with self.assertRaises(OrthTriadError) as e_eopnotsupp:
+                    mho.assert_local_posix_temp_env(
+                        {"TMPDIR": "/tmp"},
+                        mho.IMAGE_MOUNT_FORBIDDEN_PREFIXES,
+                        probe_af_unix=True,
+                    )
+                self.assertEqual(e_eopnotsupp.exception.code, "ERR_FUSE_TEMP_ENV_PATH")
+                self.assertIn(str(errno.EOPNOTSUPP), e_eopnotsupp.exception.message)
+
+            # 3c. End-to-end `execute_live_h200_rlvr_stage` rejects inherited FUSE `XDG_RUNTIME_DIR` before `Popen`!
+            prev_qsi = os.environ.get("HALO_OPT_ORTHTRIAD_QSI")
+            try:
+                os.environ["HALO_OPT_ORTHTRIAD_QSI"] = "1"
+                rw_vol = tmp_p / "rw_vol"
+                ro_hit = tmp_p / "ro_hub"
+                snap_dir = ro_hit / "models--google--gemma-4-31B-it" / "snapshots" / "rev_r5_tmpdir"
+                snap_dir.mkdir(parents=True, exist_ok=True)
+                (snap_dir / "config.json").write_text('{"model_type":"gemma4"}\n', encoding="utf-8")
+                (snap_dir / "model-00001-of-00001.safetensors").write_bytes(b"ST_TMP")
+                (snap_dir / "model.safetensors.index.json").write_text(
+                    json.dumps({"weight_map": {"model.layers.0.weight": "model-00001-of-00001.safetensors"}}),
+                    encoding="utf-8",
+                )
+                rows = [
+                    json.dumps(
+                        {
+                            "prompt": [{"role": "user", "content": f"Check POSIX TMPDIR {i}."}],
+                            "completions": [
+                                [{"role": "assistant", "content": f"Local /tmp AF_UNIX ready {i}."}],
+                                [{"role": "assistant", "content": f"Alt {i}."}],
+                            ],
+                            "rewards": [1.0, 0.0],
+                        }
+                    )
+                    for i in range(6)
+                ]
+                tr_p = tmp_p / "train.jsonl"
+                ev_p = tmp_p / "eval.jsonl"
+                tr_p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+                ev_p.write_text("\n".join(rows[:4]) + "\n", encoding="utf-8")
+
+                class _OkClient:
+                    def probe_readonly(self, *, budget_usd: float = 500.0) -> dict[str, object]:
+                        return {
+                            "auth_verified": True,
+                            "models_and_h4": {"h4_audit": {"h4_zero_claude_pass": True}},
+                            "credits": {"spent_micros": 0, "remaining_micros": 500_000_000},
+                            "operational_catches": {"default_condition_unlinked_policies": False},
+                        }
+
+                    def credit_summary(self, *, budget_usd: float = 500.0, period: int = 30) -> tuple[int, dict[str, object], float]:
+                        return 200, {"spent_micros": 0, "remaining_micros": 500_000_000}, 1.0
+
+                    def check_event(self, event: dict[str, object], **kwargs: object) -> tuple[int, dict[str, object], float, None]:
+                        return 200, {"event": {"status": "completed"}}, 1.0, None
+
+                spawned: list[bool] = []
+
+                def _never_spawn(*_args: object, **_kwargs: object) -> object:
+                    spawned.append(True)
+                    raise AssertionError("subprocess must not launch with FUSE XDG_RUNTIME_DIR")
+
+                with self.assertRaises(OrthTriadError) as e_xdg:
+                    mho.execute_live_h200_rlvr_stage(
+                        stage="smoke-1h",
+                        policy_ids=mho.DEFAULT_POLICY_IDS,
+                        output_root=rw_vol,
+                        dataset_path=tr_p,
+                        eval_dataset_path=ev_p,
+                        ro_weight_cache=ro_hit,
+                        env_override={**dict(mho._IMAGE_ENV), "XDG_RUNTIME_DIR": "/opti_vol/run"},
+                        halo_client=_OkClient(),
+                        subprocess_runner=_never_spawn,
+                        which_fn=lambda _: "/opt/halo/bin/halo",
+                        gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                        clock_mono_fn=lambda: 100.0,
+                    )
+                self.assertEqual(e_xdg.exception.code, "ERR_FUSE_TEMP_ENV_PATH")
+                self.assertEqual(spawned, [])
+            finally:
+                if prev_qsi is None:
+                    os.environ.pop("HALO_OPT_ORTHTRIAD_QSI", None)
+                else:
+                    os.environ["HALO_OPT_ORTHTRIAD_QSI"] = prev_qsi
+
+            # 4. Real HALO v1.3.0 `HaloArgumentParser(allow_extra_keys=False)` across ALL 3 stage YAMLs
+            #    + real HALO `coordinated_map` `HALO_DATASET_NUM_PROC=1` / `dataset_num_proc: 1` check!
+            prev_np = os.environ.get("HALO_DATASET_NUM_PROC")
+            try:
+                os.environ["HALO_DATASET_NUM_PROC"] = default_env["HALO_DATASET_NUM_PROC"]
+                self.assertEqual(halo_cmap.dataset_num_proc_override(), 1)
+                self.assertEqual(halo_cmap._resolve_dataset_num_proc(), 1)
+                self.assertFalse(halo_cmap._maps_in_workers(1))
+            finally:
+                if prev_np is None:
+                    os.environ.pop("HALO_DATASET_NUM_PROC", None)
+                else:
+                    os.environ["HALO_DATASET_NUM_PROC"] = prev_np
+
+            for stage in ("smoke-1h", "flagship1-8h", "coentry2-3h"):
+                spec = mho.STAGE_SPECS[stage]
+                yaml_txt = mho.build_stage_rlvr_recipe_yaml(
+                    stage=stage,
+                    model_id=str(spec["model_id"]),
+                    max_steps=int(spec["default_max_steps"]),
+                    output_dir=str(tmp_p / f"out_{stage}"),
+                )
+                self.assertIn("dataset_num_proc: 1\n", yaml_txt)
+                self.assertNotIn("eval_dataset:", yaml_txt)
+                yp = tmp_p / f"r5_tmpdir_{stage}.yaml"
+                yp.write_text(yaml_txt, encoding="utf-8")
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=FutureWarning, module=r"transformers\.training_args")
+                    parser = HaloArgumentParser(
+                        (OfflineGRPOScriptArguments, OfflineGRPOConfig, ModelArguments, ParallelismArguments)
+                    )
+                    s_args, g_cfg, m_args, _ = parser.parse_yaml_file(str(yp), allow_extra_keys=False)
+                    self.assertEqual(s_args.test_size, 0.1)
+                    self.assertEqual(g_cfg.dataset_num_proc, 1)
+                    self.assertEqual(halo_cmap.resolve_map_num_proc(g_cfg.dataset_num_proc), 1)
+                    self.assertFalse(halo_cmap._maps_in_workers(halo_cmap.resolve_map_num_proc(g_cfg.dataset_num_proc)))
+                    self.assertEqual(g_cfg.loss_type, "dapo")
+                    self.assertTrue(bool(m_args.lora_target_modules))
+
+                    parser_cli = HaloArgumentParser(
+                        (OfflineGRPOScriptArguments, OfflineGRPOConfig, ModelArguments, ParallelismArguments)
+                    )
+                    vals = parser_cli.load_values(
+                        [
+                            str(yp),
+                            f"--max_steps={int(spec['default_max_steps'])}",
+                            f"--output_dir={tmp_p / f'cli_{stage}'}",
+                            "--report_to=none",
+                            "--bf16=false",
+                        ]
+                    )
+                    _, g_cfg_cli, _, _ = parser_cli.parse_dict(vals, allow_extra_keys=False)
+                    self.assertEqual(g_cfg_cli.dataset_num_proc, 1)
 
 
 if __name__ == "__main__":

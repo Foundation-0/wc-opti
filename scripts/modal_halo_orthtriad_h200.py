@@ -4,8 +4,11 @@
 
 R4 Hardened (closes R3 P1-2, P1-3, P2-1, P2-2, P2-3):
   - ZERO writable cache env vars (`TRITON_CACHE_DIR`, `UV_CACHE_DIR`, `HF_HOME`, `HF_HUB_CACHE`,
-    `HF_DATASETS_CACHE`, `TORCHINDUCTOR_CACHE_DIR`, `TMPDIR`) ever point at any `.read_only()` mount
-    (`/wc_cache`); ALL writable caches route strictly to RW `/opti_vol/...` (`P1-2`).
+    `HF_DATASETS_CACHE`, `TORCHINDUCTOR_CACHE_DIR`, `TMPDIR`, `TEMP`, `TMP`, `XDG_RUNTIME_DIR`) ever
+    point at any `.read_only()` mount (`/wc_cache`); persistent caches route strictly to RW
+    `/opti_vol/...` (`P1-2`), while POSIX temp/socket env vars (`TMPDIR`, `TEMP`, `TMP`) stay strictly
+    on container-local POSIX `/tmp` so `AF_UNIX` `socket.bind()` works (Modal FUSE rejects `AF_UNIX`
+    with `Errno 95`).
   - Verified corpus paths + fail-closed preflight existence, HALO `grpo/offline` JSONL schema,
     Zone-B Airlock & H4 zero-Claude validation (supporting both prebuilt JSONL splits and deterministic
     conversion from immutable `/wc_cache/corpus_stage3/teacher_offline_grpo_pack.jsonl`, plus mounted
@@ -35,6 +38,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -138,9 +142,23 @@ WRITABLE_CACHE_ENV_KEYS: tuple[str, ...] = (
     "TORCHINDUCTOR_CACHE_DIR",
     "CUDA_CACHE_PATH",
     "TMPDIR",
+    "TEMP",
+    "TMP",
     "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
     "PIP_CACHE_DIR",
     "WANDB_DIR",
+)
+
+# Process-local POSIX temp/socket env vars that MUST stay on container-local POSIX storage
+# (e.g. `/tmp`) and NEVER target any Modal Volume FUSE mount (`/opti_vol`, `/wc_cache`, `/hf_cache`,
+# `/corpus_stage3`), because Modal FUSE rejects `AF_UNIX` `socket.bind()` with `Errno 95`
+# (breaking `multiprocess.managers.SyncManager` in `datasets.map` and PyTorch DataLoader IPC).
+LOCAL_POSIX_TEMP_ENV_KEYS: tuple[str, ...] = (
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_RUNTIME_DIR",
 )
 
 GEMMA4_LORA_TARGET_REGEX = (
@@ -259,13 +277,14 @@ def _require_strict_nonneg_int(val: Any, code: str, label: str) -> int:
 
 
 def build_image_env(*, include_pythonpath: bool = True) -> dict[str, str]:
-    """Image-build ENV for `modal.Image.env(...)`: ZERO volume mount-point paths, `TMPDIR=/tmp`.
+    """Image-build ENV for `modal.Image.env(...)`: ZERO volume mount-point paths, local POSIX `/tmp`.
 
-    All `/opti_vol/*` writable cache paths (`TMPDIR=/opti_vol/tmp`, `HF_HOME`, `UV_CACHE_DIR`,
-    etc.) and RO mount hints (`HALO_READONLY_WEIGHT_CACHE`) are applied strictly at runtime
-    inside `execute_live_h200_rlvr_stage` (`sub_env`, after Modal mounts volumes and runtime
-    `mkdir -p` runs). Baking `/opti_vol/*` into image `.env(...)` causes Modal pre-mount init
-    to populate `/opti_vol` and abort with `cannot mount volume on non-empty path: "/opti_vol"`.
+    All `/opti_vol/*` persistent writable cache paths (`HF_HOME`, `HF_HUB_CACHE`,
+    `HF_DATASETS_CACHE`, `UV_CACHE_DIR`, `TRITON_CACHE_DIR`, `TORCH_HOME`,
+    `TORCHINDUCTOR_CACHE_DIR`, `CUDA_CACHE_PATH`) and RO mount hints (`HALO_READONLY_WEIGHT_CACHE`)
+    are applied strictly at runtime inside `execute_live_h200_rlvr_stage` (`sub_env`, after Modal
+    mounts volumes and runtime `mkdir -p` runs). `TMPDIR`/`TEMP`/`TMP` remain strictly on
+    container-local POSIX `/tmp` BOTH in image build and at runtime (never on FUSE `/opti_vol`).
     """
     env: dict[str, str] = {
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -273,7 +292,10 @@ def build_image_env(*, include_pythonpath: bool = True) -> dict[str, str]:
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
         "TOKENIZERS_PARALLELISM": "false",
+        "HALO_DATASET_NUM_PROC": "1",
         "TMPDIR": "/tmp",
+        "TEMP": "/tmp",
+        "TMP": "/tmp",
     }
     if include_pythonpath:
         env["PYTHONPATH"] = "/opt/orthtriad/src:/opt/orthtriad/scripts:/opt/orthtriad/tools"
@@ -326,7 +348,17 @@ def build_container_env(
     weight_cache_mount: str = MODAL_WEIGHT_CACHE_MOUNT,
     include_pythonpath: bool = False,
 ) -> dict[str, str]:
-    """Single source of truth for RUNTIME subprocess env (`sub_env`): ALL writable caches route to RW `/opti_vol` (P1-2).
+    """Single source of truth for RUNTIME subprocess env (`sub_env`).
+
+    - Persistent writable caches (`HF_HOME`, `HF_HUB_CACHE`, `HF_DATASETS_CACHE`, `UV_CACHE_DIR`,
+      `TRITON_CACHE_DIR`, `TORCH_HOME`, `TORCHINDUCTOR_CACHE_DIR`, `CUDA_CACHE_PATH`) route to
+      RW `/opti_vol/*` (`P1-2`).
+    - Process-local POSIX temp/socket env vars (`TMPDIR`, `TEMP`, `TMP`) stay strictly on
+      container-local POSIX `/tmp` (NEVER Modal FUSE `/opti_vol/*`), because Modal Volume FUSE
+      rejects `AF_UNIX` `socket.bind()` with `OSError: [Errno 95] Operation not supported`
+      (breaking `multiprocess.managers.SyncManager` in `datasets.map` and DataLoader IPC).
+    - `HALO_DATASET_NUM_PROC="1"` runs HALO `v1.3.0` `coordinated_map` cleanly in-process
+      (zero post-CUDA-load `fork()` + `SyncManager` IPC overhead).
 
     MUST ONLY be applied at runtime inside `execute_live_h200_rlvr_stage` AFTER Modal mounts
     volumes and runtime `mkdir -p` runs — NEVER in image-build `.env(...)` (use `build_image_env`).
@@ -341,6 +373,7 @@ def build_container_env(
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
         "TOKENIZERS_PARALLELISM": "false",
+        "HALO_DATASET_NUM_PROC": "1",
         "HF_HOME": f"{rw_root}/hf_home",
         "HF_HUB_CACHE": f"{rw_root}/hf_home/hub",
         "HF_DATASETS_CACHE": f"{rw_root}/hf_datasets",
@@ -349,7 +382,9 @@ def build_container_env(
         "TORCH_HOME": f"{rw_root}/torch_home",
         "TORCHINDUCTOR_CACHE_DIR": f"{rw_root}/torchinductor",
         "CUDA_CACHE_PATH": f"{rw_root}/cuda_cache",
-        "TMPDIR": f"{rw_root}/tmp",
+        "TMPDIR": "/tmp",
+        "TEMP": "/tmp",
+        "TMP": "/tmp",
         "HALO_READONLY_WEIGHT_CACHE": ro_hub_paths,
     }
     if include_pythonpath:
@@ -508,6 +543,92 @@ def assert_no_writable_env_on_readonly_mounts(
                     "ERR_WRITABLE_ENV_ON_RO_MOUNT",
                     f"writable cache env {key}={raw_val!r} points inside read-only mount {str(ro)!r}",
                 )
+
+
+def assert_local_posix_temp_env(
+    env: Mapping[str, str],
+    mount_paths: Sequence[str] = IMAGE_MOUNT_FORBIDDEN_PREFIXES,
+    *,
+    probe_af_unix: bool = False,
+) -> None:
+    """Fail-closed guard: keep `TMPDIR` (and `TEMP`/`TMP`/`XDG_RUNTIME_DIR` if set) on local POSIX storage.
+
+    Rejects any Modal Volume FUSE mount path (`/opti_vol`, `/wc_cache`, `/hf_cache`, `/corpus_stage3`,
+    or any custom volume mount) because Modal FUSE rejects `AF_UNIX` `socket.bind()` with `Errno 95`.
+    When `probe_af_unix=True`, binds and unlinks a real `AF_UNIX` socket inside `TMPDIR` pre-launch.
+    """
+    norm_mounts: list[tuple[str, Path, Path]] = []
+    for raw_mp in mount_paths:
+        mp_raw = str(raw_mp).strip()
+        if not mp_raw or not mp_raw.startswith("/"):
+            continue
+        mp_norm = re.sub(r"^/+", "/", posixpath.normpath(mp_raw))
+        if mp_norm == "/":
+            continue
+        mp_p = Path(mp_norm)
+        norm_mounts.append((mp_norm, mp_p, mp_p.resolve(strict=False)))
+    require_ok(
+        len(norm_mounts) > 0,
+        "ERR_FUSE_TEMP_ENV_PATH",
+        "mount_paths must contain at least one non-root mount prefix",
+    )
+
+    tmpdir_raw = env.get("TMPDIR")
+    require_ok(
+        isinstance(tmpdir_raw, str) and bool(tmpdir_raw.strip()),
+        "ERR_FUSE_TEMP_ENV_PATH",
+        "TMPDIR must be explicitly set to a local POSIX directory (e.g. '/tmp')",
+    )
+
+    for key in LOCAL_POSIX_TEMP_ENV_KEYS:
+        raw_val = env.get(key)
+        if raw_val is None or not str(raw_val).strip():
+            continue
+        val_str = str(raw_val).strip()
+        require_ok(
+            "\x00" not in val_str and val_str.startswith("/"),
+            "ERR_FUSE_TEMP_ENV_PATH",
+            f"local POSIX temp env {key}={val_str!r} must be an absolute path without NUL bytes",
+        )
+        lex_norm = re.sub(r"^/+", "/", posixpath.normpath(val_str))
+        lex_p = Path(lex_norm)
+        res_p = lex_p.resolve(strict=False)
+        for tag, cand_p in (("lexical", lex_p), ("resolved", res_p)):
+            for mp_norm, mp_p, mp_res in norm_mounts:
+                if (
+                    cand_p == mp_p
+                    or cand_p.is_relative_to(mp_p)
+                    or (mp_res != Path("/") and (cand_p == mp_res or cand_p.is_relative_to(mp_res)))
+                ):
+                    raise OrthTriadError(
+                        "ERR_FUSE_TEMP_ENV_PATH",
+                        f"local POSIX temp env {key}={val_str!r} ({tag}: {cand_p}) must NOT reside inside FUSE volume mount {mp_norm!r}",
+                    )
+
+    if probe_af_unix:
+        tmpdir_path = Path(re.sub(r"^/+", "/", posixpath.normpath(str(tmpdir_raw).strip())))
+        require_ok(
+            tmpdir_path.is_dir(),
+            "ERR_FUSE_TEMP_ENV_PATH",
+            f"TMPDIR={str(tmpdir_path)!r} does not exist as a directory before AF_UNIX probe",
+        )
+        sock_path = tmpdir_path / f".ot_{secrets.token_hex(4)}.s"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(sock_path))
+        except OSError as exc:
+            raise OrthTriadError(
+                "ERR_FUSE_TEMP_ENV_PATH",
+                f"AF_UNIX socket.bind() failed in TMPDIR={str(tmpdir_path)!r} (errno={exc.errno}: {exc.strerror})",
+            ) from exc
+        finally:
+            try:
+                srv.close()
+            finally:
+                try:
+                    sock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def _is_gemma4_model(model_id: str) -> bool:
@@ -1104,6 +1225,7 @@ def build_stage_rlvr_recipe_yaml(
             "save_only_model: true",
             "report_to: none",
             "dataloader_num_workers: 2",
+            "dataset_num_proc: 1",
             "remove_unused_columns: false",
             "dataloader_drop_last: true",
             "use_peft: true",
@@ -1156,12 +1278,22 @@ def build_live_execution_spec(
         weight_cache_mount=MODAL_WEIGHT_CACHE_MOUNT,
     )
     assert_no_writable_env_on_readonly_mounts(container_env, volumes)
+    assert_local_posix_temp_env(
+        container_env,
+        (*IMAGE_MOUNT_FORBIDDEN_PREFIXES, *volumes.keys(), output_root),
+        probe_af_unix=False,
+    )
     image_env = build_image_env(include_pythonpath=True)
     assert_no_mount_paths_in_image_env(
         image_env,
         (*IMAGE_MOUNT_FORBIDDEN_PREFIXES, *volumes.keys()),
     )
     assert_no_writable_env_on_readonly_mounts(image_env, volumes)
+    assert_local_posix_temp_env(
+        image_env,
+        (*IMAGE_MOUNT_FORBIDDEN_PREFIXES, *volumes.keys(), output_root),
+        probe_af_unix=False,
+    )
 
     eff_run_id = validate_run_id(DEFAULT_DRYRUN_RUN_ID if run_id is None else run_id)
     run_meta_dir = f"{output_root.rstrip('/')}/orthtriad_runs/{stage}_meta_{eff_run_id}"
@@ -1925,6 +2057,11 @@ def execute_live_h200_rlvr_stage(
     )
     container_env = dict(exec_spec["env"])
     assert_no_writable_env_on_readonly_mounts(container_env, exec_spec["volumes"])
+    assert_local_posix_temp_env(
+        container_env,
+        (*IMAGE_MOUNT_FORBIDDEN_PREFIXES, *exec_spec["volumes"].keys(), str(eff_out_root)),
+        probe_af_unix=True,
+    )
 
     # 4. Verify CUDA H200 GPU availability
     gpu_info = dict((gpu_probe_fn or _default_gpu_probe)())
@@ -2019,6 +2156,8 @@ def execute_live_h200_rlvr_stage(
         "TORCHINDUCTOR_CACHE_DIR",
         "CUDA_CACHE_PATH",
         "TMPDIR",
+        "TEMP",
+        "TMP",
     ):
         Path(container_env[cache_key]).mkdir(parents=True, exist_ok=True)
 
@@ -2112,6 +2251,11 @@ def execute_live_h200_rlvr_stage(
             "HALO_MAX_BUDGET_USD": _fmt_usd(eff_halo_cap_q),
         }
         assert_no_writable_env_on_readonly_mounts(sub_env, exec_spec["volumes"])
+        assert_local_posix_temp_env(
+            sub_env,
+            (*IMAGE_MOUNT_FORBIDDEN_PREFIXES, *exec_spec["volumes"].keys(), str(eff_out_root)),
+            probe_af_unix=True,
+        )
         assert_halo_output_dir_ready(
             run_meta_dir,
             halo_output_dir,
@@ -2288,6 +2432,11 @@ def run_orthtriad_modal_dryrun(
         run_id=DEFAULT_DRYRUN_RUN_ID,
     )
     assert_no_writable_env_on_readonly_mounts(live_spec["env"], live_spec["volumes"])
+    assert_local_posix_temp_env(
+        live_spec["env"],
+        (*IMAGE_MOUNT_FORBIDDEN_PREFIXES, *live_spec["volumes"].keys()),
+        probe_af_unix=True,
+    )
     assert_no_mount_paths_in_image_env(
         live_spec["image_env"],
         (*IMAGE_MOUNT_FORBIDDEN_PREFIXES, *live_spec["volumes"].keys()),
@@ -2392,6 +2541,7 @@ def run_orthtriad_modal_dryrun(
 # `TMPDIR=/tmp` in the image so Modal mounts all Volumes onto guaranteed-empty targets.
 _IMAGE_ENV: dict[str, str] = build_image_env(include_pythonpath=True)
 assert_no_mount_paths_in_image_env(_IMAGE_ENV, IMAGE_MOUNT_FORBIDDEN_PREFIXES)
+assert_local_posix_temp_env(_IMAGE_ENV, IMAGE_MOUNT_FORBIDDEN_PREFIXES, probe_af_unix=False)
 
 
 # Optional Modal App entrypoint (loaded ONLY when running via `modal run`, never during stdlib CPU `--dry-run`)

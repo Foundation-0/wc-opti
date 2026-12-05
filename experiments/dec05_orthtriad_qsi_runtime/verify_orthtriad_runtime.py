@@ -1562,11 +1562,12 @@ def run_r5_negative_controls() -> dict[str, Any]:
         )
     )
 
+    all_caught = all(c["caught"] for c in controls)
     return {
         "total_controls": len(controls),
-        "all_caught": all(c["caught"] for c in controls),
+        "all_caught": all_caught,
         "controls": controls,
-        "pass": True,
+        "pass": all_caught,
     }
 
 

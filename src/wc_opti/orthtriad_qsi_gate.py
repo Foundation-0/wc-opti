@@ -975,7 +975,7 @@ class ZoneAirlockGate:
                         lex_pos = target
                         return
                     if kind == 1:
-                        lex_pos = best + 2 if best + 2 <= target else target
+                        lex_pos = best + 2 if best + 2 <= n else n
                     elif kind == 2:
                         paren_depth += 1
                         lex_pos = best + 1
@@ -1028,14 +1028,9 @@ class ZoneAirlockGate:
 
             if skip_pdf_comments:
                 _advance_lex_to(s_idx)
-                if in_comment:
+                if in_comment or paren_depth > 0:
+                    _advance_lex_to(body_start)
                     pos = body_start
-                    lex_pos = body_start
-                    in_comment = False
-                    continue
-                if paren_depth > 0:
-                    pos = body_start
-                    lex_pos = body_start
                     continue
 
             # Charge aggregate stream-count budget on EVERY valid stream header (closes unmatched flood DoS!)
@@ -1048,6 +1043,8 @@ class ZoneAirlockGate:
                         "unmatched PDF stream block without endstream rejected fail-closed",
                     )
                 has_unmatched_stream = True
+                if skip_pdf_comments:
+                    _advance_lex_to(body_start)
                 pos = body_start
                 continue
             body_end = e_idx
@@ -1420,6 +1417,7 @@ class ZoneAirlockGate:
         budget: _AirlockScanBudget | None = None,
         _depth: int = 0,
         _already_raw_scanned_ascii: bool = False,
+        _already_raw_scanned_utf8: bool = False,
     ) -> None:
         """Scan raw & NFKC-normalized text for hidden/format/control Unicode (P2-2), Hangul fillers, and NFKC PDF threats."""
         if text.isascii():
@@ -1455,9 +1453,22 @@ class ZoneAirlockGate:
                         "ERR_ZONE_B_HIDDEN_UNICODE",
                         f"hidden/control Unicode U+{cp:04X} ({cat}, {label}) at offset {m_sp.start()}",
                     )
+        if _already_raw_scanned_utf8 and nfkc_text == text:
+            # R8 P2: NFKC-invariant UTF-8 view is byte-identical to outer_raw; avoid re-charging consume_stream().
+            return
         nfkc_bytes = nfkc_text.encode("utf-8")
         if _depth <= MAX_ZONE_B_STREAM_DEPTH:
-            ZoneAirlockGate._scan_raw_pdf_threats(nfkc_bytes, budget=budget, _depth=_depth + 1)
+            eff_nfkc_budget = budget
+            if _already_raw_scanned_utf8 and budget is not None:
+                # R8 P2: Fresh stream-count counter for the NFKC-transformed view while preserving aggregate inflate ceiling.
+                eff_nfkc_budget = _AirlockScanBudget(
+                    max_stream_inflate_bytes=budget.max_stream_inflate_bytes,
+                    max_total_inflate_bytes=max(0, budget.max_total_inflate_bytes - budget.total_inflated_bytes),
+                    max_stream_count=budget.max_stream_count,
+                )
+            ZoneAirlockGate._scan_raw_pdf_threats(nfkc_bytes, budget=eff_nfkc_budget, _depth=_depth + 1)
+            if _already_raw_scanned_utf8 and budget is not None and eff_nfkc_budget is not None:
+                budget.total_inflated_bytes += eff_nfkc_budget.total_inflated_bytes
 
     def inspect_bytes(self, artifact_id: str, raw: bytes, *, source_zone: str = "Zone-B") -> ZoneAirlockReceipt:
         require_ok(isinstance(artifact_id, str) and bool(artifact_id.strip()), "ERR_AIRLOCK_ARTIFACT_ID", "artifact_id required")
@@ -1482,7 +1493,12 @@ class ZoneAirlockGate:
                 outer_hex_txt = self._decode_pdf_hex_escapes(outer_raw).decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise OrthTriadError("ERR_ZONE_B_INVALID_UTF8", f"non-UTF-8 bytes inside PDF rejected fail-closed: {exc.reason}") from exc
-            self._scan_text_hidden_unicode(outer_txt, budget=budget, _already_raw_scanned_ascii=outer_raw.isascii())
+            self._scan_text_hidden_unicode(
+                outer_txt,
+                budget=budget,
+                _already_raw_scanned_ascii=outer_raw.isascii(),
+                _already_raw_scanned_utf8=True,
+            )
             if outer_hex_txt != outer_txt:
                 self._scan_text_hidden_unicode(outer_hex_txt, budget=budget)
         else:
@@ -1490,7 +1506,12 @@ class ZoneAirlockGate:
                 decoded = raw_b.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise OrthTriadError("ERR_ZONE_B_INVALID_UTF8", f"invalid UTF-8: {exc.reason}") from exc
-            self._scan_text_hidden_unicode(decoded, budget=budget, _already_raw_scanned_ascii=raw_b.isascii())
+            self._scan_text_hidden_unicode(
+                decoded,
+                budget=budget,
+                _already_raw_scanned_ascii=raw_b.isascii(),
+                _already_raw_scanned_utf8=True,
+            )
         content_sha = hashlib.sha256(raw_b).hexdigest()
         body = {
             "artifact_id": artifact_id,

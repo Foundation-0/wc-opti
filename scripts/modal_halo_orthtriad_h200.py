@@ -35,7 +35,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -86,9 +86,14 @@ from wc_opti.orthtriad_qsi_gate import (  # noqa: E402
 
 HOPPER_IMAGE_URI = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 MODAL_SCALE_CACHE_VOL = "wc-spec-scale-cache"
+MODAL_WEIGHT_CACHE_VOL = "loom-hf-cache"
 MODAL_OPTI_CACHE_VOL = "wc-opti-cache"
 MODAL_CACHE_MOUNT = "/wc_cache"
+MODAL_WEIGHT_CACHE_MOUNT = "/hf_cache"
 MODAL_OPTI_MOUNT = "/opti_vol"
+DEFAULT_MODAL_PROFILE = "ahraz-arifuddin"
+FORBIDDEN_MODAL_PROFILES: frozenset[str] = frozenset({"mlabs"})
+DEFAULT_HALO_TEST_SIZE = 0.1
 REMOTE_ORACLE_DIR = Path("/opt/orthtriad/oracle_lock")
 REMOTE_COENTRY2_DATA_DIR = Path("/opt/orthtriad/coentry2_data")
 DEFAULT_HALO_SECRET_NAME = "whitecircle-halo-api"
@@ -199,15 +204,51 @@ def _parse_exact_usd(raw: str) -> Fraction:
     return Fraction(int(s), 1)
 
 
+def validate_modal_profile(
+    profile: str | None = None,
+    *,
+    env_map: Mapping[str, str] | None = None,
+) -> str:
+    """R8 Blocker-4: Fail-closed Modal profile guard enforcing `ahraz-arifuddin` ($212 pool) and blocking `mlabs`."""
+    env_prof = ""
+    if env_map is not None:
+        env_prof = str(env_map.get("MODAL_PROFILE", "")).strip()
+    req_prof = (profile.strip() if isinstance(profile, str) else "") or env_prof or DEFAULT_MODAL_PROFILE
+    if env_prof and env_prof != DEFAULT_MODAL_PROFILE:
+        raise OrthTriadError(
+            "ERR_FORBIDDEN_MODAL_PROFILE",
+            f"MODAL_PROFILE={env_prof!r} rejected fail-closed; only {DEFAULT_MODAL_PROFILE!r} ($212 pool) is permitted (never 'mlabs')",
+        )
+    if req_prof.lower() in FORBIDDEN_MODAL_PROFILES or req_prof != DEFAULT_MODAL_PROFILE:
+        raise OrthTriadError(
+            "ERR_FORBIDDEN_MODAL_PROFILE",
+            f"modal profile {req_prof!r} rejected fail-closed; only {DEFAULT_MODAL_PROFILE!r} ($212 pool) is permitted (never 'mlabs')",
+        )
+    return req_prof
+
+
+def _require_strict_nonneg_int(val: Any, code: str, label: str) -> int:
+    """R8 P2: Strict non-negative integer check (rejects bool, str, float, None, and negative ints)."""
+    require_ok(
+        type(val) is int and val >= 0,
+        code,
+        f"{label} must be a non-negative int (got {type(val).__name__}: {val!r})",
+    )
+    return val
+
+
 def build_container_env(
     *,
     opti_mount: str = MODAL_OPTI_MOUNT,
     cache_mount: str = MODAL_CACHE_MOUNT,
+    weight_cache_mount: str = MODAL_WEIGHT_CACHE_MOUNT,
     include_pythonpath: bool = False,
 ) -> dict[str, str]:
     """Single source of truth for container & subprocess env: ALL writable caches route to RW `/opti_vol` (P1-2)."""
     rw_root = opti_mount.rstrip("/")
     ro_root = cache_mount.rstrip("/")
+    wt_root = weight_cache_mount.rstrip("/")
+    ro_hub_paths = f"{ro_root}/hf/hub{os.pathsep}{wt_root}/hf/hub"
     env: dict[str, str] = {
         "PYTHONDONTWRITEBYTECODE": "1",
         "HALO_OPT_ORTHTRIAD_QSI": "1",
@@ -223,7 +264,7 @@ def build_container_env(
         "TORCHINDUCTOR_CACHE_DIR": f"{rw_root}/torchinductor",
         "CUDA_CACHE_PATH": f"{rw_root}/cuda_cache",
         "TMPDIR": f"{rw_root}/tmp",
-        "HALO_READONLY_WEIGHT_CACHE": f"{ro_root}/hf/hub",
+        "HALO_READONLY_WEIGHT_CACHE": ro_hub_paths,
     }
     if include_pythonpath:
         env["PYTHONPATH"] = "/opt/orthtriad/src:/opt/orthtriad/scripts:/opt/orthtriad/tools"
@@ -281,8 +322,9 @@ def _is_within_snapshot_or_hub_blobs(
     *,
     snap_root: Path,
     blobs_root: Path | None,
+    shared_blobs_root: Path | None = None,
 ) -> bool:
-    """R6 P2-2: Assert resolved weight/config path stays strictly inside `snap_root` (or HF Hub `<repo>/blobs`)."""
+    """R6 P2-2 + R8 Blocker-3: Assert resolved weight/config path stays strictly inside `snap_root`, `<repo>/blobs`, or shared `<hub>/blobs`."""
     try:
         if not candidate.parent.resolve().is_relative_to(snap_root):
             return False
@@ -293,7 +335,9 @@ def _is_within_snapshot_or_hub_blobs(
         return False
     if resolved.is_relative_to(snap_root):
         return True
-    return blobs_root is not None and resolved.is_relative_to(blobs_root)
+    if blobs_root is not None and resolved.is_relative_to(blobs_root):
+        return True
+    return shared_blobs_root is not None and resolved.is_relative_to(shared_blobs_root)
 
 
 def _verify_indexed_weight_shards(
@@ -302,8 +346,9 @@ def _verify_indexed_weight_shards(
     *,
     snap_root: Path,
     blobs_root: Path | None,
+    shared_blobs_root: Path | None = None,
 ) -> list[str] | None:
-    """R6 P2-2: Validate safetensors or pytorch_model.bin index shards with strict `..`/absolute/`is_relative_to` confinement."""
+    """R6 P2-2 + R8 Blocker-3: Validate safetensors or pytorch_model.bin index shards with strict `..`/absolute/`is_relative_to` confinement."""
     try:
         idx_obj = json.loads(index_path.read_text(encoding="utf-8"))
     except Exception:
@@ -320,64 +365,135 @@ def _verify_indexed_weight_shards(
         sp = Path(shard_name)
         if sp.is_absolute() or ".." in sp.parts:
             return None
-        if not _is_within_snapshot_or_hub_blobs(snap_dir / shard_name, snap_root=snap_root, blobs_root=blobs_root):
+        if not _is_within_snapshot_or_hub_blobs(
+            snap_dir / shard_name,
+            snap_root=snap_root,
+            blobs_root=blobs_root,
+            shared_blobs_root=shared_blobs_root,
+        ):
             return None
     return shards
 
 
 def _is_complete_model_snapshot_dir(snap_dir: Path) -> tuple[bool, list[str]]:
     """Verify a local HF snapshot dir holds config.json AND complete weight file(s) with strict traversal confinement."""
-    if not snap_dir.is_dir():
+    # R8 P2: Reject symlinked snap_dir or parent directory directly inside the verifier (not only via hub callers).
+    if snap_dir.is_symlink() or snap_dir.parent.is_symlink() or not snap_dir.is_dir():
         return False, []
     try:
         snap_root = snap_dir.resolve()
     except OSError:
         return False, []
     blobs_root: Path | None = None
+    shared_blobs_root: Path | None = None
     if snap_dir.parent.name == "snapshots" and not snap_dir.parent.is_symlink():
         repo_root_cand = snap_dir.parent.parent
-        blobs_cand = repo_root_cand / "blobs"
-        if blobs_cand.is_dir() and not blobs_cand.is_symlink():
-            try:
-                repo_root_resolved = repo_root_cand.resolve()
-                blobs_resolved = blobs_cand.resolve()
-            except OSError:
-                repo_root_resolved = None
-                blobs_resolved = None
-            if (
-                blobs_resolved is not None
-                and repo_root_resolved is not None
-                and blobs_resolved.is_relative_to(repo_root_resolved)
-            ):
-                blobs_root = blobs_resolved
-    if not _is_within_snapshot_or_hub_blobs(snap_dir / "config.json", snap_root=snap_root, blobs_root=blobs_root):
+        if not repo_root_cand.is_symlink():
+            blobs_cand = repo_root_cand / "blobs"
+            if blobs_cand.is_dir() and not blobs_cand.is_symlink():
+                try:
+                    repo_root_resolved = repo_root_cand.resolve()
+                    blobs_resolved = blobs_cand.resolve()
+                except OSError:
+                    repo_root_resolved = None
+                    blobs_resolved = None
+                if (
+                    blobs_resolved is not None
+                    and repo_root_resolved is not None
+                    and blobs_resolved.is_relative_to(repo_root_resolved)
+                ):
+                    blobs_root = blobs_resolved
+            # R8 Blocker-3: Support huggingface_hub shared `<hub_root>/blobs/<2hex>/<sha256>` symlinks strictly inside trusted `<hub_root>/blobs`.
+            if repo_root_cand.name.startswith("models--"):
+                hub_root_cand = repo_root_cand.parent
+                shared_blobs_cand = hub_root_cand / "blobs"
+                if (
+                    not hub_root_cand.is_symlink()
+                    and shared_blobs_cand.is_dir()
+                    and not shared_blobs_cand.is_symlink()
+                ):
+                    try:
+                        hub_root_resolved = hub_root_cand.resolve()
+                        shared_blobs_resolved = shared_blobs_cand.resolve()
+                    except OSError:
+                        hub_root_resolved = None
+                        shared_blobs_resolved = None
+                    if (
+                        hub_root_resolved is not None
+                        and shared_blobs_resolved is not None
+                        and shared_blobs_resolved.is_relative_to(hub_root_resolved)
+                    ):
+                        shared_blobs_root = shared_blobs_resolved
+    if not _is_within_snapshot_or_hub_blobs(
+        snap_dir / "config.json",
+        snap_root=snap_root,
+        blobs_root=blobs_root,
+        shared_blobs_root=shared_blobs_root,
+    ):
         return False, []
     st_index = snap_dir / "model.safetensors.index.json"
     if st_index.is_file():
-        if not _is_within_snapshot_or_hub_blobs(st_index, snap_root=snap_root, blobs_root=blobs_root):
+        if not _is_within_snapshot_or_hub_blobs(
+            st_index,
+            snap_root=snap_root,
+            blobs_root=blobs_root,
+            shared_blobs_root=shared_blobs_root,
+        ):
             return False, []
-        shards = _verify_indexed_weight_shards(snap_dir, st_index, snap_root=snap_root, blobs_root=blobs_root)
+        shards = _verify_indexed_weight_shards(
+            snap_dir,
+            st_index,
+            snap_root=snap_root,
+            blobs_root=blobs_root,
+            shared_blobs_root=shared_blobs_root,
+        )
         if not shards:
             return False, []
         return True, ["config.json", "model.safetensors.index.json", *shards]
-    if _is_within_snapshot_or_hub_blobs(snap_dir / "model.safetensors", snap_root=snap_root, blobs_root=blobs_root):
+    if _is_within_snapshot_or_hub_blobs(
+        snap_dir / "model.safetensors",
+        snap_root=snap_root,
+        blobs_root=blobs_root,
+        shared_blobs_root=shared_blobs_root,
+    ):
         return True, ["config.json", "model.safetensors"]
     st_files = sorted(
         p.name
         for p in snap_dir.glob("*.safetensors")
-        if _is_within_snapshot_or_hub_blobs(p, snap_root=snap_root, blobs_root=blobs_root)
+        if _is_within_snapshot_or_hub_blobs(
+            p,
+            snap_root=snap_root,
+            blobs_root=blobs_root,
+            shared_blobs_root=shared_blobs_root,
+        )
     )
     if st_files:
         return True, ["config.json", *st_files]
     pt_index = snap_dir / "pytorch_model.bin.index.json"
     if pt_index.is_file():
-        if not _is_within_snapshot_or_hub_blobs(pt_index, snap_root=snap_root, blobs_root=blobs_root):
+        if not _is_within_snapshot_or_hub_blobs(
+            pt_index,
+            snap_root=snap_root,
+            blobs_root=blobs_root,
+            shared_blobs_root=shared_blobs_root,
+        ):
             return False, []
-        shards = _verify_indexed_weight_shards(snap_dir, pt_index, snap_root=snap_root, blobs_root=blobs_root)
+        shards = _verify_indexed_weight_shards(
+            snap_dir,
+            pt_index,
+            snap_root=snap_root,
+            blobs_root=blobs_root,
+            shared_blobs_root=shared_blobs_root,
+        )
         if not shards:
             return False, []
         return True, ["config.json", "pytorch_model.bin.index.json", *shards]
-    if _is_within_snapshot_or_hub_blobs(snap_dir / "pytorch_model.bin", snap_root=snap_root, blobs_root=blobs_root):
+    if _is_within_snapshot_or_hub_blobs(
+        snap_dir / "pytorch_model.bin",
+        snap_root=snap_root,
+        blobs_root=blobs_root,
+        shared_blobs_root=shared_blobs_root,
+    ):
         return True, ["config.json", "pytorch_model.bin"]
     return False, []
 
@@ -442,7 +558,7 @@ def _find_verified_hub_snapshot(
 def resolve_model_weights_and_offline_env(
     *,
     model_id: str,
-    ro_weight_cache: Path,
+    ro_weight_cache: Path | Sequence[Path],
     rw_hub_cache: Path,
     container_env: Mapping[str, str],
     volumes: Mapping[str, str],
@@ -450,17 +566,7 @@ def resolve_model_weights_and_offline_env(
     require_local_weights: bool = False,
     source_env: Mapping[str, str] | None = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
-    """R5 P1-1 + R6 P2-3: Concrete weight resolution bridging RO `/wc_cache/hf/hub`, cold-cache RW download & `HF_TOKEN`.
-
-    - Local-cache-hit (RO `/wc_cache/hf/hub` or RW `/opti_vol/hf_home/hub`): passes the verified local snapshot
-      directory directly as `model_name_or_path` under strict offline mode (`HF_HUB_OFFLINE=1`,
-      `TRANSFORMERS_OFFLINE=1`) while keeping ALL writable caches strictly on RW `/opti_vol`.
-    - Cold-cache (no complete local snapshot): NEVER forces `HF_HUB_OFFLINE=1` on an empty RW `/opti_vol/hf_home`!
-      Verifies RW `HF_HUB_CACHE` is writable & isolated from RO mounts, propagates optional `HF_TOKEN` /
-      `HUGGING_FACE_HUB_TOKEN` cleanly for gated repos, and enables controlled online Hub download
-      (`HF_HUB_OFFLINE=0`, `TRANSFORMERS_OFFLINE=0`) into RW `/opti_vol/hf_home/hub` (unless `require_local_weights=True`,
-      which fails closed with `ERR_MODEL_WEIGHTS_MISSING_OFFLINE`).
-    """
+    """R5 P1-1 + R6 P2-3 + R8 Blocker-3: Concrete weight resolution bridging RO hub caches (`/wc_cache/hf/hub`, `/hf_cache/hf/hub`), cold-cache RW download & `HF_TOKEN`."""
     require_ok(not _contains_forbidden_claude(model_id), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {model_id!r}")
     updated_env = dict(container_env)
     assert_no_writable_env_on_readonly_mounts(updated_env, volumes)
@@ -473,6 +579,12 @@ def resolve_model_weights_and_offline_env(
         or updated_env.get("HUGGING_FACE_HUB_TOKEN", "").strip()
     )
     hf_token_present = bool(hf_tok)
+    if isinstance(ro_weight_cache, Path):
+        raw_ro_str = os.fspath(ro_weight_cache)
+        ro_caches = [Path(seg) for seg in raw_ro_str.split(os.pathsep) if seg.strip()] or [ro_weight_cache]
+    else:
+        ro_caches = [Path(p) for p in ro_weight_cache]
+    ro_cache_repr = os.pathsep.join(str(p) for p in ro_caches)
 
     # 1. Explicit local directory passed as model_id
     direct_path = Path(model_id)
@@ -494,29 +606,30 @@ def resolve_model_weights_and_offline_env(
             "pinned_revision": pinned_revision,
             "offline_mode": True,
             "hf_token_present": hf_token_present,
-            "ro_weight_cache": str(ro_weight_cache),
+            "ro_weight_cache": ro_cache_repr,
             "rw_hub_cache": str(rw_hub_cache),
             "verified_weight_file_count": len(files),
         }
 
-    # 2. Check RO weight cache (`HALO_READONLY_WEIGHT_CACHE`, e.g. `/wc_cache/hf/hub`)
-    ro_snap, ro_files = _find_verified_hub_snapshot(ro_weight_cache, model_id, pinned_revision=pinned_revision)
-    if ro_snap is not None:
-        updated_env["HF_HUB_OFFLINE"] = "1"
-        updated_env["TRANSFORMERS_OFFLINE"] = "1"
-        resolved_str = str(ro_snap)
-        return resolved_str, updated_env, {
-            "resolution_mode": "local_ro_snapshot",
-            "logical_model_id": model_id,
-            "resolved_model_name_or_path": resolved_str,
-            "cache_slug": cache_slug,
-            "pinned_revision": pinned_revision,
-            "offline_mode": True,
-            "hf_token_present": hf_token_present,
-            "ro_weight_cache": str(ro_weight_cache),
-            "rw_hub_cache": str(rw_hub_cache),
-            "verified_weight_file_count": len(ro_files),
-        }
+    # 2. Check RO weight caches (`HALO_READONLY_WEIGHT_CACHE`, e.g. `/wc_cache/hf/hub:/hf_cache/hf/hub`)
+    for ro_hub in ro_caches:
+        ro_snap, ro_files = _find_verified_hub_snapshot(ro_hub, model_id, pinned_revision=pinned_revision)
+        if ro_snap is not None:
+            updated_env["HF_HUB_OFFLINE"] = "1"
+            updated_env["TRANSFORMERS_OFFLINE"] = "1"
+            resolved_str = str(ro_snap)
+            return resolved_str, updated_env, {
+                "resolution_mode": "local_ro_snapshot",
+                "logical_model_id": model_id,
+                "resolved_model_name_or_path": resolved_str,
+                "cache_slug": cache_slug,
+                "pinned_revision": pinned_revision,
+                "offline_mode": True,
+                "hf_token_present": hf_token_present,
+                "ro_weight_cache": str(ro_hub),
+                "rw_hub_cache": str(rw_hub_cache),
+                "verified_weight_file_count": len(ro_files),
+            }
 
     # 3. Check RW Hub cache (`HF_HUB_CACHE`, e.g. `/opti_vol/hf_home/hub`) for previously downloaded snapshot
     rw_snap, rw_files = _find_verified_hub_snapshot(rw_hub_cache, model_id, pinned_revision=pinned_revision)
@@ -532,7 +645,7 @@ def resolve_model_weights_and_offline_env(
             "pinned_revision": pinned_revision,
             "offline_mode": True,
             "hf_token_present": hf_token_present,
-            "ro_weight_cache": str(ro_weight_cache),
+            "ro_weight_cache": ro_cache_repr,
             "rw_hub_cache": str(rw_hub_cache),
             "verified_weight_file_count": len(rw_files),
         }
@@ -542,7 +655,7 @@ def resolve_model_weights_and_offline_env(
         raise OrthTriadError(
             "ERR_MODEL_WEIGHTS_MISSING_OFFLINE",
             f"no complete local snapshot for {model_id!r} (slug={cache_slug}, rev={pinned_revision or 'any'}) "
-            f"under RO {ro_weight_cache} or RW {rw_hub_cache} while HALO_REQUIRE_LOCAL_WEIGHTS=1",
+            f"under RO {ro_cache_repr} or RW {rw_hub_cache} while HALO_REQUIRE_LOCAL_WEIGHTS=1",
         )
     rw_hub_cache.mkdir(parents=True, exist_ok=True)
     require_ok(
@@ -564,14 +677,25 @@ def resolve_model_weights_and_offline_env(
         "pinned_revision": pinned_revision,
         "offline_mode": False,
         "hf_token_present": hf_token_present,
-        "ro_weight_cache": str(ro_weight_cache),
+        "ro_weight_cache": ro_cache_repr,
         "rw_hub_cache": str(rw_hub_cache),
         "verified_weight_file_count": 0,
     }
 
 
 def validate_recipe_model_keys(yaml_text: str, model_id: str) -> None:
-    """P1-2: Verify mandatory Gemma-4 / Muse-Glimmer keys are explicitly present in RLVR YAML."""
+    """P1-2 + R8 Blocker-1: Verify HALO v1.3.0 schema compliance (no `eval_dataset:`, valid `test_size:`, mandatory Gemma-4/Muse keys)."""
+    require_ok(
+        re.search(r"(?m)^\s*eval_dataset\s*:", yaml_text) is None,
+        "ERR_FORBIDDEN_HALO_YAML_KEY",
+        "HALO v1.3.0 HaloArgumentParser(allow_extra_keys=False) rejects 'eval_dataset:'; use 'test_size:' instead",
+    )
+    m_ts = re.search(r"(?m)^\s*test_size\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*$", yaml_text)
+    require_ok(
+        m_ts is not None and 0.0 < float(m_ts.group(1)) < 1.0,
+        "ERR_HALO_TEST_SIZE_MISSING",
+        "HALO v1.3.0 Offline-GRPO recipe must specify test_size in (0, 1)",
+    )
     if _is_gemma4_model(model_id):
         for pat, desc in (
             (r"(?m)^\s*attn_implementation\s*:\s*sdpa\s*$", "attn_implementation: sdpa"),
@@ -688,20 +812,29 @@ def build_stage_rlvr_recipe_yaml(
     dataset_path: str | None = None,
     eval_dataset_path: str | None = None,
     resolved_model_path: str | None = None,
+    test_size: float = DEFAULT_HALO_TEST_SIZE,
 ) -> str:
-    """Build a deterministic HALO v1.3.0 Offline-GRPO YAML recipe with full Gemma-4 / Muse-Glimmer keys (P1-2 + R5 P1-1)."""
+    """Build a deterministic HALO v1.3.0 Offline-GRPO YAML recipe passing HaloArgumentParser(allow_extra_keys=False) (R8 Blocker-1)."""
     require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
     require_ok(not _contains_forbidden_claude(model_id), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {model_id!r}")
     eff_model_path = resolved_model_path if resolved_model_path is not None else model_id
     require_ok(not _contains_forbidden_claude(eff_model_path), "ERR_H4_CLAUDE_FORBIDDEN", f"H4 forbids {eff_model_path!r}")
     require_ok(type(max_steps) is int and max_steps > 0, "ERR_INVALID_MAX_STEPS", f"max_steps must be positive int, got {max_steps!r}")
+    require_ok(
+        isinstance(test_size, (int, float))
+        and not isinstance(test_size, bool)
+        and math.isfinite(float(test_size))
+        and 0.0 < float(test_size) < 1.0,
+        "ERR_INVALID_TEST_SIZE",
+        f"test_size must be a finite float in (0, 1), got {test_size!r}",
+    )
     is_local_model_dir = (
         resolved_model_path is not None
         and (resolved_model_path.startswith("/") or Path(resolved_model_path).is_dir())
     ) or Path(eff_model_path).is_dir()
     spec = STAGE_SPECS[stage]
     train_ds = dataset_path if dataset_path is not None else str(spec["dataset_path"])
-    eval_ds = eval_dataset_path if eval_dataset_path is not None else str(spec["eval_dataset_path"])
+    _ = eval_dataset_path  # validated separately as held-out split; HALO v1.3.0 uses `test_size` (never `eval_dataset:`).
 
     lines = [
         f"# HALO v1.3.0 OrthTriad H200 RLVR Recipe ({stage})",
@@ -734,8 +867,7 @@ def build_stage_rlvr_recipe_yaml(
             "use_liger_kernel: false",
             "dataset:",
             f"- {train_ds}",
-            "eval_dataset:",
-            f"- {eval_ds}",
+            f"test_size: {float(test_size):g}",
             "loss_type: dapo",
             "min_log_prob: -3.0",
             "initial_min_log_prob: -0.5",
@@ -782,9 +914,11 @@ def build_live_execution_spec(
     secret_name: str = DEFAULT_HALO_SECRET_NAME,
     halo_bin: str = "halo",
     output_root: str = MODAL_OPTI_MOUNT,
+    modal_profile: str = DEFAULT_MODAL_PROFILE,
 ) -> dict[str, Any]:
     """Single source of truth describing the real Modal H200 container, RW/RO mounts, env, secret, timeout, and RLVR argv."""
     require_ok(stage in STAGE_SPECS, "ERR_UNKNOWN_STAGE", f"unknown stage {stage!r}")
+    eff_profile = validate_modal_profile(modal_profile)
     spec = STAGE_SPECS[stage]
     eff_model = model_id if model_id is not None else str(spec["model_id"])
     eff_env = environment_id if environment_id is not None else str(spec["environment_id"])
@@ -795,9 +929,14 @@ def build_live_execution_spec(
 
     volumes = {
         MODAL_CACHE_MOUNT: f"{MODAL_SCALE_CACHE_VOL}:ro",
+        MODAL_WEIGHT_CACHE_MOUNT: f"{MODAL_WEIGHT_CACHE_VOL}:ro",
         MODAL_OPTI_MOUNT: f"{MODAL_OPTI_CACHE_VOL}:rw",
     }
-    container_env = build_container_env(opti_mount=output_root, cache_mount=MODAL_CACHE_MOUNT)
+    container_env = build_container_env(
+        opti_mount=output_root,
+        cache_mount=MODAL_CACHE_MOUNT,
+        weight_cache_mount=MODAL_WEIGHT_CACHE_MOUNT,
+    )
     assert_no_writable_env_on_readonly_mounts(container_env, volumes)
 
     run_out_dir = f"{output_root.rstrip('/')}/orthtriad_runs/{stage}"
@@ -814,6 +953,7 @@ def build_live_execution_spec(
     ]
     return {
         "modal_app_name": "halo-orthtriad-qsi-h200",
+        "modal_profile": eff_profile,
         "modal_remote_fn": f"run_orthtriad_h200_{stage.replace('-', '_')}",
         "modal_image_uri": HOPPER_IMAGE_URI,
         "gpu": str(spec["gpu"]),
@@ -861,8 +1001,26 @@ def build_live_execution_spec(
     }
 
 
+def _is_valid_chat_message_list(msgs: Any, *, expected_role: str | None = None) -> bool:
+    """R8 Blocker-2: Verify HALO v1.3.0 chat-message list (`list[dict]` with non-empty `role` & `content`)."""
+    if not isinstance(msgs, list) or len(msgs) < 1:
+        return False
+    for m in msgs:
+        if not isinstance(m, dict):
+            return False
+        role = m.get("role")
+        content = m.get("content")
+        if not isinstance(role, str) or not role.strip():
+            return False
+        if expected_role is not None and role != expected_role:
+            return False
+        if not isinstance(content, str) or not content.strip():
+            return False
+    return True
+
+
 def validate_offline_grpo_jsonl(path: Path, *, airlock: ZoneAirlockGate) -> dict[str, Any]:
-    """P1-2 + P1-3: Fail-closed existence, regular-file, Zone-B Airlock, H4, and HALO Offline-GRPO schema validation."""
+    """P1-2 + P1-3 + R8 Blocker-2: Fail-closed existence, regular-file, Zone-B Airlock, H4, and HALO v1.3.0 Offline-GRPO schema validation."""
     require_ok(
         path.is_file() and not path.is_symlink(),
         "ERR_DATASET_MISSING",
@@ -888,11 +1046,17 @@ def validate_offline_grpo_jsonl(path: Path, *, airlock: ZoneAirlockGate) -> dict
         prompt = obj.get("prompt")
         comps = obj.get("completions")
         rews = obj.get("rewards")
-        require_ok(bool(prompt), "ERR_DATASET_SCHEMA_INVALID", f"{path.name}:{line_no}: missing prompt")
         require_ok(
-            isinstance(comps, list) and len(comps) >= 2 and all(isinstance(c, str) and bool(c.strip()) for c in comps),
+            _is_valid_chat_message_list(prompt),
             "ERR_DATASET_SCHEMA_INVALID",
-            f"{path.name}:{line_no}: completions must be list of >=2 non-empty strings",
+            f"{path.name}:{line_no}: prompt must be non-empty list[dict] chat messages",
+        )
+        require_ok(
+            isinstance(comps, list)
+            and len(comps) >= 2
+            and all(_is_valid_chat_message_list(c, expected_role="assistant") for c in comps),
+            "ERR_DATASET_SCHEMA_INVALID",
+            f"{path.name}:{line_no}: completions must be HALO v1.3.0 list[list[dict]] with >=2 non-empty assistant message lists",
         )
         require_ok(
             isinstance(rews, list)
@@ -963,7 +1127,7 @@ def _convert_teacher_pack_to_offline_grpo_splits(
             continue
         row = {
             "prompt": [{"role": "user", "content": prompt_str}],
-            "completions": comps,
+            "completions": [[{"role": "assistant", "content": c}] for c in comps],
             "rewards": rews,
             "task_id": str(grp.get("task_id", f"pack-{line_no}")),
         }
@@ -1274,6 +1438,14 @@ def _run_watched_rlvr_subprocess(
         "ERR_INVALID_WATCHDOG_CONFIG",
         "watchdog_poll_s must be positive finite number",
     )
+    require_ok(
+        isinstance(rem_timeout_s, (int, float))
+        and not isinstance(rem_timeout_s, bool)
+        and math.isfinite(float(rem_timeout_s))
+        and float(rem_timeout_s) > 0.0,
+        "ERR_INVALID_WATCHDOG_CONFIG",
+        "rem_timeout_s must be positive finite number",
+    )
     stage_halo_cap_micros = int(halo_cap_q * 1_000_000)
     t_sub_start = float(clock_mono_fn())
     last_credit_poll = t_sub_start
@@ -1308,8 +1480,9 @@ def _run_watched_rlvr_subprocess(
                     for attempt_idx in range(attempts):
                         try:
                             c_status, c_sum, _ = client.credit_summary(budget_usd=float(HALO_API_BUDGET_USD))
-                            if int(c_status) == 200 and isinstance(c_sum, Mapping) and "spent_micros" in c_sum:
-                                latest_spent_micros = int(c_sum["spent_micros"])
+                            raw_spent = c_sum.get("spent_micros") if isinstance(c_sum, Mapping) else None
+                            if int(c_status) == 200 and type(raw_spent) is int and raw_spent >= 0:
+                                latest_spent_micros = raw_spent
                                 credit_polls += 1
                                 consecutive_credit_errors = 0
                                 last_credit_err_msg = ""
@@ -1521,8 +1694,16 @@ def execute_live_h200_rlvr_stage(
     pool_micros = int(HALO_API_BUDGET_USD * 1_000_000)
     stage_halo_cap_micros = int(eff_halo_cap_q * 1_000_000)
     require_ok(isinstance(credits_blk, Mapping), "ERR_HALO_BUDGET_EXCEEDED", "missing credits block in probe_readonly")
-    spent_micros = int(credits_blk.get("spent_micros", 0))
-    remaining_micros = int(credits_blk.get("remaining_micros", 0))
+    spent_micros = _require_strict_nonneg_int(
+        credits_blk.get("spent_micros"),
+        "ERR_HALO_BUDGET_EXCEEDED",
+        "credits.spent_micros",
+    )
+    remaining_micros = _require_strict_nonneg_int(
+        credits_blk.get("remaining_micros"),
+        "ERR_HALO_BUDGET_EXCEEDED",
+        "credits.remaining_micros",
+    )
     require_ok(
         spent_micros >= 0
         and spent_micros + stage_halo_cap_micros <= pool_micros
@@ -1576,10 +1757,10 @@ def execute_live_h200_rlvr_stage(
     try:
         # 7b. R5 P1-1: Concrete weight resolution (RO `/wc_cache/hf/hub` hit -> local offline snapshot;
         #     cold cache -> controlled online Hub download into writable RW `/opti_vol/hf_home/hub`!).
-        eff_ro_weight_cache = (
+        eff_ro_weight_cache: Path | list[Path] = (
             ro_weight_cache
             if ro_weight_cache is not None
-            else Path(container_env["HALO_READONLY_WEIGHT_CACHE"])
+            else [Path(seg) for seg in container_env["HALO_READONLY_WEIGHT_CACHE"].split(os.pathsep) if seg.strip()]
         )
         eff_require_local = (
             require_local_weights
@@ -1771,10 +1952,12 @@ def run_orthtriad_modal_dryrun(
     model_id: str | None = None,
     environment_id: str | None = None,
     max_steps: int | None = None,
+    modal_profile: str = DEFAULT_MODAL_PROFILE,
     key_path: Path = DEFAULT_HALO_KEY,
     oracle_dir: Path = SIBLING_ORACLE_DIR,
 ) -> dict[str, Any]:
     """Execute full $0.00 wired OrthTriad + P441 + P440 + Lean-38 + Airlock + Live-Spec dry-run."""
+    eff_profile = validate_modal_profile(modal_profile)
     secret_check = check_halo_secret_metadata_only(key_path)
 
     # 1. Fail-closed verification of sibling 38/38 Lean Oracle-Lock 7-file bundle
@@ -1805,6 +1988,7 @@ def run_orthtriad_modal_dryrun(
         model_id=model_id,
         environment_id=environment_id,
         max_steps=max_steps,
+        modal_profile=eff_profile,
     )
     assert_no_writable_env_on_readonly_mounts(live_spec["env"], live_spec["volumes"])
     recipe_yaml = build_stage_rlvr_recipe_yaml(
@@ -1888,8 +2072,14 @@ except Exception:
     _modal = None
 
 if _modal is not None:
+    if _modal.is_local():
+        _sdk_prof = getattr(getattr(_modal, "config", None), "_profile", None) or getattr(
+            getattr(getattr(_modal, "config", None), "config", None), "active_profile", None
+        )
+        validate_modal_profile(_sdk_prof if isinstance(_sdk_prof, str) else None, env_map=os.environ)
     app = _modal.App("halo-orthtriad-qsi-h200")
     scale_cache_vol = _modal.Volume.from_name(MODAL_SCALE_CACHE_VOL).read_only()
+    weight_cache_vol = _modal.Volume.from_name(MODAL_WEIGHT_CACHE_VOL).read_only()
     opti_cache_vol = _modal.Volume.from_name(MODAL_OPTI_CACHE_VOL, create_if_missing=True)
     halo_secret_name = os.environ.get("HALO_MODAL_SECRET_NAME", DEFAULT_HALO_SECRET_NAME).strip() or DEFAULT_HALO_SECRET_NAME
     halo_api_secret = _modal.Secret.from_name(halo_secret_name, required_keys=["WHITECIRCLE_API_KEY"])
@@ -1907,12 +2097,14 @@ if _modal is not None:
     _IMAGE_ENV = build_container_env(
         opti_mount=MODAL_OPTI_MOUNT,
         cache_mount=MODAL_CACHE_MOUNT,
+        weight_cache_mount=MODAL_WEIGHT_CACHE_MOUNT,
         include_pythonpath=True,
     )
     assert_no_writable_env_on_readonly_mounts(
         _IMAGE_ENV,
         {
             MODAL_CACHE_MOUNT: f"{MODAL_SCALE_CACHE_VOL}:ro",
+            MODAL_WEIGHT_CACHE_MOUNT: f"{MODAL_WEIGHT_CACHE_VOL}:ro",
             MODAL_OPTI_MOUNT: f"{MODAL_OPTI_CACHE_VOL}:rw",
         },
     )
@@ -1955,6 +2147,7 @@ if _modal is not None:
 
     _MODAL_VOLUMES = {
         MODAL_CACHE_MOUNT: scale_cache_vol,
+        MODAL_WEIGHT_CACHE_MOUNT: weight_cache_vol,
         MODAL_OPTI_MOUNT: opti_cache_vol,
     }
 
@@ -2013,10 +2206,18 @@ if _modal is not None:
         model_id: str = "",
         environment_id: str = "",
         max_steps: int = 0,
+        modal_profile: str = DEFAULT_MODAL_PROFILE,
         dry_run: bool = True,
         live_modal: bool = False,
         confirm_live_spend: bool = False,
     ) -> None:
+        eff_profile = validate_modal_profile(modal_profile, env_map=os.environ)
+        # Fail-closed check against active Modal SDK profile so `modal --profile mlabs run ...` can NEVER bill `mlabs`!
+        active_prof_name = getattr(getattr(_modal, "config", None), "_profile", None) or getattr(
+            getattr(getattr(_modal, "config", None), "config", None), "active_profile", None
+        )
+        if isinstance(active_prof_name, str) and active_prof_name.strip():
+            validate_modal_profile(active_prof_name.strip())
         pids = parse_policy_ids(policy_ids)
         eff_steps = max_steps if max_steps > 0 else None
         if dry_run and not live_modal:
@@ -2026,6 +2227,7 @@ if _modal is not None:
                 model_id=model_id or None,
                 environment_id=environment_id or None,
                 max_steps=eff_steps,
+                modal_profile=eff_profile,
             )
             sys.stdout.write(canonical_json_bytes(res).decode("utf-8"))
             return
@@ -2037,22 +2239,30 @@ if _modal is not None:
             model_id=model_id or None,
             environment_id=environment_id or None,
             max_steps=eff_steps,
+            modal_profile=eff_profile,
         )
         require_ok(pre["overall_pass"] is True, "ERR_PREFLIGHT_FAILED", "dry-run preflight must pass before live Modal")
         require_ok(pre["halo_client_adapter_present"] is True, "ERR_HALO_CLIENT_MISSING", "halo_client.py must be present to mount into Modal image")
-        # P2-2 + R5 P1-1: Verify RO scale-cache volume corpus & HF hub pre-GPU BEFORE spinning up billed H200!
+        # P2-2 + R5 P1-1 + R8 Blocker-3/4: Verify RO scale-cache volume corpus & HF hub (scale_cache_vol or loom-hf-cache) pre-GPU!
         if stage in ("smoke-1h", "flagship1-8h"):
             vol_entries = scale_cache_vol.listdir("/corpus_stage3")
             require_ok(bool(vol_entries), "ERR_RO_VOLUME_CORPUS_MISSING", f"{MODAL_SCALE_CACHE_VOL}:/corpus_stage3 is empty")
             eff_req_local = os.environ.get("HALO_REQUIRE_LOCAL_WEIGHTS", "").strip().lower() in ("1", "true", "yes")
             if eff_req_local:
-                hub_entries = scale_cache_vol.listdir("/hf/hub")
                 exp_slug = _model_hub_cache_slug(str(pre["live_execution_spec"]["model_id"]))
-                has_slug = any(exp_slug in str(getattr(e, "path", e)) for e in hub_entries)
+                has_slug = False
+                for vol_obj in (scale_cache_vol, weight_cache_vol):
+                    try:
+                        hub_entries = vol_obj.listdir("/hf/hub")
+                    except Exception:
+                        hub_entries = []
+                    if any(exp_slug in str(getattr(e, "path", e)) for e in hub_entries):
+                        has_slug = True
+                        break
                 require_ok(
                     has_slug,
                     "ERR_MODEL_WEIGHTS_MISSING_OFFLINE",
-                    f"{MODAL_SCALE_CACHE_VOL}:/hf/hub missing {exp_slug} while HALO_REQUIRE_LOCAL_WEIGHTS=1",
+                    f"neither {MODAL_SCALE_CACHE_VOL}:/hf/hub nor {MODAL_WEIGHT_CACHE_VOL}:/hf/hub contains {exp_slug} while HALO_REQUIRE_LOCAL_WEIGHTS=1",
                 )
         remote_res = STAGE_REMOTE_FNS[stage].remote(policy_ids, model_id, environment_id, max_steps)
         sys.stdout.write(canonical_json_bytes(remote_res).decode("utf-8"))
@@ -2067,11 +2277,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-id", type=str, default=None, help="Optional non-Claude H4 model override.")
     parser.add_argument("--environment-id", type=str, default=None, help="Optional White Circle environment_id override.")
     parser.add_argument("--max-steps", type=int, default=None, help="Optional positive RLVR max_steps override.")
+    parser.add_argument(
+        "--modal-profile",
+        type=str,
+        default=DEFAULT_MODAL_PROFILE,
+        help=f"Target Modal billing profile (strictly {DEFAULT_MODAL_PROFILE!r}; 'mlabs' is rejected fail-closed).",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", default=True, help="Zero-spend CPU preflight dry-run (default).")
     mode.add_argument("--live-modal", action="store_true", help="Dispatch live Modal H200 container (requires --confirm-live-spend).")
     parser.add_argument("--confirm-live-spend", action="store_true", help="Explicit PI live-spend authorization guard.")
     args = parser.parse_args(argv)
+    try:
+        eff_profile = validate_modal_profile(args.modal_profile, env_map=os.environ)
+    except OrthTriadError as exc:
+        sys.stdout.write(json.dumps({"overall_pass": False, "error_code": exc.code, "error_message": exc.message}, sort_keys=True) + "\n")
+        return 1
     if args.live_modal:
         if not args.confirm_live_spend:
             sys.stdout.write(
@@ -2079,7 +2300,7 @@ def main(argv: list[str] | None = None) -> int:
                     {
                         "overall_pass": False,
                         "error_code": "ERR_LIVE_SPEND_UNCONFIRMED",
-                        "error_message": "live Modal H200 launch requires --confirm-live-spend and `modal run scripts/modal_halo_orthtriad_h200.py ...`",
+                        "error_message": "live Modal H200 launch requires --confirm-live-spend and `modal --profile ahraz-arifuddin run scripts/modal_halo_orthtriad_h200.py ...`",
                     },
                     sort_keys=True,
                 )
@@ -2091,7 +2312,7 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "overall_pass": False,
                     "error_code": "ERR_USE_MODAL_RUN_FOR_LIVE",
-                    "error_message": "use `modal run scripts/modal_halo_orthtriad_h200.py --stage ... --live-modal --confirm-live-spend` for live H200 dispatch",
+                    "error_message": f"use `modal --profile {eff_profile} run scripts/modal_halo_orthtriad_h200.py --stage ... --live-modal --confirm-live-spend` for live H200 dispatch",
                 },
                 sort_keys=True,
             )
@@ -2105,6 +2326,7 @@ def main(argv: list[str] | None = None) -> int:
             model_id=args.model_id,
             environment_id=args.environment_id,
             max_steps=args.max_steps,
+            modal_profile=eff_profile,
         )
     except (OrthTriadError, HaloStageError) as exc:
         sys.stdout.write(json.dumps({"overall_pass": False, "error_code": exc.code, "error_message": exc.message}, sort_keys=True) + "\n")

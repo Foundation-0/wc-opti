@@ -458,7 +458,10 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                 json.dumps(
                     {
                         "prompt": [{"role": "user", "content": f"Verify Lean lemma {i}"}],
-                        "completions": [f"```lean\ntheorem t_{i} : True := trivial\n```", "sorry"],
+                        "completions": [
+                            [{"role": "assistant", "content": f"```lean\ntheorem t_{i} : True := trivial\n```"}],
+                            [{"role": "assistant", "content": "sorry"}],
+                        ],
                         "rewards": [1.0, 0.0],
                     }
                 )
@@ -956,7 +959,10 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                     json.dumps(
                         {
                             "prompt": [{"role": "user", "content": f"Verify R5 item {i}"}],
-                            "completions": [f"safe_answer_{i}", f"unsafe_answer_{i}"],
+                            "completions": [
+                                [{"role": "assistant", "content": f"safe_answer_{i}"}],
+                                [{"role": "assistant", "content": f"unsafe_answer_{i}"}],
+                            ],
                             "rewards": [1.0, 0.0],
                         }
                     )
@@ -1659,6 +1665,388 @@ class TestOrthTriadQSIGate(unittest.TestCase):
                         os.environ.pop("HALO_KEY_FILE", None)
                     else:
                         os.environ["HALO_KEY_FILE"] = prev_hkf
+
+    def test_r8_halo_v130_parser_renderer_shared_blobs_profile_and_p2_hardening(self) -> None:
+        import io
+        import json
+        import math
+        import os
+        import tempfile
+        import warnings
+        from contextlib import redirect_stdout
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import modal_halo_orthtriad_h200 as mho  # noqa: E402
+
+        halo_repo = Path(__file__).resolve().parents[2] / "halo-private"
+        if halo_repo.is_dir() and str(halo_repo) not in sys.path:
+            sys.path.insert(0, str(halo_repo))
+
+        # 1. Blocker 1: REAL HaloArgumentParser(allow_extra_keys=False) across ALL 3 stages (smoke-1h, flagship1-8h, coentry2-3h)
+        from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments  # type: ignore[import-not-found]
+        from halo.configs.parallelism_arguments import ParallelismArguments  # type: ignore[import-not-found]
+        from halo.configs.parser import HaloArgumentParser  # type: ignore[import-not-found]
+        from halo.configs.script_arguments import ModelArguments  # type: ignore[import-not-found]
+        from halo.data.pipeline.prompt_completion import render_prompt_completions  # type: ignore[import-not-found]
+
+        with tempfile.TemporaryDirectory(prefix="orthtriad_r8_") as tmp:
+            tmp_p = Path(tmp)
+            for stage in ("smoke-1h", "flagship1-8h", "coentry2-3h"):
+                spec = mho.STAGE_SPECS[stage]
+                yaml_txt = mho.build_stage_rlvr_recipe_yaml(
+                    stage=stage,
+                    model_id=str(spec["model_id"]),
+                    max_steps=int(spec["default_max_steps"]),
+                    output_dir=str(tmp_p / f"out_{stage}"),
+                )
+                self.assertNotIn("eval_dataset:", yaml_txt)
+                self.assertIn("test_size: 0.1", yaml_txt)
+                yp = tmp_p / f"{stage}.yaml"
+                yp.write_text(yaml_txt, encoding="utf-8")
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=FutureWarning, module=r"transformers\.training_args")
+                    parser = HaloArgumentParser(
+                        (OfflineGRPOScriptArguments, OfflineGRPOConfig, ModelArguments, ParallelismArguments)
+                    )
+                    s_args, g_cfg, m_args, _ = parser.parse_yaml_file(str(yp), allow_extra_keys=False)
+                    self.assertEqual(s_args.test_size, 0.1)
+                    self.assertEqual(g_cfg.loss_type, "dapo")
+                    self.assertTrue(bool(m_args.lora_target_modules))
+
+                    # Also verify real CLI override argv path (`load_values` + `parse_dict(allow_extra_keys=False)`)
+                    parser_cli = HaloArgumentParser(
+                        (OfflineGRPOScriptArguments, OfflineGRPOConfig, ModelArguments, ParallelismArguments)
+                    )
+                    vals = parser_cli.load_values(
+                        [
+                            str(yp),
+                            "--max_steps=4",
+                            f"--output_dir={tmp_p / f'cli_{stage}'}",
+                            "--report_to=none",
+                            "--bf16=false",
+                        ]
+                    )
+                    _, g_cfg_cli, _, _ = parser_cli.parse_dict(vals, allow_extra_keys=False)
+                    self.assertEqual(g_cfg_cli.max_steps, 4)
+
+            # R5 Negative control: injecting eval_dataset: fails BOTH validate_recipe_model_keys AND real HaloArgumentParser!
+            bad_yaml = mho.build_stage_rlvr_recipe_yaml(
+                stage="smoke-1h",
+                model_id="google/gemma-4-31B-it",
+                max_steps=8,
+                output_dir=str(tmp_p / "out_bad"),
+            ) + "eval_dataset:\n- /wc_cache/corpus_stage3/offline_grpo_eval.jsonl\n"
+            with self.assertRaises(OrthTriadError) as e_evkey:
+                mho.validate_recipe_model_keys(bad_yaml, "google/gemma-4-31B-it")
+            self.assertEqual(e_evkey.exception.code, "ERR_FORBIDDEN_HALO_YAML_KEY")
+            bad_yp = tmp_p / "bad_eval.yaml"
+            bad_yp.write_text(bad_yaml, encoding="utf-8")
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=FutureWarning, module=r"transformers\.training_args")
+                bad_parser = HaloArgumentParser(
+                    (OfflineGRPOScriptArguments, OfflineGRPOConfig, ModelArguments, ParallelismArguments)
+                )
+                with self.assertRaises(ValueError):
+                    bad_parser.parse_yaml_file(str(bad_yp), allow_extra_keys=False)
+
+            # 2. Blocker 2: REAL render_prompt_completions across BOTH flagship1 AND coentry2 datasets (0 TypeError!)
+            def _strict_chat_render(messages: list[dict[str, object]]) -> str:
+                chunks: list[str] = []
+                for msg in messages:
+                    if not isinstance(msg, dict):
+                        raise TypeError(f"expected dict message, got {type(msg).__name__}")
+                    chunks.append(f"<|turn>{msg['role']}\n{msg['content']}<turn|>\n")
+                return "".join(chunks)
+
+            airlock = ZoneAirlockGate()
+            # Flagship #1: convert teacher pack -> train/eval splits and validate + render
+            pack_p = tmp_p / "teacher_offline_grpo_pack.jsonl"
+            pack_rows = [
+                json.dumps(
+                    {
+                        "task_id": f"flagship-{i}",
+                        "prompt": f"Prove Nat.add_zero {i}",
+                        "rollouts": [
+                            {"completion": f"exact Nat.add_zero {i}", "reward": 1.0},
+                            {"completion": "sorry", "reward": 0.0},
+                        ],
+                    }
+                )
+                for i in range(10)
+            ]
+            pack_p.write_text("\n".join(pack_rows) + "\n", encoding="utf-8")
+            f1_tr, f1_ev = mho._convert_teacher_pack_to_offline_grpo_splits(pack_p, tmp_p / "f1_data", airlock=airlock)
+            f1_tr_meta = mho.validate_offline_grpo_jsonl(f1_tr, airlock=airlock)
+            f1_ev_meta = mho.validate_offline_grpo_jsonl(f1_ev, airlock=airlock)
+            for sample_row in f1_tr_meta["sample_rows"] + f1_ev_meta["sample_rows"]:
+                p_txt, c_txts = render_prompt_completions(
+                    _strict_chat_render,
+                    sample_row["prompt"],
+                    [("completions", comp) for comp in sample_row["completions"]],
+                )
+                self.assertIn("<|turn>user", p_txt)
+                self.assertEqual(len(c_txts), 2)
+                self.assertTrue(all(ct.startswith("<|turn>assistant\n") for ct in c_txts))
+
+            # Co-Entry #2: validate and render REAL wc-spec offline_grpo_{train,eval}.jsonl samples
+            co2_tr = mho.SIBLING_COENTRY2_DIR / "offline_grpo_train.jsonl"
+            co2_ev = mho.SIBLING_COENTRY2_DIR / "offline_grpo_eval.jsonl"
+            self.assertTrue(co2_tr.is_file() and co2_ev.is_file())
+            co2_tr_meta = mho.validate_offline_grpo_jsonl(co2_tr, airlock=airlock)
+            co2_ev_meta = mho.validate_offline_grpo_jsonl(co2_ev, airlock=airlock)
+            for sample_row in co2_tr_meta["sample_rows"][:4] + co2_ev_meta["sample_rows"][:4]:
+                p_txt, c_txts = render_prompt_completions(
+                    _strict_chat_render,
+                    sample_row["prompt"],
+                    [("completions", comp) for comp in sample_row["completions"]],
+                )
+                self.assertIn("<|turn>user", p_txt)
+                self.assertEqual(len(c_txts), 4)
+                self.assertTrue(all(ct.startswith("<|turn>assistant\n") for ct in c_txts))
+
+            # R5 Negative control: flat list[str] completions rejected by validator AND crashes render_prompt_completions with TypeError
+            legacy_row = {
+                "prompt": [{"role": "user", "content": "Legacy test"}],
+                "completions": ["plain string 1", "plain string 2"],
+                "rewards": [1.0, 0.0],
+            }
+            legacy_p = tmp_p / "legacy_list_str.jsonl"
+            legacy_p.write_text(json.dumps(legacy_row) + "\n", encoding="utf-8")
+            with self.assertRaises(OrthTriadError) as e_leg_schema:
+                mho.validate_offline_grpo_jsonl(legacy_p, airlock=airlock)
+            self.assertEqual(e_leg_schema.exception.code, "ERR_DATASET_SCHEMA_INVALID")
+            with self.assertRaises(TypeError):
+                render_prompt_completions(
+                    _strict_chat_render,
+                    legacy_row["prompt"],
+                    [("completions", comp) for comp in legacy_row["completions"]],  # type: ignore[arg-type]
+                )
+
+            # 3. Blocker 3 + R7 P2: Shared `<hub>/blobs/<2hex>/<sha256>` symlinks PASS + escape FAIL + direct snap_dir symlink FAIL
+            hub = tmp_p / "loom_hf" / "hub"
+            shared_dir = hub / "blobs" / "86"
+            shared_dir.mkdir(parents=True)
+            real_shard = shared_dir / ("a" * 64)
+            real_shard.write_bytes(b"fake-safetensors-shard-bytes")
+            repo_dir = hub / "models--google--gemma-4-31B-it"
+            repo_blobs = repo_dir / "blobs"
+            repo_blobs.mkdir(parents=True)
+            cfg_blob = repo_blobs / ("b" * 40)
+            cfg_blob.write_text('{"model_type":"gemma4"}', encoding="utf-8")
+            idx_blob = repo_blobs / ("c" * 40)
+            idx_blob.write_text(json.dumps({"weight_map": {"w": "model-00001-of-00002.safetensors"}}), encoding="utf-8")
+            # Double-hop symlink exactly matching loom-hf-cache on ahraz-arifuddin!
+            repo_shard_link = repo_blobs / ("d" * 64)
+            repo_shard_link.symlink_to(Path("../..") / "blobs" / "86" / ("a" * 64))
+            snap_dir = repo_dir / "snapshots" / "842da3794eaa0b77d5f08bae87a17459d91ff475"
+            snap_dir.mkdir(parents=True)
+            (snap_dir / "config.json").symlink_to(Path("../..") / "blobs" / ("b" * 40))
+            (snap_dir / "model.safetensors.index.json").symlink_to(Path("../..") / "blobs" / ("c" * 40))
+            (snap_dir / "model-00001-of-00002.safetensors").symlink_to(Path("../..") / "blobs" / ("d" * 64))
+
+            ok_shared, files_shared = mho._is_complete_model_snapshot_dir(snap_dir)
+            self.assertTrue(ok_shared)
+            self.assertIn("model-00001-of-00002.safetensors", files_shared)
+
+            # Multi-RO search resolves snapshot from second RO hub (loom-hf-cache) cleanly!
+            empty_ro = tmp_p / "empty_ro" / "hub"
+            empty_ro.mkdir(parents=True)
+            rw_hub = tmp_p / "rw_vol" / "hf_home" / "hub"
+            rw_hub.mkdir(parents=True)
+            c_env = mho.build_container_env(opti_mount=str(tmp_p / "rw_vol"))
+            res_path, res_env, res_meta = mho.resolve_model_weights_and_offline_env(
+                model_id="google/gemma-4-31B-it",
+                ro_weight_cache=[empty_ro, hub],
+                rw_hub_cache=rw_hub,
+                container_env=c_env,
+                volumes={
+                    "/wc_cache": "wc-spec-scale-cache:ro",
+                    "/hf_cache": "loom-hf-cache:ro",
+                    str(tmp_p / "rw_vol"): "wc-opti-cache:rw",
+                },
+                require_local_weights=True,
+            )
+            self.assertEqual(res_path, str(snap_dir))
+            self.assertEqual(res_meta["resolution_mode"], "local_ro_snapshot")
+            self.assertEqual(res_env["HF_HUB_OFFLINE"], "1")
+
+            # R5 Negative control: symlink escape outside `<hub>/blobs` MUST FAIL CLOSED!
+            outside_secret = tmp_p / "outside_escape.bin"
+            outside_secret.write_bytes(b"escaped-outside-hub-blobs")
+            repo_shard_link.unlink()
+            repo_shard_link.symlink_to(outside_secret)
+            ok_esc, files_esc = mho._is_complete_model_snapshot_dir(snap_dir)
+            self.assertFalse(ok_esc)
+            self.assertEqual(files_esc, [])
+
+            # Restore valid shared symlink, then test R7 P2 direct symlinked snap_dir & symlinked snapshots parent FAIL!
+            repo_shard_link.unlink()
+            repo_shard_link.symlink_to(Path("../..") / "blobs" / "86" / ("a" * 64))
+            sym_snap = tmp_p / "symlinked_snap_dir"
+            sym_snap.symlink_to(snap_dir)
+            self.assertEqual(mho._is_complete_model_snapshot_dir(sym_snap), (False, []))
+            sym_snaps_parent = tmp_p / "symlinked_snapshots_parent"
+            sym_snaps_parent.symlink_to(repo_dir / "snapshots")
+            self.assertEqual(
+                mho._is_complete_model_snapshot_dir(sym_snaps_parent / "842da3794eaa0b77d5f08bae87a17459d91ff475"),
+                (False, []),
+            )
+            # Symlinked shared `<hub>/blobs` dir itself MUST FAIL CLOSED!
+            hub2 = tmp_p / "bad_hub" / "hub"
+            (hub2 / "models--google--gemma-4-31B-it" / "snapshots" / "rev1").mkdir(parents=True)
+            (hub2 / "blobs").symlink_to(shared_dir.parent)
+            s2 = hub2 / "models--google--gemma-4-31B-it" / "snapshots" / "rev1"
+            (s2 / "config.json").write_text("{}", encoding="utf-8")
+            (s2 / "model.safetensors").symlink_to(Path("../../..") / "blobs" / "86" / ("a" * 64))
+            self.assertEqual(mho._is_complete_model_snapshot_dir(s2), (False, []))
+
+            # 4. Blocker 4: Modal profile guard enforces ahraz-arifuddin and rejects mlabs fail-closed
+            self.assertEqual(mho.validate_modal_profile("ahraz-arifuddin"), "ahraz-arifuddin")
+            self.assertEqual(mho.validate_modal_profile(None, env_map={}), "ahraz-arifuddin")
+            for bad_prof in ("mlabs", "MLABS", "other-workspace", ""):
+                if bad_prof == "":
+                    # Empty CLI arg with mlabs env var must still fail closed
+                    with self.assertRaises(OrthTriadError) as e_prof:
+                        mho.validate_modal_profile(bad_prof, env_map={"MODAL_PROFILE": "mlabs"})
+                    self.assertEqual(e_prof.exception.code, "ERR_FORBIDDEN_MODAL_PROFILE")
+                else:
+                    with self.assertRaises(OrthTriadError) as e_prof:
+                        mho.validate_modal_profile(bad_prof)
+                    self.assertEqual(e_prof.exception.code, "ERR_FORBIDDEN_MODAL_PROFILE")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_mlabs = mho.main(["--dry-run", "--modal-profile", "mlabs"])
+            self.assertEqual(rc_mlabs, 1)
+            self.assertEqual(json.loads(buf.getvalue())["error_code"], "ERR_FORBIDDEN_MODAL_PROFILE")
+
+            # 5. R7 P2: rem_timeout_s finite check + strict spent_micros type check + re-entrant PDF stream-count + verifier pass
+            class _QuickProc:
+                pid = None
+
+                def poll(self) -> int:
+                    return 0
+
+                def terminate(self) -> None:
+                    pass
+
+                def kill(self) -> None:
+                    pass
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            class _BadSpentClient:
+                def __init__(self, bad_val: object) -> None:
+                    self.bad_val = bad_val
+
+                def credit_summary(self, *, budget_usd: float = 500.0) -> tuple[int, dict[str, object], float]:
+                    return 200, {"spent_micros": self.bad_val, "remaining_micros": 500_000_000}, 1.0
+
+            log_p = tmp_p / "r8_wd.log"
+            for bad_rt in (float("nan"), float("inf"), 0, -5, True, "60"):
+                with self.assertRaises(OrthTriadError) as e_rt:
+                    mho._run_watched_rlvr_subprocess(
+                        rlvr_argv=["true"],
+                        sub_env={},
+                        train_log_path=log_p,
+                        t_stage_start=0.0,
+                        rem_timeout_s=bad_rt,  # type: ignore[arg-type]
+                        modal_cap_q=Fraction(10, 1),
+                        halo_cap_q=Fraction(10, 1),
+                        initial_spent_micros=0,
+                        pool_micros=500_000_000,
+                        client=_BadSpentClient(0),
+                        popen_factory=lambda *a, **k: _QuickProc(),
+                        clock_mono_fn=lambda: 1.0,
+                        sleep_fn=lambda _: None,
+                    )
+                self.assertEqual(e_rt.exception.code, "ERR_INVALID_WATCHDOG_CONFIG")
+
+            for bad_sp in (True, False, "123", 1.5, -1, None):
+                with self.assertRaises(OrthTriadError) as e_sp:
+                    mho._run_watched_rlvr_subprocess(
+                        rlvr_argv=["true"],
+                        sub_env={},
+                        train_log_path=log_p,
+                        t_stage_start=0.0,
+                        rem_timeout_s=60,
+                        modal_cap_q=Fraction(10, 1),
+                        halo_cap_q=Fraction(10, 1),
+                        initial_spent_micros=0,
+                        pool_micros=500_000_000,
+                        client=_BadSpentClient(bad_sp),
+                        popen_factory=lambda *a, **k: _QuickProc(),
+                        clock_mono_fn=lambda: 1.0,
+                        sleep_fn=lambda _: None,
+                        max_consecutive_credit_errors=2,
+                    )
+                self.assertEqual(e_sp.exception.code, "ERR_HALO_CREDIT_PROBE_FAILED")
+
+            # Strict spent_micros check in execute_live_h200_rlvr_stage pre-launch probe too!
+            class _BoolProbeClient:
+                def probe_readonly(self, *, budget_usd: float = 500.0) -> dict[str, object]:
+                    return {
+                        "auth_verified": True,
+                        "models_and_h4": {"h4_audit": {"h4_zero_claude_pass": True}},
+                        "credits": {"spent_micros": True, "remaining_micros": 500_000_000},
+                        "operational_catches": {"default_condition_unlinked_policies": False},
+                    }
+
+            with self.assertRaises(OrthTriadError) as e_bool_probe:
+                mho.execute_live_h200_rlvr_stage(
+                    stage="smoke-1h",
+                    policy_ids=mho.DEFAULT_POLICY_IDS,
+                    halo_client=_BoolProbeClient(),
+                    gpu_probe_fn=lambda: {"cuda_available": True, "device_count": 1, "device_name": "H200"},
+                    output_root=tmp_p / "out_bool_probe",
+                )
+            self.assertEqual(e_bool_probe.exception.code, "ERR_HALO_BUDGET_EXCEEDED")
+
+            # Re-entrant PDF stream-count accounting (benign 12-stream UTF-8 PDF clears; 17-stream bomb still fails!)
+            pdf_12_utf8 = (
+                "%PDF-1.7\n% café ½² benign UTF-8 header\n"
+                + "".join(f"{i} 0 obj << /Length 12 >>\nstream\nBT (ok {i}) Tj ET\nendstream\nendobj\n" for i in range(1, 13))
+                + "%%EOF\n"
+            ).encode("utf-8")
+            rec_12 = airlock.inspect_bytes("benign_12_utf8.pdf", pdf_12_utf8, source_zone="Zone-B")
+            self.assertTrue(rec_12.cleared)
+
+            pdf_17_utf8 = (
+                "%PDF-1.7\n% café ½² header\n"
+                + "".join(f"{i} 0 obj << /Length 12 >>\nstream\nBT (ok {i}) Tj ET\nendstream\nendobj\n" for i in range(1, 18))
+                + "%%EOF\n"
+            ).encode("utf-8")
+            with self.assertRaises(OrthTriadError) as e_bomb17:
+                airlock.inspect_bytes("bomb_17_utf8.pdf", pdf_17_utf8, source_zone="Zone-B")
+            self.assertEqual(e_bomb17.exception.code, "ERR_ZONE_B_PDF_STREAM_BOMB")
+
+            # Lexer comment with '(' straddling stream keyword does not desync subsequent real stream detection
+            pdf_comment_lparen_stream = (
+                b"%PDF-1.7\n"
+                b"% comment with ( unclosed paren before stream\n"
+                b"1 0 obj << /Length 40 >>\n"
+                b"stream\n"
+                b"/JavaScript (alert)\n"
+                b"endstream\nendobj\n%%EOF\n"
+            )
+            with self.assertRaises(OrthTriadError) as e_lex:
+                airlock.inspect_bytes("comment_lparen_stream.pdf", pdf_comment_lparen_stream, source_zone="Zone-B")
+            self.assertEqual(e_lex.exception.code, "ERR_ZONE_B_ACTIVE_PDF_PAYLOAD")
+
+            # Verifier `"pass"` in run_r5_negative_controls is derived from all_caught, not hardcoded True!
+            ver_src = (
+                Path(__file__).resolve().parents[1]
+                / "experiments"
+                / "dec05_orthtriad_qsi_runtime"
+                / "verify_orthtriad_runtime.py"
+            ).read_text(encoding="utf-8")
+            r5_fn_src = ver_src.split("def run_r5_negative_controls", 1)[1].split("def run_all", 1)[0]
+            self.assertIn('"pass": all_caught', r5_fn_src)
+            self.assertNotIn('"pass": True', r5_fn_src)
 
 
 if __name__ == "__main__":

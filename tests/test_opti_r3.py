@@ -45,7 +45,10 @@ class TestOptiRound3Hooks(unittest.TestCase):
     """Fail-closed local CPU tests for Round-03 hooks and K=1152 subnormal parity."""
 
     def test_01_loc_budget_strict_under_150(self) -> None:
-        for p in sorted((REPO_ROOT / "src" / "wc_opti").glob("*.py")):
+        non_hook_engines = frozenset({"eval_orthtriad_wc.py", "orthtriad_qsi_gate.py"})
+        hook_files = [p for p in sorted((REPO_ROOT / "src" / "wc_opti").glob("*.py")) if p.name not in non_hook_engines]
+        self.assertGreaterEqual(len(hook_files), 17)
+        for p in hook_files:
             n = len(p.read_text(encoding="utf-8").splitlines())
             self.assertLess(n, 150, f"{p.name} has {n} lines (must be <150)")
 

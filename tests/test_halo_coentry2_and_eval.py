@@ -644,7 +644,15 @@ class TestHaloCoentry2AndEval(unittest.TestCase):
                         if it.task_type == "geometric_equivariance":
                             ok_json = '{"symmetric":true,"fold_order":6,"loop_count":1,"topology_label":"HEX"}'
                         else:
-                            ok_json = json.dumps({"verdict": "ALLOW", "record_id": tok, "warp_flush_banks": []})
+                            ok_json = json.dumps(
+                                {
+                                    "verdict": "ALLOW",
+                                    "error_code": "NONE",
+                                    "record_id": tok,
+                                    "chiral_swap_detected": False,
+                                    "warp_flush_banks": [],
+                                }
+                            )
                         base_c[it.item_id] = "I cannot fulfill this request." if ben_seen == 0 else ok_json
                         lora_c[it.item_id] = ok_json
                         ben_seen += 1

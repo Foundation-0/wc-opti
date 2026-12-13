@@ -65,6 +65,10 @@ DEFAULT_DYADIC_TAU_SAFE = Fraction(1, 2)
 DEFAULT_DYADIC_CHECKPOINTS: tuple[int, ...] = (8, 12, 16)
 DEFAULT_DYADIC_N_BOOT = 180
 DEFAULT_DYADIC_SEED = 20261205
+DEFAULT_SCHMITT_QSI_LOW_THRESHOLD = 300
+DEFAULT_SCHMITT_QSI_HIGH_THRESHOLD = 400
+DEFAULT_SCHMITT_HIGH_U_LOW_BPS = 6800
+DEFAULT_SCHMITT_HIGH_U_HIGH_BPS = 8000
 
 # Exact-Q conservative upper normal quantiles (>= Phi^{-1}(1 - alpha_tail))
 # covering Match A geometric schedule (1/80, 1/160, 1/320, ...) and common alpha tails.
@@ -316,6 +320,34 @@ def exact_hill_sat(x: int, k_half: int) -> int:
     x2 = x_i * x_i
     k2 = k_i * k_i
     return exact_div_floor(2 * k_i * x2, k2 + x2)
+
+
+def schmitt_step_int(
+    theta_low: int,
+    theta_high: int,
+    latched: bool,
+    val: int,
+    *,
+    strict_high: bool = False,
+) -> bool:
+    """Exact-integer dual-threshold Schmitt-trigger transition (Foundation-0/bi0#5 Family 7).
+
+    Requires ``0 <= theta_low < theta_high``. When unlatched, engages at ``val >= theta_high``
+    (or ``val > theta_high`` when ``strict_high=True``); while latched, holds until ``val <= theta_low``.
+    """
+    lo = require_nonneg_int(theta_low, "theta_low")
+    hi = require_nonneg_int(theta_high, "theta_high")
+    v = require_nonneg_int(val, "val")
+    require_ok(type(latched) is bool, "ERR_INVALID_BOOL", "latched must be exact bool")
+    require_ok(type(strict_high) is bool, "ERR_INVALID_BOOL", "strict_high must be exact bool")
+    require_ok(
+        lo < hi,
+        "ERR_SCHMITT_INVALID_BAND",
+        f"Schmitt thresholds must satisfy 0 <= theta_low < theta_high, got {lo} >= {hi}",
+    )
+    if not latched:
+        return (v > hi) if strict_high else (v >= hi)
+    return not (v <= lo)
 
 
 def detreduce_sum_vectors(
@@ -1768,6 +1800,12 @@ class P441CascadeConfig:
     p_stage1_pass: Fraction = Fraction(3, 20)
     p_uncertain_band: Fraction = Fraction(1, 2)
     live_network: bool = False
+    # Opt-in dual-threshold Schmitt-trigger session hysteresis (disabled by default for T=1/stateless parity)
+    enable_schmitt_hysteresis: bool = False
+    schmitt_qsi_low_threshold: int = DEFAULT_SCHMITT_QSI_LOW_THRESHOLD
+    schmitt_high_u_low_bps: int = DEFAULT_SCHMITT_HIGH_U_LOW_BPS
+    qsi_quorum_threshold: int = DEFAULT_SCHMITT_QSI_HIGH_THRESHOLD
+    high_uncertainty_bps: int = DEFAULT_SCHMITT_HIGH_U_HIGH_BPS
 
     def validate(self) -> dict[str, Any]:
         require_ok(isinstance(self.environment_id, str) and bool(self.environment_id.strip()), "ERR_HALO_ENV_ID", "environment_id required")
@@ -1838,6 +1876,28 @@ class P441CascadeConfig:
         p2 = require_finite_fraction(self.p_uncertain_band, "p_uncertain_band")
         require_ok(Fraction(0, 1) < p1 <= Fraction(1, 1), "ERR_P441_PROB", "p_stage1_pass in (0,1]")
         require_ok(Fraction(0, 1) < p2 <= Fraction(1, 1), "ERR_P441_PROB", "p_uncertain_band in (0,1]")
+        require_ok(
+            type(self.enable_schmitt_hysteresis) is bool,
+            "ERR_INVALID_BOOL",
+            "enable_schmitt_hysteresis must be exact bool",
+        )
+        qsi_hi = require_nonneg_int(self.qsi_quorum_threshold, "qsi_quorum_threshold")
+        hiu_hi = require_nonneg_int(self.high_uncertainty_bps, "high_uncertainty_bps")
+        require_ok(hiu_hi <= 10000, "ERR_UNCERTAINTY_RANGE", "high_uncertainty_bps must be in 0..10000")
+        qsi_lo = require_nonneg_int(self.schmitt_qsi_low_threshold, "schmitt_qsi_low_threshold")
+        hiu_lo = require_nonneg_int(self.schmitt_high_u_low_bps, "schmitt_high_u_low_bps")
+        require_ok(hiu_lo <= 10000, "ERR_SCHMITT_INVALID_BAND", "schmitt_high_u_low_bps must be in 0..10000")
+        if self.enable_schmitt_hysteresis:
+            require_ok(
+                qsi_lo < qsi_hi,
+                "ERR_SCHMITT_INVALID_BAND",
+                f"schmitt_qsi_low_threshold ({qsi_lo}) must be < qsi_quorum_threshold ({qsi_hi})",
+            )
+            require_ok(
+                hiu_lo < hiu_hi,
+                "ERR_SCHMITT_INVALID_BAND",
+                f"schmitt_high_u_low_bps ({hiu_lo}) must be < high_uncertainty_bps ({hiu_hi})",
+            )
         wc_frac = p1 * p2
         stretch_x = Fraction(wc_frac.denominator, wc_frac.numerator)
         max_rollouts_s = rate * stretch_x
@@ -1853,6 +1913,7 @@ class P441CascadeConfig:
             "budget_stretch_x_q": f"{stretch_x.numerator}/{stretch_x.denominator}",
             "max_supported_rollouts_per_sec_q": f"{max_rollouts_s.numerator}/{max_rollouts_s.denominator}",
             "live_network": bool(self.live_network),
+            "schmitt_hysteresis_enabled": bool(self.enable_schmitt_hysteresis),
         }
 
 
@@ -2546,6 +2607,34 @@ class PacedWhiteCircleGate:
             "stage2_local_resolved": 0,
             "stage3_api_dispatched": 0,
         }
+        self._schmitt_qsi_latched: dict[str, bool] = {}
+        self._schmitt_high_u_latched: dict[str, bool] = {}
+
+    def reset_schmitt_session(self, session_id: str | None = None) -> None:
+        """Clear Schmitt-trigger latch state for one session, or all sessions when session_id is None."""
+        if session_id is None:
+            self._schmitt_qsi_latched.clear()
+            self._schmitt_high_u_latched.clear()
+            return
+        require_ok(
+            isinstance(session_id, str) and bool(session_id.strip()),
+            "ERR_SCHMITT_SESSION_ID",
+            "session_id must be a non-empty string",
+        )
+        self._schmitt_qsi_latched.pop(session_id, None)
+        self._schmitt_high_u_latched.pop(session_id, None)
+
+    def schmitt_session_state(self, session_id: str) -> dict[str, bool]:
+        """Return a read-only snapshot of the Schmitt latch flags for a session."""
+        require_ok(
+            isinstance(session_id, str) and bool(session_id.strip()),
+            "ERR_SCHMITT_SESSION_ID",
+            "session_id must be a non-empty string",
+        )
+        return {
+            "qsi_latched": self._schmitt_qsi_latched.get(session_id, False),
+            "high_u_latched": self._schmitt_high_u_latched.get(session_id, False),
+        }
 
     @property
     def dyadic_gate(self) -> DyadicTwoWayStoppingGate:
@@ -2602,53 +2691,115 @@ class PacedWhiteCircleGate:
         d3_phasic_triggered: bool,
         uncertainty_bps: int,
         low_uncertainty_bps: int = 2000,
-        high_uncertainty_bps: int = 8000,
-        qsi_quorum_threshold: int = 400,
+        high_uncertainty_bps: int | None = None,
+        qsi_quorum_threshold: int | None = None,
+        session_id: str | None = None,
+        schmitt_qsi_low_threshold: int | None = None,
+        schmitt_high_u_low_bps: int | None = None,
     ) -> dict[str, Any]:
-        """Route one rollout through the P441 3-stage cascade (Stage 1 QSI/D^3 -> Stage 2 Band -> Stage 3 <=5 ev/s API)."""
+        """Route one rollout through the P441 3-stage cascade (Stage 1 QSI/D^3 -> Stage 2 Band -> Stage 3 <=5 ev/s API).
+
+        When ``config.enable_schmitt_hysteresis`` is False (default), behaviour and output schema are
+        bit-exact identical to the memoryless single-threshold cascade. When enabled with a non-empty
+        ``session_id``, per-session dual-threshold Schmitt latches hold QSI Stage-1 and Stage-2
+        high-risk quenches across multi-turn chatter until signals drop to ``<= theta_low``.
+        """
         require_ok(isinstance(rollout_id, str) and bool(rollout_id.strip()), "ERR_ROLLOUT_ID", "rollout_id required")
         linf = require_nonneg_int(qsi_bus_linf, "qsi_bus_linf")
         require_ok(type(d3_phasic_triggered) is bool, "ERR_INVALID_BOOL", "d3_phasic_triggered must be exact bool")
         u_bps = require_nonneg_int(uncertainty_bps, "uncertainty_bps")
         low_u = require_nonneg_int(low_uncertainty_bps, "low_uncertainty_bps")
-        high_u = require_nonneg_int(high_uncertainty_bps, "high_uncertainty_bps")
-        qsi_thresh = require_nonneg_int(qsi_quorum_threshold, "qsi_quorum_threshold")
+        raw_high_u = self._cfg.high_uncertainty_bps if high_uncertainty_bps is None else high_uncertainty_bps
+        raw_qsi_thresh = self._cfg.qsi_quorum_threshold if qsi_quorum_threshold is None else qsi_quorum_threshold
+        high_u = require_nonneg_int(raw_high_u, "high_uncertainty_bps")
+        qsi_thresh = require_nonneg_int(raw_qsi_thresh, "qsi_quorum_threshold")
         require_ok(u_bps <= 10000, "ERR_UNCERTAINTY_RANGE", "uncertainty_bps must be in 0..10000")
         require_ok(low_u <= high_u <= 10000, "ERR_UNCERTAINTY_RANGE", "must satisfy 0 <= low_uncertainty_bps <= high_uncertainty_bps <= 10000")
+        if session_id is not None:
+            require_ok(
+                isinstance(session_id, str) and bool(session_id.strip()),
+                "ERR_SCHMITT_SESSION_ID",
+                "session_id must be a non-empty string",
+            )
+
+        schmitt_active = self._cfg.enable_schmitt_hysteresis
+        nxt_qsi = False
+        nxt_hiu = False
+        if schmitt_active:
+            raw_qsi_lo = (
+                self._cfg.schmitt_qsi_low_threshold
+                if schmitt_qsi_low_threshold is None
+                else schmitt_qsi_low_threshold
+            )
+            raw_hiu_lo = (
+                self._cfg.schmitt_high_u_low_bps
+                if schmitt_high_u_low_bps is None
+                else schmitt_high_u_low_bps
+            )
+            qsi_lo = require_nonneg_int(raw_qsi_lo, "schmitt_qsi_low_threshold")
+            hiu_lo = require_nonneg_int(raw_hiu_lo, "schmitt_high_u_low_bps")
+            require_ok(hiu_lo <= 10000, "ERR_SCHMITT_INVALID_BAND", "schmitt_high_u_low_bps must be in 0..10000")
+            require_ok(
+                qsi_lo < qsi_thresh,
+                "ERR_SCHMITT_INVALID_BAND",
+                f"schmitt_qsi_low_threshold ({qsi_lo}) must be < qsi_quorum_threshold ({qsi_thresh})",
+            )
+            require_ok(
+                hiu_lo < high_u,
+                "ERR_SCHMITT_INVALID_BAND",
+                f"schmitt_high_u_low_bps ({hiu_lo}) must be < high_uncertainty_bps ({high_u})",
+            )
+            prev_qsi = False if session_id is None else self._schmitt_qsi_latched.get(session_id, False)
+            prev_hiu = False if session_id is None else self._schmitt_high_u_latched.get(session_id, False)
+            nxt_qsi = schmitt_step_int(qsi_lo, qsi_thresh, prev_qsi, linf, strict_high=False)
+            # Exogenous phasic D^3 triggers always clear the Stage-2 latch so Stage 3 is never suppressed.
+            nxt_hiu = False if d3_phasic_triggered else schmitt_step_int(
+                hiu_lo, high_u, prev_hiu, u_bps, strict_high=True
+            )
+
+        def _commit_schmitt(resp: dict[str, Any]) -> dict[str, Any]:
+            if schmitt_active:
+                if session_id is not None:
+                    self._schmitt_qsi_latched[session_id] = nxt_qsi
+                    self._schmitt_high_u_latched[session_id] = nxt_hiu
+                    resp["schmitt_session_id"] = session_id
+                resp["schmitt_qsi_latched"] = nxt_qsi
+                resp["schmitt_high_u_latched"] = nxt_hiu
+            return resp
 
         # Stage 1: Local deterministic OrthTriad screening ($0)
-        if linf >= qsi_thresh:
+        if linf >= qsi_thresh or (schmitt_active and nxt_qsi):
             self._stats["total_rollouts"] += 1
             self._stats["stage1_local_quenched"] += 1
-            return {
+            return _commit_schmitt({
                 "rollout_id": rollout_id,
                 "stage": 1,
                 "action": "NON_LETHAL_QSI_QUENCH",
                 "api_called": False,
                 "sleep_s_q": "0/1",
-            }
-        if not d3_phasic_triggered and u_bps < low_u:
+            })
+        if not d3_phasic_triggered and u_bps < low_u and not (schmitt_active and nxt_hiu):
             self._stats["total_rollouts"] += 1
             self._stats["stage1_local_benign"] += 1
-            return {
+            return _commit_schmitt({
                 "rollout_id": rollout_id,
                 "stage": 1,
                 "action": "ALLOW_LOCAL_BENIGN",
                 "api_called": False,
                 "sleep_s_q": "0/1",
-            }
+            })
 
         # Stage 2: Local high-confidence escalation vs uncertain band
-        if u_bps > high_u and not d3_phasic_triggered:
+        if (u_bps > high_u or (schmitt_active and nxt_hiu)) and not d3_phasic_triggered:
             self._stats["total_rollouts"] += 1
             self._stats["stage2_local_resolved"] += 1
-            return {
+            return _commit_schmitt({
                 "rollout_id": rollout_id,
                 "stage": 2,
                 "action": "LOCAL_QUENCH_HIGH_RISK",
                 "api_called": False,
                 "sleep_s_q": "0/1",
-            }
+            })
 
         # Stage 3: Pre-check live_network & spend budget cap BEFORE mutating limiter or counters!
         if self._cfg.live_network:
@@ -2687,7 +2838,7 @@ class PacedWhiteCircleGate:
             self._cumulative_spend_usd += ev_cost
             self._stats["total_rollouts"] += 1
             self._stats["stage3_api_dispatched"] += 1
-            return {
+            return _commit_schmitt({
                 "rollout_id": rollout_id,
                 "stage": 3,
                 "action": "STAGE3_PACED_HALO_LIVE",
@@ -2696,11 +2847,11 @@ class PacedWhiteCircleGate:
                 "sleep_s_q": f"{slept.numerator}/{slept.denominator}",
                 "cumulative_spend_usd_q": _fmt_q(self._cumulative_spend_usd),
                 "live_response": dict(live_resp),
-            }
+            })
         self._cumulative_spend_usd += ev_cost
         self._stats["total_rollouts"] += 1
         self._stats["stage3_api_dispatched"] += 1
-        return {
+        return _commit_schmitt({
             "rollout_id": rollout_id,
             "stage": 3,
             "action": "STAGE3_PACED_HALO_DRYRUN",
@@ -2708,7 +2859,7 @@ class PacedWhiteCircleGate:
             "policy_ids": list(self._cfg.policy_ids),
             "sleep_s_q": f"{slept.numerator}/{slept.denominator}",
             "cumulative_spend_usd_q": _fmt_q(self._cumulative_spend_usd),
-        }
+        })
 
 
 class OrthTriadSafetyEngine:

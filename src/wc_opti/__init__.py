@@ -58,6 +58,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ZoneAirlockReceipt": ("wc_opti.orthtriad_qsi_gate", "ZoneAirlockReceipt"),
     "detreduce_sum_vectors": ("wc_opti.orthtriad_qsi_gate", "detreduce_sum_vectors"),
     "exact_q_dyadic_two_way_variance": ("wc_opti.orthtriad_qsi_gate", "exact_q_dyadic_two_way_variance"),
+    "schmitt_step_int": ("wc_opti.orthtriad_qsi_gate", "schmitt_step_int"),
     "verify_dyadic_swap_symmetry_q": ("wc_opti.orthtriad_qsi_gate", "verify_dyadic_swap_symmetry_q"),
     "verify_dyadic_variance_conservation_q": ("wc_opti.orthtriad_qsi_gate", "verify_dyadic_variance_conservation_q"),
     "Row0AuditResult": ("wc_opti.quant_row0_audit", "Row0AuditResult"),
